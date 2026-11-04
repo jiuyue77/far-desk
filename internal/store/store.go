@@ -1,0 +1,158 @@
+// Package store 提供本地 JSON 持久化与 DPAPI 凭据加密。
+//
+// 所有数据保存在 %APPDATA%\FarDesk 下：
+//   - devices.json    设备与分组
+//   - settings.json   界面与连接设置
+//   - connections.json 连接历史（见 internal/history）
+package store
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+// Dir 返回 %APPDATA%\FarDesk（目录不存在时创建）
+func Dir() (string, error) {
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(base, "FarDesk")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+// Path 返回指定数据文件的完整路径
+func Path(name string) (string, error) {
+	dir, err := Dir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, name), nil
+}
+
+// LoadJSON 读取 JSON 文件到 v；文件不存在时返回 os.ErrNotExist。
+func LoadJSON(name string, v interface{}) error {
+	path, err := Path(name)
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, v)
+}
+
+// SaveJSON 原子写入 JSON 文件（先写临时文件再重命名）。
+func SaveJSON(name string, v interface{}) error {
+	path, err := Path(name)
+	if err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("保存 %s 失败: %w", path, err)
+	}
+	return nil
+}
+
+// Settings 主控端设置（%APPDATA%\FarDesk\settings.json）
+type Settings struct {
+	Language         string `json:"language"`
+	Theme            string `json:"theme"` // system / light / dark
+	ListenPort       int    `json:"listenPort"`
+	DataPort         int    `json:"dataPort"`
+	FPS              int    `json:"fps"`
+	QualityMode      string `json:"qualityMode"` // clear / balanced / smooth
+	Quality          int    `json:"quality"`
+	ProbeIntervalSec int    `json:"probeIntervalSec"`
+	SaveCredential   bool   `json:"saveCredential"`
+	AutoCleanup      bool   `json:"autoCleanup"`
+}
+
+// DefaultSettings 返回默认设置
+func DefaultSettings() Settings {
+	return Settings{
+		Language:         "zh-CN",
+		Theme:            "system",
+		ListenPort:       48731,
+		DataPort:         48732,
+		FPS:              30,
+		QualityMode:      "balanced",
+		Quality:          90,
+		ProbeIntervalSec: 10,
+		SaveCredential:   true,
+		AutoCleanup:      true,
+	}
+}
+
+// EffectiveQuality 按画质模式返回实际 JPEG 质量
+func (s Settings) EffectiveQuality() int {
+	switch s.QualityMode {
+	case "clear":
+		if s.Quality < 90 {
+			return 90
+		}
+		return s.Quality
+	case "smooth":
+		if s.Quality > 65 {
+			return 65
+		}
+		return s.Quality
+	default:
+		return s.Quality
+	}
+}
+
+// LoadSettings 读取设置，缺失字段用默认值补齐。
+func LoadSettings() Settings {
+	s := DefaultSettings()
+	_ = LoadJSON("settings.json", &s)
+	if s.Language == "" {
+		s.Language = "zh-CN"
+	}
+	switch s.Theme {
+	case "system", "light", "dark":
+	default:
+		s.Theme = "system"
+	}
+	if s.ListenPort <= 0 || s.ListenPort > 65535 {
+		s.ListenPort = 48731
+	}
+	if s.DataPort <= 0 || s.DataPort > 65535 {
+		s.DataPort = 48732
+	}
+	if s.FPS != 30 && s.FPS != 60 {
+		s.FPS = 30
+	}
+	switch s.QualityMode {
+	case "clear", "balanced", "smooth":
+	default:
+		s.QualityMode = "balanced"
+	}
+	if s.Quality < 50 || s.Quality > 95 {
+		s.Quality = 90
+	}
+	if s.ProbeIntervalSec < 3 || s.ProbeIntervalSec > 600 {
+		s.ProbeIntervalSec = 10
+	}
+	return s
+}
+
+// SaveSettings 保存设置
+func SaveSettings(s Settings) error {
+	return SaveJSON("settings.json", s)
+}

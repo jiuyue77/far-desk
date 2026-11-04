@@ -1,0 +1,1352 @@
+//go:build windows
+
+// Package ui FarDesk 主控端 Walk 图形界面（M4）。
+//
+// 结构：主窗口 = 菜单 + 工具栏 + 左侧设备树 + 右侧远程画面 + 状态栏。
+// 连接流程：选择设备 → 校验/输入管理员凭据 → 生成会话密码 → 推送并启动 agent
+// → 等待反向回连 → 建立会话；断开后按设置清理远端 agent。
+package ui
+
+import (
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"image"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/lxn/walk"
+	"github.com/lxn/win"
+
+	"fardesk/internal/clipboard"
+	"fardesk/internal/deploy"
+	"fardesk/internal/devmgr"
+	"fardesk/internal/filectl"
+	"fardesk/internal/history"
+	"fardesk/internal/i18n"
+	"fardesk/internal/proto"
+	"fardesk/internal/session"
+	"fardesk/internal/store"
+	"fardesk/internal/transport"
+)
+
+// Version 主控端版本
+const Version = "0.4.0-m4"
+
+// tbButton 按钮条中的按钮与其对应菜单动作。
+type tbButton struct {
+	btn *flatButton
+	act *walk.Action
+	key string
+}
+
+// textBinding 界面文字与其 i18n key 的绑定，切换语言时统一刷新。
+type textBinding struct {
+	key string
+	set func(string)
+}
+
+// App 应用状态
+type App struct {
+	mw  *walk.MainWindow
+	bar *walk.Composite
+
+	settings store.Settings
+	devices  *devmgr.Manager
+	tree     *deviceTree
+	treeView *walk.TreeView
+	remote   *remoteView
+	status   *walk.Label
+	info     *walk.Label
+	quality  *walk.Label
+
+	actAddDevice   *walk.Action
+	actAddGroup    *walk.Action
+	actImport      *walk.Action
+	actExport      *walk.Action
+	actConnect     *walk.Action
+	actDisconnect  *walk.Action
+	actEditDevice  *walk.Action
+	actDelete      *walk.Action
+	actRenameGroup *walk.Action
+	actDeleteGroup *walk.Action
+	actFiles       *walk.Action
+	actDetails     *walk.Action
+	actSettings    *walk.Action
+	actProbe       *walk.Action
+
+	tbButtons []tbButton
+	texts     []textBinding
+
+	sess     *session.Viewer
+	files    *filectl.Client
+	clip     *clipboard.Watcher
+	listener *transport.TCPListener
+	dataLn   *transport.TCPListener
+
+	connMu     sync.Mutex
+	connecting bool
+	curDev     devmgr.Device
+	curUser    string
+	curPass    string
+	curAgents  []string
+	connMarked bool
+
+	detailMu sync.Mutex
+	details  session.Details
+
+	// 画面保活与质量评估
+	lastFrame atomic.Int64 // UnixNano
+	userEnded atomic.Bool  // 用户主动断开（不自动重连）
+	reconnect atomic.Int32 // 自动重连次数
+
+	stopProbe chan struct{}
+	closing   atomic.Bool
+}
+
+// Run 启动主控端 GUI，阻塞直到主窗口关闭。
+func Run() error {
+	settings := store.LoadSettings()
+	i18n.SetLang(settings.Language)
+	activePalette = resolvePalette(settings.Theme)
+
+	app := &App{settings: settings}
+	m, err := devmgr.Load()
+	if err != nil {
+		return err
+	}
+	app.devices = m
+
+	if err := app.initSession(); err != nil {
+		return err
+	}
+	if err := app.initNetwork(); err != nil {
+		return err
+	}
+	if err := app.buildWindow(); err != nil {
+		return err
+	}
+
+	app.startAccept()
+	app.startProbe()
+	app.startClipboard()
+	app.startHealth()
+	app.refreshTree()
+	app.updateActions()
+
+	app.mw.Show()
+	app.buildChrome()
+	app.applyTheme(settings.Theme)
+	app.updateActions()
+	app.mw.Run()
+	app.shutdown()
+	return nil
+}
+
+func (a *App) initSession() error {
+	clipW := &clipboard.Watcher{}
+	clipW.Mark()
+	a.clip = clipW
+
+	a.sess = &session.Viewer{
+		Inbox: make(chan *proto.Frame, 256),
+		OnStatus: func(s string) {
+			a.ui(func() { a.setStatus(s) })
+		},
+		OnFrame: func(img *image.RGBA) {
+			a.lastFrame.Store(time.Now().UnixNano())
+			if a.remote != nil {
+				a.remote.setImage(img)
+			}
+		},
+		OnCursor: func(x, y int, visible bool) {
+			if a.remote != nil {
+				a.remote.setCursor(x, y, visible)
+			}
+		},
+		OnClipboard: func(text string) {
+			if err := clipboard.WriteText(text); err == nil {
+				a.clip.Mark()
+			}
+		},
+		OnDetails: func(d session.Details) {
+			a.detailMu.Lock()
+			a.details = d
+			a.detailMu.Unlock()
+			a.markConnected()
+			a.ui(func() {
+				a.info.SetText(fmt.Sprintf("%s · %dx%d · %.1f fps · %.0f KB/s · RTT %.1f ms",
+					strings.ToUpper(d.Protocol), d.Width, d.Height, d.FPS, d.KBps, d.RTTMS))
+			})
+		},
+		OnEnd: func(d session.Details, err error) {
+			a.onSessionEnd(d, err)
+		},
+	}
+	a.files = filectl.New(a.sess)
+	a.sess.OnFile = a.files.OnFrame
+	return nil
+}
+
+func (a *App) initNetwork() error {
+	l, err := transport.ListenTCP(fmt.Sprintf(":%d", a.settings.ListenPort))
+	if err != nil {
+		return fmt.Errorf("监听端口 %d 失败: %w", a.settings.ListenPort, err)
+	}
+	a.listener = l
+
+	dl, err := transport.ListenTCP(fmt.Sprintf(":%d", a.settings.DataPort))
+	if err != nil {
+		l.Close()
+		return fmt.Errorf("文件传输端口 %d 失败: %w", a.settings.DataPort, err)
+	}
+	a.dataLn = dl
+	port := a.settings.DataPort
+	if ta, ok := dl.Addr().(*net.TCPAddr); ok {
+		port = ta.Port
+	}
+	a.sess.SetDataListener(dl, port)
+	go a.sess.AcceptData()
+	return nil
+}
+
+func (a *App) buildWindow() error {
+	mw, err := walk.NewMainWindow()
+	if err != nil {
+		return err
+	}
+	a.mw = mw
+	mw.SetTitle(i18n.T("app.title"))
+	mw.SetSize(initialSize(mw.DPI()))
+	mw.SetLayout(walk.NewVBoxLayout())
+
+	// 底部信息栏用自绘 Composite 实现，便于跟随主题配色（原生状态栏在深色下仍是亮色）。
+	a.mw.StatusBar().SetVisible(false)
+	a.buildMenu()
+
+	content, err := walk.NewComposite(mw)
+	if err != nil {
+		return err
+	}
+	// 三行网格：按钮条 / 主体 / 信息栏，只有主体吃掉富余高度。
+	grid := walk.NewGridLayout()
+	grid.SetMargins(walk.Margins{HNear: 6, VNear: 6, HFar: 6, VFar: 6})
+	grid.SetSpacing(6)
+	content.SetLayout(grid)
+
+	// 顶部工具按钮条
+	bar, err := walk.NewComposite(content)
+	if err != nil {
+		return err
+	}
+	barHBox := walk.NewHBoxLayout()
+	barHBox.SetMargins(walk.Margins{})
+	barHBox.SetSpacing(6)
+	bar.SetLayout(barHBox)
+	if err := bar.SetMinMaxSize(walk.Size{Height: 32}, walk.Size{Height: 32}); err != nil {
+		return err
+	}
+	a.bar = bar
+
+	// 主体：可拖动的左右分隔（左侧设备树 + 右侧远程画面）
+	body, err := walk.NewComposite(content)
+	if err != nil {
+		return err
+	}
+
+	// 底部信息栏：整行一个 Composite，内部三段文字（左状态 / 中指标 / 右质量）。
+	footer, err := walk.NewComposite(content)
+	if err != nil {
+		return err
+	}
+	footHBox := walk.NewHBoxLayout()
+	// 上下留白撑出与现代界面相符的状态栏高度（Label 自身高度不可控）。
+	footHBox.SetMargins(walk.Margins{VNear: 5, VFar: 5})
+	footHBox.SetSpacing(12)
+	footer.SetLayout(footHBox)
+	if a.status, err = walk.NewLabel(footer); err != nil {
+		return err
+	}
+	if a.info, err = walk.NewLabel(footer); err != nil {
+		return err
+	}
+	if a.quality, err = walk.NewLabel(footer); err != nil {
+		return err
+	}
+	if err := a.info.SetTextAlignment(walk.AlignFar); err != nil {
+		return err
+	}
+	if err := a.quality.SetTextAlignment(walk.AlignFar); err != nil {
+		return err
+	}
+	// 状态文字占主要宽度，指标与质量靠右。
+	for _, sf := range []struct {
+		w     walk.Widget
+		ratio int
+	}{{a.status, 3}, {a.info, 2}, {a.quality, 1}} {
+		if err := footHBox.SetStretchFactor(sf.w, sf.ratio); err != nil {
+			return err
+		}
+	}
+	a.setStatus(i18n.T("app.listening", "port", fmt.Sprint(a.settings.ListenPort), "dataPort", fmt.Sprint(a.settings.DataPort)))
+
+	if err := grid.SetRange(bar, walk.Rectangle{X: 0, Y: 0, Width: 1, Height: 1}); err != nil {
+		return err
+	}
+	if err := grid.SetRange(body, walk.Rectangle{X: 0, Y: 1, Width: 1, Height: 1}); err != nil {
+		return err
+	}
+	if err := grid.SetRange(footer, walk.Rectangle{X: 0, Y: 2, Width: 1, Height: 1}); err != nil {
+		return err
+	}
+	// 行 1 吃掉几乎全部富余高度。
+	for row, factor := range []int{1, 1000, 1} {
+		if err := grid.SetRowStretchFactor(row, factor); err != nil {
+			return err
+		}
+	}
+	hbox := walk.NewHBoxLayout()
+	hbox.SetMargins(walk.Margins{})
+	hbox.SetSpacing(0)
+	body.SetLayout(hbox)
+
+	split, err := walk.NewHSplitter(body)
+	if err != nil {
+		return err
+	}
+	_ = split.SetHandleWidth(6)
+	if err := hbox.SetStretchFactor(split, 1); err != nil {
+		return err
+	}
+
+	// 左侧设备树（可拖动调整宽度，最小 200）
+	left, err := walk.NewComposite(split)
+	if err != nil {
+		return err
+	}
+	if err := left.SetMinMaxSize(walk.Size{Width: 200}, walk.Size{Width: 10000, Height: 10000}); err != nil {
+		return err
+	}
+	left.SetLayout(walk.NewVBoxLayout())
+
+	tv, err := walk.NewTreeView(left)
+	if err != nil {
+		return err
+	}
+	a.treeView = tv
+	a.tree = newDeviceTree()
+	if err := tv.SetModel(a.tree); err != nil {
+		return err
+	}
+	tv.CurrentItemChanged().Attach(func() { a.updateActions() })
+	tv.ItemActivated().Attach(func() { a.connectSelected() })
+
+	// 右侧远程画面
+	rv, err := newRemoteView(split, a)
+	if err != nil {
+		return err
+	}
+	a.remote = rv
+	if sf, ok := split.Layout().(interface {
+		SetStretchFactor(walk.Widget, int) error
+	}); ok {
+		_ = sf.SetStretchFactor(left, 1)
+		_ = sf.SetStretchFactor(rv, 4)
+	}
+	rv.setPlaceholder(i18n.T("viewer.placeholder"))
+
+	a.buildTreeMenu()
+
+	mw.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
+		a.closing.Store(true)
+		if a.sess.IsActive() {
+			a.sess.Disconnect()
+		}
+	})
+	content.RequestLayout()
+	return nil
+}
+
+// bindText 记录界面文字与 i18n key 的绑定，供 retranslate 使用。
+func (a *App) bindText(key string, set func(string)) {
+	a.texts = append(a.texts, textBinding{key: key, set: set})
+}
+
+func (a *App) buildMenu() {
+	newAction := func(key string, fn func()) *walk.Action {
+		act := walk.NewAction()
+		_ = act.SetText(i18n.T(key))
+		a.bindText(key, func(s string) { _ = act.SetText(s) })
+		if fn != nil {
+			act.Triggered().Attach(fn)
+		}
+		return act
+	}
+	menu := a.mw.Menu()
+	add := func(parent *walk.Menu, act *walk.Action) { _ = parent.Actions().Add(act) }
+	sub := func(parent *walk.Menu, key string) *walk.Menu {
+		m, err := walk.NewMenu()
+		if err != nil {
+			return parent
+		}
+		if act, err := parent.Actions().AddMenu(m); err == nil {
+			_ = act.SetText(i18n.T(key))
+			a.bindText(key, func(s string) { _ = act.SetText(s) })
+		}
+		return m
+	}
+
+	fileMenu := sub(menu, "menu.file")
+	a.actAddDevice = newAction("menu.file.addDevice", a.addDevice)
+	add(fileMenu, a.actAddDevice)
+	a.actAddGroup = newAction("menu.file.addGroup", a.addGroup)
+	add(fileMenu, a.actAddGroup)
+	add(fileMenu, walk.NewSeparatorAction())
+	a.actImport = newAction("menu.file.import", a.importDevices)
+	add(fileMenu, a.actImport)
+	a.actExport = newAction("menu.file.export", a.exportDevices)
+	add(fileMenu, a.actExport)
+	add(fileMenu, walk.NewSeparatorAction())
+	a.actSettings = newAction("menu.file.settings", a.openSettings)
+	add(fileMenu, a.actSettings)
+	add(fileMenu, walk.NewSeparatorAction())
+	add(fileMenu, newAction("menu.file.exit", func() { a.mw.Close() }))
+
+	devMenu := sub(menu, "menu.device")
+	a.actConnect = newAction("menu.device.connect", a.connectSelected)
+	add(devMenu, a.actConnect)
+	a.actDisconnect = newAction("menu.device.disconnect", a.disconnect)
+	add(devMenu, a.actDisconnect)
+	add(devMenu, walk.NewSeparatorAction())
+	a.actEditDevice = newAction("menu.device.edit", a.editDevice)
+	add(devMenu, a.actEditDevice)
+	a.actDelete = newAction("menu.device.delete", a.deleteDevice)
+	add(devMenu, a.actDelete)
+	a.actRenameGroup = newAction("menu.device.renameGroup", a.renameGroup)
+	add(devMenu, a.actRenameGroup)
+	a.actDeleteGroup = newAction("menu.device.deleteGroup", a.deleteGroup)
+	add(devMenu, a.actDeleteGroup)
+	add(devMenu, walk.NewSeparatorAction())
+	a.actProbe = newAction("menu.device.probe", func() { go a.probeNow() })
+	add(devMenu, a.actProbe)
+
+	viewMenu := sub(menu, "menu.view")
+	a.actFiles = newAction("menu.view.files", a.openFiles)
+	add(viewMenu, a.actFiles)
+	a.actDetails = newAction("menu.view.details", a.openDetails)
+	add(viewMenu, a.actDetails)
+	add(viewMenu, newAction("menu.view.history", a.openHistory))
+
+	helpMenu := sub(menu, "menu.help")
+	add(helpMenu, newAction("menu.help.about", a.about))
+
+	// 快捷键：Ctrl+N 添加设备、Ctrl+Shift+N 添加分组、F5 刷新探测、Ctrl+O 文件管理
+	_ = a.actAddDevice.SetShortcut(walk.Shortcut{Modifiers: walk.ModControl, Key: walk.KeyN})
+	_ = a.actAddGroup.SetShortcut(walk.Shortcut{Modifiers: walk.ModControl | walk.ModShift, Key: walk.KeyN})
+	_ = a.actProbe.SetShortcut(walk.Shortcut{Key: walk.KeyF5})
+	_ = a.actFiles.SetShortcut(walk.Shortcut{Modifiers: walk.ModControl, Key: walk.KeyO})
+}
+
+// buildTreeMenu 装配设备树右键菜单，并让右键先选中悬停项。
+func (a *App) buildTreeMenu() {
+	menu, err := walk.NewMenu()
+	if err != nil {
+		return
+	}
+	add := func(act *walk.Action) { _ = menu.Actions().Add(act) }
+	add(a.actConnect)
+	add(a.actDisconnect)
+	add(walk.NewSeparatorAction())
+	add(a.actEditDevice)
+	add(a.actDelete)
+	add(walk.NewSeparatorAction())
+	add(a.actProbe)
+	a.treeView.SetContextMenu(menu)
+
+	a.treeView.MouseDown().Attach(func(x, y int, button walk.MouseButton) {
+		if button != walk.RightButton {
+			return
+		}
+		if item := a.treeView.ItemAt(x, y); item != nil {
+			_ = a.treeView.SetCurrentItem(item)
+		}
+		a.updateActions()
+	})
+}
+
+// retranslate 切换语言后即时刷新菜单、按钮条、设备树与状态栏文字。
+func (a *App) retranslate() {
+	if a.mw != nil {
+		a.mw.SetTitle(i18n.T("app.title"))
+	}
+	for _, b := range a.texts {
+		b.set(i18n.T(b.key))
+	}
+	for _, b := range a.tbButtons {
+		b.btn.SetText(i18n.T(b.key))
+	}
+	if a.tree != nil {
+		a.tree.resetText()
+	}
+	a.refreshTree()
+	if a.remote != nil {
+		a.remote.setPlaceholder(a.placeholderText())
+	}
+	if !a.sess.IsActive() {
+		a.setStatus(i18n.T("app.listening",
+			"port", fmt.Sprint(a.settings.ListenPort),
+			"dataPort", fmt.Sprint(a.settings.DataPort)))
+	}
+	a.updateActions()
+}
+
+// placeholderText 无画面时的提示文字：连接中显示目标地址，否则显示未连接提示。
+func (a *App) placeholderText() string {
+	a.connMu.Lock()
+	connecting := a.connecting
+	ip := a.curDev.IP
+	a.connMu.Unlock()
+	if connecting {
+		return i18n.T("status.connecting", "ip", ip)
+	}
+	return i18n.T("viewer.placeholder")
+}
+
+// buildChrome 在窗口显示后装配按钮条。
+func (a *App) buildChrome() {
+	a.mw.ToolBar().SetVisible(false)
+	a.buildButtonBar()
+}
+
+// buildButtonBar 自绘按钮条。Walk 的原生工具栏在本环境下无法可靠绘制纯文字按钮，
+// 因此改用普通按钮，并与菜单动作共享启用状态。
+func (a *App) buildButtonBar() {
+	ops := []struct {
+		key string
+		fn  func()
+		act *walk.Action
+	}{
+		{"tb.addDevice", a.addDevice, a.actAddDevice},
+		{"tb.addGroup", a.addGroup, a.actAddGroup},
+		{"tb.connect", a.connectSelected, a.actConnect},
+		{"tb.disconnect", a.disconnect, a.actDisconnect},
+		{"tb.files", a.openFiles, a.actFiles},
+		{"tb.settings", a.openSettings, a.actSettings},
+	}
+	for _, op := range ops {
+		primary := op.key == "tb.connect"
+		btn, err := newFlatButton(a.bar, i18n.T(op.key), primary, op.fn)
+		if err != nil {
+			continue
+		}
+		a.tbButtons = append(a.tbButtons, tbButton{btn: btn, act: op.act, key: op.key})
+	}
+	if _, err := walk.NewHSpacer(a.bar); err != nil {
+		return
+	}
+}
+
+// initialSize 按屏幕可用空间计算初始窗口大小（96 DPI 单位），避免高缩放下超出屏幕。
+func initialSize(dpi int) walk.Size {
+	sw := int(win.GetSystemMetrics(win.SM_CXSCREEN))
+	sh := int(win.GetSystemMetrics(win.SM_CYSCREEN))
+	w := (sw - 40) * 96 / dpi
+	h := (sh - 100) * 96 / dpi
+	if w > 1200 {
+		w = 1200
+	}
+	if h > 780 {
+		h = 780
+	}
+	return walk.Size{Width: w, Height: h}
+}
+
+// startHealth 每秒评估画面与网络质量，显示在状态栏右侧。
+func (a *App) startHealth() {
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			if a.closing.Load() {
+				return
+			}
+			if !a.sess.IsActive() {
+				continue
+			}
+			text := ""
+			if last := a.lastFrame.Load(); last > 0 && time.Since(time.Unix(0, last)) > 3*time.Second {
+				text = i18n.T("status.stalled")
+			} else {
+				a.detailMu.Lock()
+				d := a.details
+				a.detailMu.Unlock()
+				text = qualityText(d)
+			}
+			t := text
+			a.ui(func() {
+				if a.quality != nil {
+					_ = a.quality.SetText(t)
+				}
+			})
+		}
+	}()
+}
+
+// qualityText 根据 RTT 与实时帧率给出画质评价文字。
+func qualityText(d session.Details) string {
+	if d.Started.IsZero() {
+		return ""
+	}
+	label := "status.quality.poor"
+	switch {
+	case d.RTTMS > 0 && d.RTTMS < 40 && d.FPS >= 25:
+		label = "status.quality.excellent"
+	case d.RTTMS < 120 && d.FPS >= 15:
+		label = "status.quality.good"
+	case d.RTTMS < 300 && d.FPS >= 5:
+		label = "status.quality.fair"
+	}
+	return i18n.T(label)
+}
+
+func (a *App) startAccept() {
+	go func() {
+		for {
+			c, err := a.listener.Accept()
+			if err != nil {
+				return
+			}
+			if a.sess.IsActive() {
+				_ = c.Close()
+				continue
+			}
+			go func(conn proto.FrameConn) {
+				_ = a.sess.Handle(conn)
+			}(c)
+		}
+	}()
+}
+
+func (a *App) startProbe() {
+	stop := make(chan struct{})
+	a.stopProbe = stop
+	interval := time.Duration(a.settings.ProbeIntervalSec) * time.Second
+	a.devices.StartProbe(stop, interval, time.Second, func() {
+		a.ui(func() { a.refreshTree() })
+	})
+}
+
+// restartProbe 按最新探测间隔重启探测协程。
+func (a *App) restartProbe() {
+	if a.stopProbe != nil {
+		close(a.stopProbe)
+		a.stopProbe = nil
+	}
+	a.startProbe()
+}
+
+// startClipboard 轮询本机剪贴板，变化时发送给受控端。
+func (a *App) startClipboard() {
+	go func() {
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for range ticker.C {
+			if a.closing.Load() {
+				return
+			}
+			if a.clip == nil || !a.clip.Changed() {
+				continue
+			}
+			text, ok := clipboard.ReadText()
+			if !ok || text == "" {
+				continue
+			}
+			if a.sess.IsActive() {
+				a.sess.Send(&proto.Frame{Chan: proto.ChanClip, Type: proto.ClipText, Payload: []byte(text)})
+			}
+		}
+	}()
+}
+
+func (a *App) probeNow() {
+	snap := a.devices.Snapshot()
+	for _, d := range snap.Devices {
+		if d.Status == devmgr.StatusConnected {
+			continue
+		}
+		d := d
+		go func() {
+			status := devmgr.StatusOffline
+			if devmgr.Probe(d.IP, time.Second) {
+				status = devmgr.StatusOnline
+			}
+			a.devices.SetStatus(d.ID, status)
+			a.ui(func() { a.refreshTree() })
+		}()
+	}
+}
+
+func (a *App) shutdown() {
+	a.closing.Store(true)
+	if a.stopProbe != nil {
+		close(a.stopProbe)
+	}
+	if a.files != nil {
+		a.files.Close()
+	}
+	if a.sess != nil {
+		a.sess.Disconnect()
+	}
+	if a.listener != nil {
+		_ = a.listener.Close()
+	}
+	if a.dataLn != nil {
+		_ = a.dataLn.Close()
+	}
+	devmgr.CloseICMP()
+}
+
+// ui 把 fn 投递到 UI 线程执行。
+func (a *App) ui(fn func()) {
+	if a.mw == nil {
+		fn()
+		return
+	}
+	a.mw.Synchronize(fn)
+}
+
+func (a *App) setStatus(s string) {
+	if a.status != nil {
+		_ = a.status.SetText(s)
+	}
+}
+
+func (a *App) refreshTree() {
+	if a.tree == nil {
+		return
+	}
+	selID := ""
+	var selGroup string
+	if n, ok := a.treeView.CurrentItem().(*treeNode); ok {
+		if n.device != nil {
+			selID = n.device.ID
+		} else if n.group != nil {
+			selGroup = n.group.ID
+		}
+	}
+	a.tree.Refresh(a.devices.Snapshot())
+	if a.treeView != nil {
+		_ = a.treeView.SetExpanded(a.tree.root, true)
+		if selID != "" {
+			if n := a.tree.devices[selID]; n != nil {
+				_ = a.treeView.SetCurrentItem(n)
+			}
+		} else if selGroup != "" {
+			if n := a.tree.groups[selGroup]; n != nil {
+				_ = a.treeView.SetCurrentItem(n)
+			}
+		}
+	}
+}
+
+func (a *App) currentDevice() *devmgr.Device {
+	n, ok := a.treeView.CurrentItem().(*treeNode)
+	if !ok || n.device == nil {
+		return nil
+	}
+	return n.device
+}
+
+func (a *App) currentGroup() *devmgr.Group {
+	n, ok := a.treeView.CurrentItem().(*treeNode)
+	if !ok || n.group == nil {
+		return nil
+	}
+	return n.group
+}
+
+func (a *App) updateActions() {
+	active := a.sess.IsActive()
+	dev := a.currentDevice()
+	group := a.currentGroup()
+
+	a.connMu.Lock()
+	connecting := a.connecting
+	a.connMu.Unlock()
+
+	if a.actConnect != nil {
+		a.actConnect.SetEnabled(dev != nil && !active && !connecting)
+	}
+	if a.actDisconnect != nil {
+		a.actDisconnect.SetEnabled(active || connecting)
+	}
+	if a.actEditDevice != nil {
+		a.actEditDevice.SetEnabled(dev != nil)
+	}
+	if a.actDelete != nil {
+		a.actDelete.SetEnabled(dev != nil)
+	}
+	if a.actRenameGroup != nil {
+		a.actRenameGroup.SetEnabled(group != nil)
+	}
+	if a.actDeleteGroup != nil {
+		a.actDeleteGroup.SetEnabled(group != nil)
+	}
+	if a.actFiles != nil {
+		a.actFiles.SetEnabled(active)
+	}
+	if a.actDetails != nil {
+		a.actDetails.SetEnabled(active)
+	}
+	for _, b := range a.tbButtons {
+		if b.act != nil {
+			b.btn.SetActive(b.act.Enabled())
+		}
+	}
+}
+
+// markConnected 首次收到会话统计时标记设备已连接。
+func (a *App) markConnected() {
+	a.reconnect.Store(0)
+	a.connMu.Lock()
+	if a.connMarked || a.curDev.ID == "" {
+		a.connMu.Unlock()
+		return
+	}
+	a.connMarked = true
+	dev := a.curDev
+	a.connMu.Unlock()
+
+	a.devices.MarkConnected(dev.ID)
+	a.ui(func() {
+		a.refreshTree()
+		a.updateActions()
+	})
+}
+
+func (a *App) onSessionEnd(d session.Details, err error) {
+	userEnded := a.userEnded.Load()
+	a.connMu.Lock()
+	dev := a.curDev
+	user, pass := a.curUser, a.curPass
+	agents := a.curAgents
+	a.curAgents = nil
+	a.curDev = devmgr.Device{}
+	a.curUser, a.curPass = "", ""
+	a.connecting = false
+	a.connMarked = false
+	a.connMu.Unlock()
+
+	if dev.ID != "" {
+		a.devices.SetStatus(dev.ID, devmgr.StatusUnknown)
+	}
+
+	reason := reasonOf(err)
+	rec := history.Record{
+		DeviceID:    dev.ID,
+		Name:        d.Hostname,
+		Hostname:    d.Hostname,
+		IP:          hostOnly(d.RemoteAddr),
+		Protocol:    d.Protocol,
+		OS:          d.OS,
+		Agent:       d.Agent,
+		StartedAt:   d.Started,
+		EndedAt:     time.Now(),
+		DurationSec: d.Duration.Seconds(),
+		AvgFPS:      d.AvgFPS,
+		AvgKBps:     d.AvgKBps,
+		TotalBytes:  d.Bytes,
+		Reason:      reason,
+	}
+	_ = history.Append(rec, 500)
+
+	a.ui(func() {
+		a.setStatus(i18n.T("status.sessionEnd", "reason", reason))
+		a.info.SetText("")
+		if a.quality != nil {
+			_ = a.quality.SetText("")
+		}
+		if a.remote != nil {
+			a.remote.reset()
+			a.remote.setPlaceholder(a.placeholderText())
+		}
+		a.refreshTree()
+		a.updateActions()
+	})
+
+	// 异常断开且已保存密码时自动重连，最多两次；用户主动断开不重连。
+	if !userEnded && !a.closing.Load() && err != nil && pass != "" && dev.ID != "" &&
+		!a.sess.IsActive() && a.reconnect.Load() < 2 {
+		attempt := a.reconnect.Add(1)
+		a.ui(func() {
+			a.setStatus(i18n.T("status.reconnecting", "sec", "3", "n", fmt.Sprint(attempt)))
+		})
+		time.AfterFunc(3*time.Second, func() {
+			if a.closing.Load() || a.userEnded.Load() || a.sess.IsActive() {
+				return
+			}
+			a.startConnect(dev, user, pass)
+		})
+		return
+	}
+
+	if a.settings.AutoCleanup && len(agents) > 0 && dev.ID != "" {
+		go deploy.Cleanup(deploy.Target{IP: dev.IP, User: user, Password: pass}, agents)
+	}
+}
+
+func (a *App) connectSelected() {
+	if a.sess.IsActive() {
+		walk.MsgBox(a.mw, i18n.T("common.info"), i18n.T("connect.busy"), walk.MsgBoxIconInformation|walk.MsgBoxOK)
+		return
+	}
+	a.connMu.Lock()
+	connecting := a.connecting
+	a.connMu.Unlock()
+	if connecting {
+		return
+	}
+
+	dev := a.currentDevice()
+	if dev == nil {
+		walk.MsgBox(a.mw, i18n.T("common.info"), i18n.T("connect.noSelection"), walk.MsgBoxIconInformation|walk.MsgBoxOK)
+		return
+	}
+	target := *dev
+
+	pass, err := a.devices.Credential(target)
+	if err != nil {
+		pass = ""
+	}
+	user := target.AdminUser
+	if pass == "" || user == "" {
+		u, p, ok := showCredentials(a.mw, target.IP, user)
+		if !ok {
+			a.setStatus(i18n.T("connect.cancel"))
+			return
+		}
+		user, pass = u, p
+		if target.SaveCredential {
+			target.AdminUser = user
+			if err := a.devices.UpdateDevice(target, pass, true); err != nil {
+				walk.MsgBox(a.mw, i18n.T("common.warning"), err.Error(), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+			} else {
+				a.refreshTree()
+			}
+		}
+	}
+	a.userEnded.Store(false)
+	a.reconnect.Store(0)
+	a.startConnect(target, user, pass)
+}
+
+func (a *App) startConnect(dev devmgr.Device, user, pass string) {
+	agentDir, err := exeDir()
+	if err != nil {
+		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
+		return
+	}
+	if _, err := deploy.FindAgents(agentDir); err != nil {
+		walk.MsgBox(a.mw, i18n.T("connect.manual.title"), i18n.T("connect.noAgent"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+		return
+	}
+
+	sessPass := randomPassword()
+	a.sess.Password = sessPass
+
+	a.connMu.Lock()
+	a.curDev = dev
+	a.curUser = user
+	a.curPass = pass
+	a.connecting = true
+	a.connMarked = false
+	a.curAgents = nil
+	a.connMu.Unlock()
+
+	a.setStatus(i18n.T("status.deploying", "ip", dev.IP))
+	if a.remote != nil {
+		a.remote.setPlaceholder(a.placeholderText())
+	}
+	a.updateActions()
+
+	opts := deploy.Options{
+		Port:     a.settings.ListenPort,
+		Password: sessPass,
+		FPS:      a.settings.FPS,
+		Quality:  a.settings.EffectiveQuality(),
+		AgentDir: agentDir,
+	}
+	localIP := deploy.LocalIPFor(dev.IP)
+	viewerAddr := net.JoinHostPort(localIP, fmt.Sprint(a.settings.ListenPort))
+
+	go func() {
+		res, err := deploy.Push(deploy.Target{IP: dev.IP, User: user, Password: pass}, opts)
+		if err != nil {
+			a.ui(func() {
+				a.showManual(dev, viewerAddr, sessPass, err)
+			})
+		} else {
+			a.connMu.Lock()
+			a.curAgents = res.Agents
+			a.connMu.Unlock()
+		}
+
+		deadline := time.Now().Add(45 * time.Second)
+		for time.Now().Before(deadline) {
+			if a.sess.IsActive() {
+				return
+			}
+			time.Sleep(300 * time.Millisecond)
+		}
+		if !a.sess.IsActive() {
+			a.ui(func() {
+				a.setStatus(i18n.T("connect.timeout"))
+				a.connMu.Lock()
+				a.connecting = false
+				a.connMu.Unlock()
+				a.updateActions()
+			})
+		}
+	}()
+}
+
+// showManual 自动推送失败时给出人工运行 agent 的命令，并继续等待回连。
+func (a *App) showManual(dev devmgr.Device, viewerAddr, sessPass string, cause error) {
+	cmd := fmt.Sprintf("set FARDESK_PASS=%s\nfardesk-agent-amd64.exe -c %s -fps %d -quality %d -mode tcp",
+		sessPass, viewerAddr, a.settings.FPS, a.settings.EffectiveQuality())
+	text := i18n.T("connect.manual.text", "err", cause.Error(), "cmd", cmd)
+	walk.MsgBox(a.mw, i18n.T("connect.manual.title"), text, walk.MsgBoxIconWarning|walk.MsgBoxOK)
+	a.setStatus(i18n.T("status.waitingAgent", "ip", dev.IP, "sec", "45"))
+}
+
+func (a *App) disconnect() {
+	a.userEnded.Store(true)
+	a.connMu.Lock()
+	connecting := a.connecting
+	a.connMu.Unlock()
+	if connecting {
+		a.connMu.Lock()
+		a.connecting = false
+		a.connMu.Unlock()
+	}
+	a.sess.Disconnect()
+	a.updateActions()
+}
+
+func (a *App) addDevice() {
+	var groupID string
+	if g := a.currentGroup(); g != nil {
+		groupID = g.ID
+	}
+	dev := devmgr.Device{GroupID: groupID, SaveCredential: a.settings.SaveCredential}
+	out, pass, _, ok := showDeviceDialog(a.mw, a.devices.Snapshot(), dev, true)
+	if !ok {
+		return
+	}
+	if _, err := a.devices.AddDevice(out, pass); err != nil {
+		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
+		return
+	}
+	a.refreshTree()
+}
+
+func (a *App) editDevice() {
+	dev := a.currentDevice()
+	if dev == nil {
+		return
+	}
+	out, pass, changed, ok := showDeviceDialog(a.mw, a.devices.Snapshot(), *dev, false)
+	if !ok {
+		return
+	}
+	if err := a.devices.UpdateDevice(out, pass, changed); err != nil {
+		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
+		return
+	}
+	a.refreshTree()
+}
+
+func (a *App) deleteDevice() {
+	dev := a.currentDevice()
+	if dev == nil {
+		return
+	}
+	if walk.MsgBox(a.mw, i18n.T("device.delete.title"),
+		i18n.T("device.delete.confirm", "name", dev.Name),
+		walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) != walk.DlgCmdYes {
+		return
+	}
+	if err := a.devices.DeleteDevice(dev.ID); err != nil {
+		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
+	}
+	a.refreshTree()
+}
+
+func (a *App) addGroup() {
+	parentID := ""
+	if g := a.currentGroup(); g != nil {
+		parentID = g.ID
+	}
+	name, pid, ok := showGroupDialog(a.mw, i18n.T("group.add.title"), "", a.devices.Snapshot(), parentID)
+	if !ok {
+		return
+	}
+	if _, err := a.devices.AddGroup(name, pid); err != nil {
+		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
+		return
+	}
+	a.refreshTree()
+}
+
+// importDevices 从 JSON 文件导入设备与分组（不含保存的密码）。
+func (a *App) importDevices() {
+	dlg := &walk.FileDialog{
+		Title:       i18n.T("devices.import.title"),
+		Filter:      i18n.T("devices.filter"),
+		FilterIndex: 1,
+	}
+	ok, err := dlg.ShowOpen(a.mw)
+	if err != nil {
+		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
+		return
+	}
+	if !ok {
+		return
+	}
+	st, err := a.devices.ImportFrom(dlg.FilePath)
+	if err != nil {
+		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
+		return
+	}
+	a.refreshTree()
+	walk.MsgBox(a.mw, i18n.T("common.info"), i18n.T("devices.import.done",
+		"groups", fmt.Sprint(st.Groups),
+		"devices", fmt.Sprint(st.Devices),
+		"skipped", fmt.Sprint(st.Skipped)), walk.MsgBoxIconInformation|walk.MsgBoxOK)
+}
+
+// exportDevices 把设备与分组导出为 JSON 文件，便于换电脑后导入。
+func (a *App) exportDevices() {
+	dlg := &walk.FileDialog{
+		Title:       i18n.T("devices.export.title"),
+		Filter:      i18n.T("devices.filter"),
+		FilterIndex: 1,
+		FilePath:    "fardesk-devices.json",
+	}
+	ok, err := dlg.ShowSave(a.mw)
+	if err != nil {
+		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
+		return
+	}
+	if !ok {
+		return
+	}
+	st, err := a.devices.ExportTo(dlg.FilePath)
+	if err != nil {
+		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
+		return
+	}
+	walk.MsgBox(a.mw, i18n.T("common.info"), i18n.T("devices.export.done",
+		"groups", fmt.Sprint(st.Groups),
+		"devices", fmt.Sprint(st.Devices)), walk.MsgBoxIconInformation|walk.MsgBoxOK)
+}
+
+func (a *App) renameGroup() {
+	g := a.currentGroup()
+	if g == nil {
+		return
+	}
+	name, _, ok := showGroupDialog(a.mw, i18n.T("menu.device.renameGroup"), g.Name, a.devices.Snapshot(), g.ParentID)
+	if !ok || name == g.Name {
+		return
+	}
+	if err := a.devices.RenameGroup(g.ID, name); err != nil {
+		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
+	}
+	a.refreshTree()
+}
+
+func (a *App) deleteGroup() {
+	g := a.currentGroup()
+	if g == nil {
+		return
+	}
+	if walk.MsgBox(a.mw, i18n.T("group.delete.title"),
+		i18n.T("group.delete.confirm", "name", g.Name),
+		walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) != walk.DlgCmdYes {
+		return
+	}
+	if err := a.devices.DeleteGroup(g.ID); err != nil {
+		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
+	}
+	a.refreshTree()
+}
+
+func (a *App) openSettings() {
+	out, ok := showSettings(a.mw, a.settings)
+	if !ok {
+		return
+	}
+	langChanged := out.Language != a.settings.Language
+	themeChanged := out.Theme != a.settings.Theme
+	portChanged := out.ListenPort != a.settings.ListenPort || out.DataPort != a.settings.DataPort
+	probeChanged := out.ProbeIntervalSec != a.settings.ProbeIntervalSec
+	a.settings = out
+	if err := store.SaveSettings(out); err != nil {
+		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
+	}
+	i18n.SetLang(out.Language)
+	if langChanged {
+		a.retranslate()
+	}
+	if themeChanged {
+		a.applyTheme(out.Theme)
+	}
+	if probeChanged {
+		a.restartProbe()
+	}
+	if portChanged {
+		walk.MsgBox(a.mw, i18n.T("settings.title"), i18n.T("settings.portChanged"), walk.MsgBoxIconInformation|walk.MsgBoxOK)
+	}
+}
+
+func (a *App) openFiles() {
+	if !a.sess.IsActive() {
+		walk.MsgBox(a.mw, i18n.T("common.info"), i18n.T("files.notConnected"), walk.MsgBoxIconInformation|walk.MsgBoxOK)
+		return
+	}
+	a.detailMu.Lock()
+	name := a.details.Hostname
+	a.detailMu.Unlock()
+	if name == "" {
+		if dev := a.currentDevice(); dev != nil {
+			name = dev.Name
+		}
+	}
+	showFiles(a.mw, a.sess, a.files, name, a.settings.FPS)
+}
+
+func (a *App) openDetails() {
+	a.detailMu.Lock()
+	d := a.details
+	a.detailMu.Unlock()
+	if d.Started.IsZero() {
+		walk.MsgBox(a.mw, i18n.T("common.info"), i18n.T("connect.noSelection"), walk.MsgBoxIconInformation|walk.MsgBoxOK)
+		return
+	}
+	showDetails(a.mw, func() session.Details {
+		a.detailMu.Lock()
+		defer a.detailMu.Unlock()
+		return a.details
+	})
+}
+
+func (a *App) openHistory() {
+	showHistory(a.mw)
+}
+
+func (a *App) about() {
+	walk.MsgBox(a.mw, i18n.T("about.title"), i18n.T("about.text", "version", Version), walk.MsgBoxIconInformation|walk.MsgBoxOK)
+}
+
+func exeDir() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Dir(exe), nil
+}
+
+func randomPassword() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
+}
+
+func reasonOf(err error) string {
+	switch {
+	case err == nil:
+		return "正常断开"
+	case errors.Is(err, io.EOF):
+		return "对端关闭"
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return "网络错误: " + err.Error()
+	}
+	return err.Error()
+}
+
+func hostOnly(addr string) string {
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
+	}
+	return addr
+}
+
+// ---- 输入转发 ----
+
+const (
+	btnLeft   = 0
+	btnRight  = 1
+	btnMiddle = 2
+)
+
+func (a *App) sendMouseMove(x, y int) {
+	buf := make([]byte, 4)
+	binary.BigEndian.PutUint16(buf[0:2], uint16(x))
+	binary.BigEndian.PutUint16(buf[2:4], uint16(y))
+	a.sess.Send(&proto.Frame{Chan: proto.ChanInput, Type: proto.InputMouseMove, Payload: buf})
+}
+
+func (a *App) sendMouseButton(x, y, button int, down bool) {
+	buf := make([]byte, 6)
+	buf[0] = byte(button)
+	if down {
+		buf[1] = 1
+	}
+	binary.BigEndian.PutUint16(buf[2:4], uint16(x))
+	binary.BigEndian.PutUint16(buf[4:6], uint16(y))
+	a.sess.Send(&proto.Frame{Chan: proto.ChanInput, Type: proto.InputMouseButton, Payload: buf})
+}
+
+func (a *App) sendMouseWheel(x, y, delta int) {
+	buf := make([]byte, 6)
+	binary.BigEndian.PutUint16(buf[0:2], uint16(int16(delta)))
+	binary.BigEndian.PutUint16(buf[2:4], uint16(x))
+	binary.BigEndian.PutUint16(buf[4:6], uint16(y))
+	a.sess.Send(&proto.Frame{Chan: proto.ChanInput, Type: proto.InputMouseWheel, Payload: buf})
+}
+
+func (a *App) sendKey(vk uint32, down bool) {
+	buf := make([]byte, 4)
+	binary.BigEndian.PutUint16(buf[0:2], uint16(vk))
+	if down {
+		buf[2] = 1
+	}
+	if extendedKey(vk) {
+		buf[3] = 1
+	}
+	a.sess.Send(&proto.Frame{Chan: proto.ChanInput, Type: proto.InputKey, Payload: buf})
+}
+
+// extendedKey 判断是否为扩展键（方向键、Insert/Delete/Home/End/PageUp/PageDown、
+// 右 Ctrl/Alt、小键盘 / 和 Enter）。
+func extendedKey(vk uint32) bool {
+	switch vk {
+	case 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+		0x2D, 0x2E, 0xA3, 0xA5, 0x6F:
+		return true
+	}
+	return false
+}

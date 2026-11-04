@@ -1,0 +1,365 @@
+// FarDesk 受控端 agent：采集屏幕 → 分块编码 → 反向连接主控端推流，
+// 并通过 SendInput 注入主控端下发的键鼠事件、同步文本剪贴板。
+package main
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"sync"
+	"syscall"
+	"time"
+
+	"fardesk/internal/capture"
+	"fardesk/internal/clipboard"
+	"fardesk/internal/encode"
+	"fardesk/internal/input"
+	"fardesk/internal/proto"
+	"fardesk/internal/transport"
+)
+
+const agentVersion = "0.4.0-m4"
+
+// initLog 将日志写入 %LOCALAPPDATA%\FarDesk\agent.log（无控制台时仍可排查问题）。
+func initLog() {
+	dir := ""
+	if base, err := os.UserCacheDir(); err == nil {
+		dir = filepath.Join(base, "FarDesk")
+	}
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "agent.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	log.SetOutput(f)
+	log.SetFlags(log.LstdFlags)
+}
+
+// agentStats 推流统计，每秒采样后上报主控端
+type agentStats struct {
+	mu          sync.Mutex
+	frames      int64
+	bytes       int64
+	encodeNanos int64
+	last        time.Time
+	fps         float64
+	kbps        float64
+	encodeMS    float64
+}
+
+func (s *agentStats) frame(size int, enc time.Duration) {
+	s.mu.Lock()
+	s.frames++
+	s.bytes += int64(size)
+	s.encodeNanos += int64(enc)
+	s.mu.Unlock()
+}
+
+func (s *agentStats) sample() (fps, kbps, encodeMS float64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if elapsed := now.Sub(s.last).Seconds(); elapsed > 0 {
+		s.fps = float64(s.frames) / elapsed
+		s.kbps = float64(s.bytes) / elapsed / 1024
+	}
+	if s.frames > 0 {
+		s.encodeMS = float64(s.encodeNanos) / float64(s.frames) / float64(time.Millisecond)
+	}
+	s.frames, s.bytes, s.encodeNanos = 0, 0, 0
+	s.last = now
+	return s.fps, s.kbps, s.encodeMS
+}
+
+func main() {
+	initLog()
+
+	var (
+		server  = flag.String("c", "127.0.0.1:48731", "主控端地址 host:port")
+		pass    = flag.String("pass", "", "连接密码（默认取 FARDESK_PASS 环境变量）")
+		mode    = flag.String("mode", "tcp", "传输模式（阶段一固定 tcp）")
+		fps     = flag.Int("fps", 30, "采集帧率 (30/60)")
+		quality = flag.Int("quality", 90, "JPEG 质量 (50-95)")
+		tile    = flag.Int("tile", 32, "脏块尺寸")
+	)
+	flag.Parse()
+
+	if *pass == "" {
+		*pass = os.Getenv("FARDESK_PASS")
+	}
+	if *pass == "" {
+		log.Fatalf("缺少连接密码：请通过 -pass 或 FARDESK_PASS 提供")
+	}
+
+	if *mode != "tcp" {
+		log.Fatalf("阶段一仅支持 TCP；QUIC 将在 modern 分支提供（见技术方案 §13）")
+	}
+	if *fps < 1 {
+		*fps = 30
+	}
+	if *quality < 1 || *quality > 100 {
+		*quality = 90
+	}
+
+	capture.InitDPI()
+
+	conn, err := transport.DialTCP(*server, 5*time.Second)
+	if err != nil {
+		log.Fatalf("连接主控端失败: %v", err)
+	}
+	defer conn.Close()
+
+	hostname, _ := os.Hostname()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	hello := proto.Hello{
+		OS:        fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
+		Hostname:  hostname,
+		Agent:     agentVersion,
+		Transport: "tcp",
+	}
+	info, err := proto.ClientHandshake(conn, hello, *pass)
+	if err != nil {
+		log.Fatalf("握手失败: %v", err)
+	}
+	_ = conn.SetDeadline(time.Time{})
+	log.Printf("已连接主控端 %s [tcp]", conn.RemoteAddr())
+
+	// 文件传输旁路连接同样由 agent 反向拨号到主控端数据端口
+	dataAddr := ""
+	if info.DataPort > 0 {
+		if host, _, e := net.SplitHostPort(*server); e == nil {
+			dataAddr = net.JoinHostPort(host, strconv.Itoa(info.DataPort))
+		}
+	}
+	if dataAddr == "" {
+		log.Printf("主控端未提供数据端口，文件传输不可用")
+	} else {
+		log.Printf("文件传输数据端口: %s", dataAddr)
+	}
+
+	cap, err := capture.New()
+	if err != nil {
+		log.Fatalf("初始化屏幕采集失败: %v", err)
+	}
+	defer cap.Close()
+
+	enc := encode.New(*tile)
+	st := &agentStats{last: time.Now()}
+	clipW := &clipboard.Watcher{}
+	clipW.Mark()
+
+	done := make(chan error, 1)
+	// fpsCh 接收主控端下发的采集帧率调整（文件传输期间降帧），0 表示暂停采集。
+	fpsCh := make(chan int, 1)
+	go readCtrl(conn, done, clipW, dataAddr, fpsCh)
+
+	frameTicker := time.NewTicker(time.Second / time.Duration(*fps))
+	defer frameTicker.Stop()
+	statsTicker := time.NewTicker(time.Second)
+	defer statsTicker.Stop()
+	clipTicker := time.NewTicker(500 * time.Millisecond)
+	defer clipTicker.Stop()
+	cursorTicker := time.NewTicker(50 * time.Millisecond)
+	defer cursorTicker.Stop()
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+
+	var captureErrOnce bool
+	var tickCount int
+	var lastCX, lastCY = -1, -1
+	var lastCVisible bool
+
+	for {
+		select {
+		case err := <-done:
+			log.Printf("连接结束: %v", err)
+			return
+		case <-sig:
+			log.Printf("收到退出信号，断开连接")
+			return
+
+		case v := <-fpsCh:
+			if v <= 0 {
+				frameTicker.Stop()
+				log.Printf("主控端请求暂停采集")
+				continue
+			}
+			if v > 120 {
+				v = 120
+			}
+			frameTicker.Reset(time.Second / time.Duration(v))
+			log.Printf("采集帧率调整为 %d fps", v)
+
+		case <-frameTicker.C:
+			frame, err := cap.Capture()
+			if err != nil {
+				if !captureErrOnce {
+					log.Printf("屏幕采集失败: %v", err)
+					captureErrOnce = true
+				}
+				continue
+			}
+			captureErrOnce = false
+
+			start := time.Now()
+			begin, tiles, err := enc.Encode(frame, *quality)
+			encDur := time.Since(start)
+			if err != nil {
+				log.Printf("编码失败: %v", err)
+				continue
+			}
+			if begin == nil {
+				continue
+			}
+			if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanVideo, Type: proto.VideoFrameBegin, Payload: begin}); err != nil {
+				log.Printf("发送帧头失败: %v", err)
+				return
+			}
+			size := len(begin)
+			for _, t := range tiles {
+				if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanVideo, Type: proto.VideoFrameTile, Payload: t}); err != nil {
+					log.Printf("发送画面失败: %v", err)
+					return
+				}
+				size += len(t)
+			}
+			st.frame(size, encDur)
+
+		case <-statsTicker.C:
+			fpsNow, kbps, encMS := st.sample()
+			payload, _ := json.Marshal(map[string]float64{
+				"fps":      fpsNow,
+				"kbps":     kbps,
+				"encodeMs": encMS,
+			})
+			if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanCtrl, Type: proto.CtrlStats, Payload: payload}); err != nil {
+				log.Printf("发送统计失败: %v", err)
+				return
+			}
+			tickCount++
+			if tickCount%5 == 0 {
+				log.Printf("推流 %.1f fps | %.1f KB/s | 编码 %.1f ms", fpsNow, kbps, encMS)
+			}
+
+		case <-clipTicker.C:
+			if clipW.Changed() {
+				text, ok := clipboard.ReadText()
+				if ok && text != "" {
+					if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanClip, Type: proto.ClipText, Payload: []byte(text)}); err != nil {
+						log.Printf("发送剪贴板失败: %v", err)
+						return
+					}
+				}
+			}
+
+		case <-cursorTicker.C:
+			x, y, visible := capture.Cursor()
+			if x == lastCX && y == lastCY && visible == lastCVisible {
+				continue
+			}
+			lastCX, lastCY, lastCVisible = x, y, visible
+			payload := make([]byte, 5)
+			binary.BigEndian.PutUint16(payload[0:2], uint16(x))
+			binary.BigEndian.PutUint16(payload[2:4], uint16(y))
+			if visible {
+				payload[4] = 1
+			}
+			if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanCursor, Type: proto.CursorPos, Payload: payload}); err != nil {
+				log.Printf("发送光标失败: %v", err)
+				return
+			}
+		}
+	}
+}
+
+func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher, dataAddr string, fpsCh chan<- int) {
+	for {
+		f, err := conn.ReadFrame()
+		if err != nil {
+			done <- err
+			return
+		}
+		switch {
+		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlPing:
+			if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanCtrl, Type: proto.CtrlPong, Payload: f.Payload}); err != nil {
+				done <- err
+				return
+			}
+		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlSetFPS:
+			if len(f.Payload) >= 2 {
+				select {
+				case fpsCh <- int(binary.BigEndian.Uint16(f.Payload[:2])):
+				default:
+				}
+			}
+		case f.Chan == proto.ChanInput:
+			handleInput(f)
+		case f.Chan == proto.ChanClip && f.Type == proto.ClipText:
+			if clipboard.WriteText(string(f.Payload)) == nil {
+				clipW.Mark()
+			}
+		case f.Chan == proto.ChanFile:
+			handleFileFrame(conn, f, dataAddr)
+		}
+	}
+}
+
+// handleInput 把主控端下发的输入事件注入本机。坐标为远端图像像素坐标。
+func handleInput(f *proto.Frame) {
+	imgW, imgH := capture.ScreenSize()
+	switch f.Type {
+	case proto.InputMouseMove:
+		if len(f.Payload) < 4 {
+			return
+		}
+		_ = input.MouseMove(
+			int(binary.BigEndian.Uint16(f.Payload[0:2])),
+			int(binary.BigEndian.Uint16(f.Payload[2:4])),
+			imgW, imgH,
+		)
+	case proto.InputMouseButton:
+		if len(f.Payload) < 6 {
+			return
+		}
+		_ = input.MouseButton(
+			int(f.Payload[0]),
+			f.Payload[1] != 0,
+			int(binary.BigEndian.Uint16(f.Payload[2:4])),
+			int(binary.BigEndian.Uint16(f.Payload[4:6])),
+			imgW, imgH,
+		)
+	case proto.InputMouseWheel:
+		if len(f.Payload) < 6 {
+			return
+		}
+		_ = input.MouseWheel(
+			int(int16(binary.BigEndian.Uint16(f.Payload[0:2]))),
+			int(binary.BigEndian.Uint16(f.Payload[2:4])),
+			int(binary.BigEndian.Uint16(f.Payload[4:6])),
+			imgW, imgH,
+		)
+	case proto.InputKey:
+		if len(f.Payload) < 4 {
+			return
+		}
+		_ = input.Key(
+			binary.BigEndian.Uint16(f.Payload[0:2]),
+			f.Payload[2] != 0,
+			f.Payload[3] != 0,
+		)
+	}
+}

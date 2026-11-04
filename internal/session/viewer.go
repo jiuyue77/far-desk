@@ -1,0 +1,429 @@
+// Package session 主控端会话处理：握手、视频帧接收与画布合成、输入/剪贴板发送、连接详情统计。
+package session
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/draw"
+	"image/jpeg"
+	"log"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"fardesk/internal/proto"
+	"fardesk/internal/transport"
+)
+
+// Details 连接详情（技术方案 §7.6）
+type Details struct {
+	Hostname   string
+	OS         string
+	Agent      string
+	Protocol   string
+	RemoteAddr string
+	Width      int
+	Height     int
+	FPS        float64 // 最近一秒
+	KBps       float64
+	AvgFPS     float64 // 整个会话
+	AvgKBps    float64
+	EncodeMS   float64
+	RTTMS      float64
+	Duration   time.Duration
+	Bytes      int64
+	Started    time.Time
+}
+
+// Viewer 主控端会话
+type Viewer struct {
+	Password string
+	OnFrame  func(*image.RGBA)
+	OnStatus func(string)
+	OnCursor func(x, y int, visible bool)
+	// OnClipboard 收到远端剪贴板文本
+	OnClipboard func(string)
+	// OnDetails 每秒回调一次实时连接详情
+	OnDetails func(Details)
+	// OnEnd 会话结束回调（可写连接历史）
+	OnEnd func(Details, error)
+	// OnFile 收到 file 通道消息（目录浏览/文件操作/传输协商结果）
+	OnFile func(typ uint8, payload []byte)
+
+	// Inbox 待发送的输入/剪贴板帧；由调用方初始化。无会话时写入会被丢弃。
+	Inbox chan *proto.Frame
+
+	dataLn   *transport.TCPListener
+	dataPort int
+	tokenMu  sync.Mutex
+	tokens   map[string]chan proto.FrameConn
+	connMu   sync.Mutex
+	conn     proto.FrameConn
+	active   atomic.Bool
+}
+
+type agentStats struct {
+	EncodeMS float64 `json:"encodeMs"`
+	FPS      float64 `json:"fps"`
+	KBps     float64 `json:"kbps"`
+}
+
+type connStats struct {
+	mu          sync.Mutex
+	started     time.Time
+	totalFrames int64
+	totalBytes  int64
+	winFrames   int64
+	winBytes    int64
+	last        time.Time
+	fps         float64
+	kbps        float64
+	encodeMS    float64
+	rttMS       float64
+	w, h        int
+}
+
+// Handle 处理一个已建立的连接，阻塞直到断开
+func (v *Viewer) Handle(c proto.FrameConn) error {
+	defer c.Close()
+
+	started := time.Now()
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	hello, err := proto.ServerHandshake(c, v.Password, v.dataPort)
+	if err != nil {
+		v.status("握手失败: " + err.Error())
+		return err
+	}
+	_ = c.SetDeadline(time.Time{})
+	v.active.Store(true)
+	v.connMu.Lock()
+	v.conn = c
+	v.connMu.Unlock()
+	v.status(fmt.Sprintf("已连接 %s [%s]", hello.Hostname, c.Method()))
+	log.Printf("受控端已连接: host=%s os=%s agent=%s transport=%s addr=%s",
+		hello.Hostname, hello.OS, hello.Agent, c.Method(), c.RemoteAddr())
+
+	base := Details{
+		Hostname:   hello.Hostname,
+		OS:         hello.OS,
+		Agent:      hello.Agent,
+		Protocol:   c.Method(),
+		RemoteAddr: c.RemoteAddr().String(),
+		Started:    started,
+	}
+	st := &connStats{started: started, last: started}
+
+	v.drainInbox()
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		v.writeLoop(c, done)
+	}()
+	go func() {
+		defer wg.Done()
+		v.detailsLoop(st, base, done)
+	}()
+
+	err = v.readLoop(c, st)
+	close(done)
+	wg.Wait()
+	v.active.Store(false)
+	v.connMu.Lock()
+	v.conn = nil
+	v.connMu.Unlock()
+	v.clearTokens()
+
+	final := base
+	final.Duration = time.Since(started)
+	st.finalize(&final)
+	if v.OnEnd != nil {
+		v.OnEnd(final, err)
+	}
+	v.status("连接已断开")
+	return err
+}
+
+func (v *Viewer) readLoop(c proto.FrameConn, st *connStats) error {
+	var canvas *image.RGBA
+	pending := 0
+	for {
+		f, err := c.ReadFrame()
+		if err != nil {
+			return err
+		}
+		st.addBytes(len(f.Payload))
+		switch f.Chan {
+		case proto.ChanCtrl:
+			switch f.Type {
+			case proto.CtrlPing:
+				_ = c.WriteFrame(&proto.Frame{Chan: proto.ChanCtrl, Type: proto.CtrlPong, Payload: f.Payload})
+			case proto.CtrlPong:
+				if len(f.Payload) >= 8 {
+					sent := int64(binary.BigEndian.Uint64(f.Payload[:8]))
+					st.setRTT(float64(time.Since(time.Unix(0, sent))) / float64(time.Millisecond))
+				}
+			case proto.CtrlStats:
+				var s agentStats
+				if json.Unmarshal(f.Payload, &s) == nil {
+					st.setEncode(s.EncodeMS)
+				}
+			}
+		case proto.ChanVideo:
+			switch f.Type {
+			case proto.VideoFrameBegin:
+				w, h, count, err := parseBegin(f.Payload)
+				if err != nil {
+					log.Printf("帧头解析失败: %v", err)
+					continue
+				}
+				if canvas == nil || canvas.Rect.Dx() != w || canvas.Rect.Dy() != h {
+					canvas = image.NewRGBA(image.Rect(0, 0, w, h))
+				}
+				pending = count
+			case proto.VideoFrameTile:
+				if canvas == nil {
+					continue
+				}
+				x, y, w, h, data, err := parseTile(f.Payload)
+				if err != nil {
+					log.Printf("瓦片解析失败: %v", err)
+					continue
+				}
+				if x+w > canvas.Rect.Dx() || y+h > canvas.Rect.Dy() {
+					continue
+				}
+				img, err := jpeg.Decode(bytes.NewReader(data))
+				if err != nil {
+					log.Printf("JPEG 解码失败: %v", err)
+				} else {
+					draw.Draw(canvas, image.Rect(x, y, x+w, y+h), img, img.Bounds().Min, draw.Src)
+				}
+				if pending > 0 {
+					pending--
+				}
+				if pending == 0 {
+					st.addFrame(canvas.Rect.Dx(), canvas.Rect.Dy())
+					if v.OnFrame != nil {
+						v.OnFrame(canvas)
+					}
+				}
+			}
+		case proto.ChanCursor:
+			if f.Type == proto.CursorPos && len(f.Payload) >= 5 && v.OnCursor != nil {
+				x := int(binary.BigEndian.Uint16(f.Payload[0:2]))
+				y := int(binary.BigEndian.Uint16(f.Payload[2:4]))
+				v.OnCursor(x, y, f.Payload[4] != 0)
+			}
+		case proto.ChanClip:
+			if f.Type == proto.ClipText && v.OnClipboard != nil {
+				v.OnClipboard(string(f.Payload))
+			}
+		case proto.ChanFile:
+			if v.OnFile != nil {
+				v.OnFile(f.Type, f.Payload)
+			}
+		}
+	}
+}
+
+// writeLoop 发送输入/剪贴板事件，并每秒发一次 PING 测量 RTT
+func (v *Viewer) writeLoop(c proto.FrameConn, done <-chan struct{}) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case f := <-v.Inbox:
+			if f == nil {
+				continue
+			}
+			if err := c.WriteFrame(f); err != nil {
+				_ = c.Close()
+				return
+			}
+		case <-ticker.C:
+			buf := make([]byte, 8)
+			binary.BigEndian.PutUint64(buf, uint64(time.Now().UnixNano()))
+			if err := c.WriteFrame(&proto.Frame{Chan: proto.ChanCtrl, Type: proto.CtrlPing, Payload: buf}); err != nil {
+				_ = c.Close()
+				return
+			}
+		}
+	}
+}
+
+func (v *Viewer) detailsLoop(st *connStats, base Details, done <-chan struct{}) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+			st.sample()
+			if v.OnDetails == nil {
+				continue
+			}
+			d := base
+			d.Started = st.started
+			d.Duration = time.Since(st.started)
+			st.apply(&d)
+			v.OnDetails(d)
+		}
+	}
+}
+
+// Send 非阻塞投递一帧（输入/剪贴板），无会话或队列满时丢弃
+func (v *Viewer) Send(f *proto.Frame) {
+	if v.Inbox == nil {
+		return
+	}
+	select {
+	case v.Inbox <- f:
+	default:
+	}
+}
+
+// SetRemoteFPS 请求受控端调整采集帧率（0 表示暂停），用于文件传输期间让出带宽。
+func (v *Viewer) SetRemoteFPS(fps int) {
+	if !v.active.Load() {
+		return
+	}
+	if fps < 0 {
+		fps = 0
+	}
+	if fps > 120 {
+		fps = 120
+	}
+	buf := make([]byte, 2)
+	binary.BigEndian.PutUint16(buf, uint16(fps))
+	v.Send(&proto.Frame{Chan: proto.ChanCtrl, Type: proto.CtrlSetFPS, Payload: buf})
+}
+
+// Disconnect 主动断开当前会话（可在任意协程调用）。
+func (v *Viewer) Disconnect() {
+	v.connMu.Lock()
+	c := v.conn
+	v.connMu.Unlock()
+	if c != nil {
+		_ = c.Close()
+	}
+}
+
+func (v *Viewer) drainInbox() {
+	if v.Inbox == nil {
+		return
+	}
+	for {
+		select {
+		case <-v.Inbox:
+		default:
+			return
+		}
+	}
+}
+
+func (v *Viewer) status(s string) {
+	if v.OnStatus != nil {
+		v.OnStatus(s)
+	}
+}
+
+func (s *connStats) addFrame(w, h int) {
+	s.mu.Lock()
+	s.totalFrames++
+	s.winFrames++
+	if w > 0 && h > 0 {
+		s.w, s.h = w, h
+	}
+	s.mu.Unlock()
+}
+
+func (s *connStats) addBytes(n int) {
+	s.mu.Lock()
+	s.totalBytes += int64(n)
+	s.winBytes += int64(n)
+	s.mu.Unlock()
+}
+
+func (s *connStats) setEncode(v float64) {
+	s.mu.Lock()
+	s.encodeMS = v
+	s.mu.Unlock()
+}
+
+func (s *connStats) setRTT(v float64) {
+	s.mu.Lock()
+	s.rttMS = v
+	s.mu.Unlock()
+}
+
+// sample 每秒采样一次实时帧率/码率
+func (s *connStats) sample() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if elapsed := now.Sub(s.last).Seconds(); elapsed > 0 {
+		s.fps = float64(s.winFrames) / elapsed
+		s.kbps = float64(s.winBytes) / elapsed / 1024
+	}
+	s.winFrames, s.winBytes = 0, 0
+	s.last = now
+}
+
+func (s *connStats) apply(d *Details) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d.FPS, d.KBps = s.fps, s.kbps
+	d.EncodeMS, d.RTTMS = s.encodeMS, s.rttMS
+	d.Width, d.Height = s.w, s.h
+	d.Bytes = s.totalBytes
+}
+
+func (s *connStats) finalize(d *Details) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if elapsed := time.Since(s.started).Seconds(); elapsed > 0 {
+		d.AvgFPS = float64(s.totalFrames) / elapsed
+		d.AvgKBps = float64(s.totalBytes) / elapsed / 1024
+	}
+	d.FPS, d.KBps = s.fps, s.kbps
+	d.EncodeMS, d.RTTMS = s.encodeMS, s.rttMS
+	d.Width, d.Height = s.w, s.h
+	d.Bytes = s.totalBytes
+}
+
+func parseBegin(p []byte) (w, h, count int, err error) {
+	const header = 12
+	if len(p) < header {
+		return 0, 0, 0, fmt.Errorf("帧头长度不足: %d", len(p))
+	}
+	w = int(binary.BigEndian.Uint16(p[0:2]))
+	h = int(binary.BigEndian.Uint16(p[2:4]))
+	count = int(binary.BigEndian.Uint16(p[10:12]))
+	if w <= 0 || h <= 0 || count <= 0 {
+		return 0, 0, 0, fmt.Errorf("帧头数值非法: %dx%d count=%d", w, h, count)
+	}
+	return w, h, count, nil
+}
+
+func parseTile(p []byte) (x, y, w, h int, data []byte, err error) {
+	if len(p) < 8 {
+		return 0, 0, 0, 0, nil, fmt.Errorf("瓦片头长度不足: %d", len(p))
+	}
+	x = int(binary.BigEndian.Uint16(p[0:2]))
+	y = int(binary.BigEndian.Uint16(p[2:4]))
+	w = int(binary.BigEndian.Uint16(p[4:6]))
+	h = int(binary.BigEndian.Uint16(p[6:8]))
+	data = p[8:]
+	if w <= 0 || h <= 0 || len(data) == 0 {
+		return 0, 0, 0, 0, nil, fmt.Errorf("瓦片数据非法")
+	}
+	return x, y, w, h, data, nil
+}

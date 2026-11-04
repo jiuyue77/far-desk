@@ -1,0 +1,193 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"sync"
+	"time"
+
+	"fardesk/internal/filemgr"
+	"fardesk/internal/proto"
+	"fardesk/internal/transport"
+	"fardesk/internal/xfer"
+)
+
+var (
+	xferMu    sync.Mutex
+	xferTable = map[uint32]*xfer.Transfer{}
+)
+
+func registerXfer(t *xfer.Transfer) {
+	xferMu.Lock()
+	xferTable[t.ID] = t
+	xferMu.Unlock()
+}
+
+func unregisterXfer(id uint32) {
+	xferMu.Lock()
+	delete(xferTable, id)
+	xferMu.Unlock()
+}
+
+func setXferStarts(id uint32, starts []int64) {
+	xferMu.Lock()
+	t := xferTable[id]
+	xferMu.Unlock()
+	if t != nil {
+		t.SetStarts(starts)
+	}
+}
+
+// handleFileFrame 处理主控端下发的文件通道请求
+func handleFileFrame(conn proto.FrameConn, f *proto.Frame, dataAddr string) {
+	switch f.Type {
+	case proto.FileMsgDrivesReq:
+		writeFileJSON(conn, proto.FileMsgDrivesResp, filemgr.Drives())
+	case proto.FileMsgListReq:
+		var req proto.FileListReq
+		resp := proto.FileListResp{}
+		if err := json.Unmarshal(f.Payload, &req); err != nil {
+			resp.Err = err.Error()
+		} else {
+			resp.Path = req.Path
+			entries, err := filemgr.List(req.Path)
+			resp.Entries = entries
+			if err != nil {
+				resp.Err = err.Error()
+			}
+		}
+		writeFileJSON(conn, proto.FileMsgListResp, resp)
+	case proto.FileMsgOpReq:
+		var req proto.FileOpReq
+		resp := proto.FileOpResp{}
+		if err := json.Unmarshal(f.Payload, &req); err != nil {
+			resp.Err = err.Error()
+		} else {
+			var err error
+			switch req.Op {
+			case "mkdir":
+				err = filemgr.Mkdir(req.Path)
+			case "delete":
+				err = filemgr.Delete(req.Path)
+			case "rename":
+				err = filemgr.Rename(req.Path, req.Dest)
+			case "move":
+				err = filemgr.Move(req.Path, req.Dest)
+			default:
+				err = fmt.Errorf("未知操作: %s", req.Op)
+			}
+			resp.OK = err == nil
+			if err != nil {
+				resp.Err = err.Error()
+			}
+		}
+		writeFileJSON(conn, proto.FileMsgOpResp, resp)
+	case proto.FileMsgXferBegin:
+		var b proto.FileXferBegin
+		if err := json.Unmarshal(f.Payload, &b); err != nil {
+			log.Printf("传输协商解析失败: %v", err)
+			return
+		}
+		go runTransfer(conn, b, dataAddr)
+	case proto.FileMsgXferResume:
+		var r proto.FileXferResume
+		if err := json.Unmarshal(f.Payload, &r); err == nil {
+			setXferStarts(r.ID, r.Starts)
+		}
+	}
+}
+
+// runTransfer 协商后由 agent 反向拨号建立旁路连接并执行收发
+func runTransfer(conn proto.FrameConn, b proto.FileXferBegin, dataAddr string) {
+	streams := b.Streams
+	if streams < 1 {
+		streams = 1
+	}
+	var role xfer.Role
+	var files []proto.XferFile
+	var err error
+	if b.Direction == "download" {
+		role = xfer.RoleSend
+		files, err = xfer.Expand(b.Sources, b.TargetDir)
+	} else {
+		role = xfer.RoleReceive
+		files = b.Files
+	}
+	if err != nil {
+		writeFileJSON(conn, proto.FileMsgXferReady, proto.FileXferReady{ID: b.ID, Err: err.Error()})
+		return
+	}
+	if dataAddr == "" {
+		writeFileJSON(conn, proto.FileMsgXferReady, proto.FileXferReady{ID: b.ID, Err: "主控端未启用文件数据传输端口"})
+		return
+	}
+
+	connCh := make(chan proto.FrameConn, streams)
+	t := xfer.NewWithChan(b.ID, b.Token, role, files, streams, connCh)
+	registerXfer(t)
+	defer unregisterXfer(b.ID)
+
+	// 上传方向 agent 是接收方：扫描已有远端文件，回传续传偏移并在本地预置。
+	if role == xfer.RoleReceive {
+		starts := xfer.ExistingStarts(files)
+		t.SetStarts(starts)
+		writeFileJSON(conn, proto.FileMsgXferResume, proto.FileXferResume{ID: b.ID, Starts: starts})
+	}
+	writeFileJSON(conn, proto.FileMsgXferReady, proto.FileXferReady{ID: b.ID, OK: true, Files: files})
+
+	attached := make([]proto.FrameConn, 0, streams)
+	for i := 0; i < streams; i++ {
+		c, derr := dialData(dataAddr, b.Token)
+		if derr != nil {
+			for _, cc := range attached {
+				_ = cc.Close()
+			}
+			writeFileJSON(conn, proto.FileMsgXferEnd, proto.FileXferEnd{ID: b.ID, Err: "数据连接失败: " + derr.Error()})
+			return
+		}
+		attached = append(attached, c)
+		t.Attach(c)
+	}
+	err = t.Wait()
+
+	end := proto.FileXferEnd{
+		ID:        b.ID,
+		OK:        err == nil,
+		Bytes:     t.Progress(),
+		ElapsedMS: t.Elapsed().Milliseconds(),
+	}
+	if err != nil {
+		end.Err = err.Error()
+	}
+	writeFileJSON(conn, proto.FileMsgXferEnd, end)
+	log.Printf("文件传输 #%d 结束: 文件 %d 个, %.1f MB, %s",
+		b.ID, len(files), float64(end.Bytes)/(1<<20), t.Elapsed().Truncate(time.Millisecond))
+}
+
+// dialData 建立一条旁路数据连接：MAGIC(4) + token(32)
+func dialData(addr, token string) (proto.FrameConn, error) {
+	c, err := transport.DialRawTCP(addr, 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	hdr := make([]byte, 4+len(token))
+	copy(hdr[:4], xfer.Magic[:])
+	copy(hdr[4:], token)
+	if _, err := c.Write(hdr); err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	return transport.WrapTCP(c), nil
+}
+
+func writeFileJSON(conn proto.FrameConn, typ uint8, v interface{}) {
+	payload, err := json.Marshal(v)
+	if err != nil {
+		log.Printf("序列化文件消息失败: %v", err)
+		return
+	}
+	if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanFile, Type: typ, Payload: payload}); err != nil {
+		log.Printf("发送文件消息失败: %v", err)
+	}
+}

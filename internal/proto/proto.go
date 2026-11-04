@@ -1,0 +1,127 @@
+// Package proto 定义 FarDesk 的帧格式、通道与消息类型。
+//
+// 帧格式（大端）：
+//
+//	┌────────┬────────┬──────────┬─────────┐
+//	│ Chan(1)│ Type(1)│ Len(4)   │ Payload │
+//	└────────┴────────┴──────────┴─────────┘
+package proto
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"time"
+)
+
+// HeaderSize 帧头长度：Chan(1) + Type(1) + Len(4)
+const HeaderSize = 6
+
+// MaxPayload 单帧负载上限（防止恶意长度导致内存分配）
+const MaxPayload = 32 << 20
+
+// 通道定义
+const (
+	ChanCtrl   uint8 = 0
+	ChanVideo  uint8 = 1
+	ChanInput  uint8 = 2
+	ChanFile   uint8 = 3
+	ChanClip   uint8 = 4
+	ChanCursor uint8 = 5
+)
+
+// ctrl 通道消息类型
+const (
+	CtrlHello         uint8 = 1
+	CtrlAuthChallenge uint8 = 2
+	CtrlAuthResponse  uint8 = 3
+	CtrlOK            uint8 = 4
+	CtrlErr           uint8 = 5
+	CtrlPing          uint8 = 6
+	CtrlPong          uint8 = 7
+	CtrlStats         uint8 = 8 // agent → viewer，JSON：编码耗时/帧率/码率
+	CtrlSetFPS        uint8 = 9 // viewer → agent，fps(2)：调整采集帧率，0 表示暂停
+)
+
+// video 通道消息类型
+const (
+	VideoFrameBegin uint8 = 1
+	VideoFrameTile  uint8 = 2
+)
+
+// input 通道消息类型（viewer → agent）
+//
+//	MouseMove   : x(2) y(2)                     图像坐标
+//	MouseButton : button(1) down(1) x(2) y(2)    button: 0=左 1=右 2=中
+//	MouseWheel  : delta(2, 有符号) x(2) y(2)
+//	Key         : vk(2) down(1) extended(1)
+const (
+	InputMouseMove   uint8 = 1
+	InputMouseButton uint8 = 2
+	InputMouseWheel  uint8 = 3
+	InputKey         uint8 = 4
+)
+
+// clip 通道消息类型
+const (
+	ClipText uint8 = 1 // UTF-8 文本
+)
+
+// cursor 通道消息类型
+const (
+	CursorPos uint8 = 1 // x(2) y(2) visible(1)
+)
+
+// Frame 一个协议帧
+type Frame struct {
+	Chan    uint8
+	Type    uint8
+	Payload []byte
+}
+
+// FrameConn 传输层抽象：TCP 与 QUIC 均实现该接口
+type FrameConn interface {
+	ReadFrame() (*Frame, error)
+	WriteFrame(f *Frame) error
+	SetDeadline(t time.Time) error
+	Close() error
+	RemoteAddr() net.Addr
+	// Method 返回传输方式："tcp" / "quic"
+	Method() string
+}
+
+// ReadFrame 从 r 读取一个完整帧
+func ReadFrame(r io.Reader) (*Frame, error) {
+	var hdr [HeaderSize]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, err
+	}
+	length := binary.BigEndian.Uint32(hdr[2:6])
+	if length > MaxPayload {
+		return nil, fmt.Errorf("帧负载过大: %d", length)
+	}
+	f := &Frame{Chan: hdr[0], Type: hdr[1]}
+	if length > 0 {
+		f.Payload = make([]byte, length)
+		if _, err := io.ReadFull(r, f.Payload); err != nil {
+			return nil, err
+		}
+	}
+	return f, nil
+}
+
+// WriteFrameTo 向 w 写出一个完整帧（一次 Write，避免多次系统调用）
+func WriteFrameTo(w io.Writer, f *Frame) error {
+	buf := make([]byte, HeaderSize+len(f.Payload))
+	buf[0] = f.Chan
+	buf[1] = f.Type
+	binary.BigEndian.PutUint32(buf[2:6], uint32(len(f.Payload)))
+	copy(buf[HeaderSize:], f.Payload)
+	_, err := w.Write(buf)
+	return err
+}
+
+// ErrPeerClosed 对端主动关闭
+var ErrPeerClosed = errors.New("对端已断开")
