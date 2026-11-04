@@ -3,6 +3,7 @@
 package deploy
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
@@ -33,6 +34,8 @@ func Prepare(ip, user, password string) (notes []string, err error) {
 		defer restore()
 	}
 
+	var errs []string
+
 	type item struct {
 		key   string
 		name  string
@@ -52,12 +55,16 @@ func Prepare(ip, user, password string) (notes []string, err error) {
 		}
 		if e := regAdd(ip, it.key, it.name, it.value); e != nil {
 			// 远程注册表不可用（未启动/被禁用）：改用 SYSTEM 临时服务在目标机本地执行
-			if e2 := regAddViaService(ip, it.key, it.name, it.value); e2 != nil {
-				err = fmt.Errorf("%s 失败: %v", it.desc, e)
+			e2 := regAddViaService(ip, it.key, it.name, it.value)
+			if e2 != nil {
+				errs = append(errs, fmt.Sprintf("%s 失败（远程注册表: %v；临时服务: %v）", it.desc, e, e2))
 				continue
 			}
 		}
 		notes = append(notes, it.desc)
+	}
+	if len(errs) > 0 {
+		err = errors.New(strings.Join(errs, "；"))
 	}
 	return notes, err
 }
@@ -103,8 +110,10 @@ func serviceStartType(ip, name string) string {
 }
 
 // regQuery 读取远程 DWORD 值。
+//
+// 远程路径必须写成 \\<ip>\HKLM\<子键>：省略 HKLM 会被 reg.exe 判为「无效项名」。
 func regQuery(ip, key, name string) (uint32, bool) {
-	cmd := exec.Command("reg.exe", "query", `\\`+ip+`\`+key, "/v", name)
+	cmd := exec.Command("reg.exe", "query", `\\`+ip+`\HKLM\`+key, "/v", name)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -129,7 +138,7 @@ func regQuery(ip, key, name string) (uint32, bool) {
 
 // regAdd 通过远程注册表写入 DWORD。
 func regAdd(ip, key, name string, value uint32) error {
-	cmd := exec.Command("reg.exe", "add", `\\`+ip+`\`+key,
+	cmd := exec.Command("reg.exe", "add", `\\`+ip+`\HKLM\`+key,
 		"/v", name, "/t", "REG_DWORD", "/d", strconv.FormatUint(uint64(value), 10), "/f")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.CombinedOutput()
@@ -144,7 +153,9 @@ func regAdd(ip, key, name string, value uint32) error {
 // 真正的判断交给调用方随后的 C$ 连接是否成功。
 func regAddViaService(ip, key, name string, value uint32) error {
 	_, _ = sc(ip, "delete", fixSvcName)
-	binPath := `cmd.exe /c reg add "HKLM\` + key + `" /v ` + name +
+	// 键路径不含空格，故意不加引号：binPath 里的引号会被 sc.exe 原样保留，
+	// 再经 cmd 解析容易变形导致 reg 报「无效项名」。
+	binPath := `cmd.exe /c reg add HKLM\` + key + ` /v ` + name +
 		` /t REG_DWORD /d ` + strconv.FormatUint(uint64(value), 10) + ` /f`
 	if out, err := sc(ip, "create", fixSvcName, "binPath=", binPath, "start=", "demand"); err != nil {
 		return fmt.Errorf("%v（%s）", err, strings.TrimSpace(out))
