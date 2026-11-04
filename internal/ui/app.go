@@ -56,8 +56,9 @@ type textBinding struct {
 
 // App 应用状态
 type App struct {
-	mw  *walk.MainWindow
-	bar *walk.Composite
+	mw   *walk.MainWindow
+	bar  *walk.Composite
+	icon *walk.Icon
 
 	settings store.Settings
 	devices  *devmgr.Manager
@@ -65,7 +66,7 @@ type App struct {
 	treeView *walk.TreeView
 	remote   *remoteView
 	status   *walk.Label
-	info     *walk.Label
+	info     *walk.LinkLabel
 	quality  *walk.Label
 
 	actAddDevice   *walk.Action
@@ -183,8 +184,8 @@ func (a *App) initSession() error {
 			a.detailMu.Unlock()
 			a.markConnected()
 			a.ui(func() {
-				a.info.SetText(fmt.Sprintf("%s · %dx%d · %.1f fps · %.0f KB/s · RTT %.1f ms",
-					strings.ToUpper(d.Protocol), d.Width, d.Height, d.FPS, d.KBps, d.RTTMS))
+				a.info.SetText(infoLink(fmt.Sprintf("%s · %dx%d · %.1f fps · %.0f KB/s · RTT %.1f ms",
+					strings.ToUpper(d.Protocol), d.Width, d.Height, d.FPS, d.KBps, d.RTTMS)))
 			})
 		},
 		OnEnd: func(d session.Details, err error) {
@@ -224,6 +225,11 @@ func (a *App) buildWindow() error {
 		return err
 	}
 	a.mw = mw
+	// 窗口与任务栏图标取自 exe 内嵌资源；失败时保持系统默认图标。
+	a.icon = appIcon()
+	if a.icon != nil {
+		_ = mw.SetIcon(a.icon)
+	}
 	mw.SetTitle(i18n.T("app.title"))
 	mw.SetSize(initialSize(mw.DPI()))
 	mw.SetLayout(walk.NewVBoxLayout())
@@ -275,15 +281,22 @@ func (a *App) buildWindow() error {
 	if a.status, err = walk.NewLabel(footer); err != nil {
 		return err
 	}
-	if a.info, err = walk.NewLabel(footer); err != nil {
+	if a.info, err = walk.NewLinkLabel(footer); err != nil {
 		return err
 	}
 	if a.quality, err = walk.NewLabel(footer); err != nil {
 		return err
 	}
-	if err := a.info.SetTextAlignment(walk.AlignFar); err != nil {
-		return err
-	}
+	// 中间段只展示关键指标，且整段做成链接：点击后弹出完整连接详情。
+	_ = a.info.SetToolTipText(i18n.T("status.infoTooltip"))
+	a.info.LinkActivated().Attach(func(*walk.LinkLabelLink) {
+		a.detailMu.Lock()
+		started := !a.details.Started.IsZero()
+		a.detailMu.Unlock()
+		if started {
+			a.openDetails()
+		}
+	})
 	if err := a.quality.SetTextAlignment(walk.AlignFar); err != nil {
 		return err
 	}
@@ -927,7 +940,17 @@ func (a *App) connectSelected() {
 		pass = ""
 	}
 	user := target.AdminUser
-	if pass == "" || user == "" {
+	// 空密码也是有效凭据：设备里标记过 EmptyPassword 就不再重复弹框要密码。
+	hasCred := user != "" && (pass != "" || target.EmptyPassword)
+	if !hasCred {
+		// 先尝试复用本机凭据管理器中 mstsc 保存的凭据，省去重复输入
+		if u, p, ok := deploy.SavedCredential(target.IP); ok {
+			user, pass = u, p
+			hasCred = true
+			a.setStatus(i18n.T("connect.savedCred", "user", user))
+		}
+	}
+	if !hasCred {
 		u, p, ok := showCredentials(a.mw, target.IP, user)
 		if !ok {
 			a.setStatus(i18n.T("connect.cancel"))
@@ -997,9 +1020,13 @@ func (a *App) startConnect(dev devmgr.Device, user, pass string) {
 			a.connMu.Lock()
 			a.curAgents = res.Agents
 			a.connMu.Unlock()
+			if len(res.Notes) > 0 {
+				notes := strings.Join(res.Notes, "；")
+				a.ui(func() { a.setStatus(i18n.T("status.policyFixed", "items", notes)) })
+			}
 		}
 
-		deadline := time.Now().Add(45 * time.Second)
+		deadline := time.Now().Add(20 * time.Second)
 		for time.Now().Before(deadline) {
 			if a.sess.IsActive() {
 				return
@@ -1024,7 +1051,7 @@ func (a *App) showManual(dev devmgr.Device, viewerAddr, sessPass string, cause e
 		sessPass, viewerAddr, a.settings.FPS, a.settings.EffectiveQuality())
 	text := i18n.T("connect.manual.text", "err", cause.Error(), "cmd", cmd)
 	walk.MsgBox(a.mw, i18n.T("connect.manual.title"), text, walk.MsgBoxIconWarning|walk.MsgBoxOK)
-	a.setStatus(i18n.T("status.waitingAgent", "ip", dev.IP, "sec", "45"))
+	a.setStatus(i18n.T("status.waitingAgent", "ip", dev.IP, "sec", "20"))
 }
 
 func (a *App) disconnect() {
@@ -1271,6 +1298,15 @@ func randomPassword() string {
 		return fmt.Sprintf("%d", time.Now().UnixNano())
 	}
 	return hex.EncodeToString(b)
+}
+
+// infoLink 把底部摘要包成 SysLink 链接；SysLink 文本是标记，需转义元字符。
+func infoLink(text string) string {
+	if text == "" {
+		return ""
+	}
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	return `<a href="details">` + r.Replace(text) + `</a>`
 }
 
 func reasonOf(err error) string {

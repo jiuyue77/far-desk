@@ -227,6 +227,7 @@ func showCredentials(owner walk.Form, ip, user string) (string, string, bool) {
 	userEdit.SetText(user)
 	passEdit := fieldRow(dlg, i18n.T("device.field.password"))
 	passEdit.SetPasswordMode(true)
+	_ = passEdit.SetToolTipText(i18n.T("connect.emptyPasswordHint"))
 
 	btnRow, _ := walk.NewComposite(dlg)
 	btnRow.SetLayout(walk.NewHBoxLayout())
@@ -244,8 +245,8 @@ func showCredentials(owner walk.Form, ip, user string) (string, string, bool) {
 	okBtn.Clicked().Attach(func() {
 		outUser = strings.TrimSpace(userEdit.Text())
 		outPass = passEdit.Text()
-		if outUser == "" || outPass == "" {
-			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("connect.needPassword"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+		if outUser == "" {
+			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("connect.needUser"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
 			return
 		}
 		confirmed = true

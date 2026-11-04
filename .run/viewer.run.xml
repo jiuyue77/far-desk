@@ -1,0 +1,9 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="运行 viewer" type="GoApplicationRunConfiguration" factoryName="Go Application">
+    <module name="far-desk" />
+    <working_directory value="$PROJECT_DIR$" />
+    <kind value="DIRECTORY" />
+    <directory value="$PROJECT_DIR$/cmd/viewer" />
+    <method v="2" />
+  </configuration>
+</component>

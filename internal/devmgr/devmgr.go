@@ -37,9 +37,11 @@ type Device struct {
 	AdminUser      string `json:"adminUser,omitempty"`
 	GroupID        string `json:"groupId,omitempty"`
 	SaveCredential bool   `json:"saveCredential"`
-	PasswordEnc    string `json:"passwordEnc,omitempty"`
-	Note           string `json:"note,omitempty"`
-	LastConnected  int64  `json:"lastConnected,omitempty"`
+	// EmptyPassword 已确认该设备使用空密码（SaveCredential 时才会置位）
+	EmptyPassword bool   `json:"emptyPassword,omitempty"`
+	PasswordEnc   string `json:"passwordEnc,omitempty"`
+	Note          string `json:"note,omitempty"`
+	LastConnected int64  `json:"lastConnected,omitempty"`
 
 	// Status 运行时状态，不持久化
 	Status string `json:"-"`
@@ -259,8 +261,10 @@ func (m *Manager) UpdateDevice(d Device, password string, passwordChanged bool) 
 		}
 	} else {
 		d.PasswordEnc = old.PasswordEnc
+		d.EmptyPassword = old.EmptyPassword
 		if !d.SaveCredential {
 			d.PasswordEnc = ""
+			d.EmptyPassword = false
 		}
 	}
 	if d.GroupID != "" {
@@ -273,8 +277,16 @@ func (m *Manager) UpdateDevice(d Device, password string, passwordChanged bool) 
 }
 
 func applyPassword(d *Device, password string) error {
-	if !d.SaveCredential || password == "" {
+	if !d.SaveCredential {
 		d.PasswordEnc = ""
+		d.EmptyPassword = false
+		return nil
+	}
+	if password == "" {
+		// 空密码也是有效凭据（目标机允许空密码网络登录时），单独记一个标记，
+		// 避免下次连接又被当成「未保存密码」重新弹框。
+		d.PasswordEnc = ""
+		d.EmptyPassword = true
 		return nil
 	}
 	enc, err := store.Protect(password)
@@ -282,6 +294,7 @@ func applyPassword(d *Device, password string) error {
 		return err
 	}
 	d.PasswordEnc = enc
+	d.EmptyPassword = false
 	return nil
 }
 

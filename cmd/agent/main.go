@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -28,24 +29,29 @@ import (
 
 const agentVersion = "0.4.0-m4"
 
-// initLog 将日志写入 %LOCALAPPDATA%\FarDesk\agent.log（无控制台时仍可排查问题）。
+// initLog 把日志写到 agent 所在目录（部署后即 %ProgramData%\FarDesk\agent.log），
+// 该目录对服务/会话进程都可写，也不依赖 LOCALAPPDATA 等环境变量（服务启动时可能缺失）。
 func initLog() {
-	dir := ""
+	dirs := make([]string, 0, 3)
+	if exe, err := os.Executable(); err == nil {
+		dirs = append(dirs, filepath.Dir(exe))
+	}
 	if base, err := os.UserCacheDir(); err == nil {
-		dir = filepath.Join(base, "FarDesk")
+		dirs = append(dirs, filepath.Join(base, "FarDesk"))
 	}
-	if dir == "" {
-		dir = os.TempDir()
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	dirs = append(dirs, os.TempDir())
+	for _, dir := range dirs {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			continue
+		}
+		f, err := os.OpenFile(filepath.Join(dir, "agent.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			continue
+		}
+		log.SetOutput(f)
+		log.SetFlags(log.LstdFlags)
 		return
 	}
-	f, err := os.OpenFile(filepath.Join(dir, "agent.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		return
-	}
-	log.SetOutput(f)
-	log.SetFlags(log.LstdFlags)
 }
 
 // agentStats 推流统计，每秒采样后上报主控端
@@ -54,21 +60,27 @@ type agentStats struct {
 	frames      int64
 	bytes       int64
 	encodeNanos int64
+	captureNs   int64
+	tiles       int64
 	last        time.Time
 	fps         float64
 	kbps        float64
 	encodeMS    float64
+	captureMS   float64
+	tilesAvg    float64
 }
 
-func (s *agentStats) frame(size int, enc time.Duration) {
+func (s *agentStats) frame(size, tileCount int, enc, capDur time.Duration) {
 	s.mu.Lock()
 	s.frames++
 	s.bytes += int64(size)
+	s.tiles += int64(tileCount)
 	s.encodeNanos += int64(enc)
+	s.captureNs += int64(capDur)
 	s.mu.Unlock()
 }
 
-func (s *agentStats) sample() (fps, kbps, encodeMS float64) {
+func (s *agentStats) sample() (fps, kbps, encodeMS, captureMS, tilesAvg float64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
@@ -78,14 +90,24 @@ func (s *agentStats) sample() (fps, kbps, encodeMS float64) {
 	}
 	if s.frames > 0 {
 		s.encodeMS = float64(s.encodeNanos) / float64(s.frames) / float64(time.Millisecond)
+		s.captureMS = float64(s.captureNs) / float64(s.frames) / float64(time.Millisecond)
+		s.tilesAvg = float64(s.tiles) / float64(s.frames)
 	}
-	s.frames, s.bytes, s.encodeNanos = 0, 0, 0
+	s.frames, s.bytes, s.encodeNanos, s.captureNs, s.tiles = 0, 0, 0, 0, 0
 	s.last = now
-	return s.fps, s.kbps, s.encodeMS
+	return s.fps, s.kbps, s.encodeMS, s.captureMS, s.tilesAvg
 }
 
 func main() {
 	initLog()
+	if sid, err := currentSession(); err == nil {
+		log.Printf("agent %s 启动于会话 %d（%s，窗口站 %s）", agentVersion, sid,
+			sessionStateText(wtsConnectState(sid)), windowStation())
+	}
+	logSessions()
+	if w, h := capture.ScreenSize(); w > 0 && h > 0 {
+		log.Printf("屏幕 %dx%d，旋转 %d°", w, h, capture.DisplayOrientation())
+	}
 
 	var (
 		server  = flag.String("c", "127.0.0.1:48731", "主控端地址 host:port")
@@ -94,15 +116,31 @@ func main() {
 		fps     = flag.Int("fps", 30, "采集帧率 (30/60)")
 		quality = flag.Int("quality", 90, "JPEG 质量 (50-95)")
 		tile    = flag.Int("tile", 32, "脏块尺寸")
+		keyFile = flag.String("key", "", "连接密码文件（由主控端下发，读取后立即删除）")
 	)
 	flag.Parse()
 
 	if *pass == "" {
 		*pass = os.Getenv("FARDESK_PASS")
 	}
-	if *pass == "" {
-		log.Fatalf("缺少连接密码：请通过 -pass 或 FARDESK_PASS 提供")
+	if *pass == "" && *keyFile != "" {
+		if b, err := os.ReadFile(*keyFile); err == nil {
+			*pass = strings.TrimRight(string(b), "\r\n")
+			_ = os.Remove(*keyFile)
+		}
 	}
+	if *pass == "" {
+		log.Fatalf("缺少连接密码：请通过 -pass、-key 或 FARDESK_PASS 提供")
+	}
+
+	// 由临时服务（SYSTEM / Session 0）启动时，先把断开的会话接回控制台，
+	// 再提升到已登录用户的交互式会话。
+	reconnectDisconnectedSessions()
+	if promoteToActiveSession(*pass) {
+		return
+	}
+	lastDesktopName = inputDesktopName()
+	log.Printf("当前输入桌面: %s（Winlogon 表示锁屏）", lastDesktopName)
 
 	if *mode != "tcp" {
 		log.Fatalf("阶段一仅支持 TCP；QUIC 将在 modern 分支提供（见技术方案 §13）")
@@ -116,7 +154,19 @@ func main() {
 
 	capture.InitDPI()
 
-	conn, err := transport.DialTCP(*server, 5*time.Second)
+	// 目标机可能在 30 秒内才拉起回连（服务/计划任务启动有延迟），重试避免一次失败就退出。
+	var conn proto.FrameConn
+	var err error
+	for attempt := 1; attempt <= 8; attempt++ {
+		conn, err = transport.DialTCP(*server, 5*time.Second)
+		if err == nil {
+			break
+		}
+		log.Printf("连接主控端失败（第 %d 次）: %v", attempt, err)
+		if attempt < 8 {
+			time.Sleep(2 * time.Second)
+		}
+	}
 	if err != nil {
 		log.Fatalf("连接主控端失败: %v", err)
 	}
@@ -174,6 +224,8 @@ func main() {
 	defer clipTicker.Stop()
 	cursorTicker := time.NewTicker(50 * time.Millisecond)
 	defer cursorTicker.Stop()
+	lockTicker := time.NewTicker(5 * time.Second)
+	defer lockTicker.Stop()
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
@@ -205,10 +257,13 @@ func main() {
 			log.Printf("采集帧率调整为 %d fps", v)
 
 		case <-frameTicker.C:
+			capStart := time.Now()
 			frame, err := cap.Capture()
+			capDur := time.Since(capStart)
 			if err != nil {
+				tryUnlockLockedSession()
 				if !captureErrOnce {
-					log.Printf("屏幕采集失败: %v", err)
+					log.Printf("屏幕采集失败（若目标机锁屏且账户有密码，需要手动解锁）: %v", err)
 					captureErrOnce = true
 				}
 				continue
@@ -237,10 +292,10 @@ func main() {
 				}
 				size += len(t)
 			}
-			st.frame(size, encDur)
+			st.frame(size, len(tiles), encDur, capDur)
 
 		case <-statsTicker.C:
-			fpsNow, kbps, encMS := st.sample()
+			fpsNow, kbps, encMS, capMS, tilesAvg := st.sample()
 			payload, _ := json.Marshal(map[string]float64{
 				"fps":      fpsNow,
 				"kbps":     kbps,
@@ -252,7 +307,8 @@ func main() {
 			}
 			tickCount++
 			if tickCount%5 == 0 {
-				log.Printf("推流 %.1f fps | %.1f KB/s | 编码 %.1f ms", fpsNow, kbps, encMS)
+				log.Printf("推流 %.1f fps | %.1f KB/s | 采集 %.1f ms | 编码 %.1f ms | 脏块 %.0f",
+					fpsNow, kbps, capMS, encMS, tilesAvg)
 			}
 
 		case <-clipTicker.C:
@@ -265,6 +321,9 @@ func main() {
 					}
 				}
 			}
+
+		case <-lockTicker.C:
+			tryUnlockLockedSession()
 
 		case <-cursorTicker.C:
 			x, y, visible := capture.Cursor()

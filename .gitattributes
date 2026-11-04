@@ -1,0 +1,11 @@
+* text=auto
+
+# 二进制资源：禁止换行符转换与 diff 文本化
+*.syso binary
+*.ico  binary
+*.png  binary
+*.jpg  binary
+
+# 批处理脚本保持 CRLF，避免在 Windows 上执行异常
+*.bat text eol=crlf
+*.cmd text eol=crlf

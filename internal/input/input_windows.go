@@ -27,7 +27,6 @@ const (
 
 	keyExtended = 0x0001
 	keyUp       = 0x0002
-	keyScancode = 0x0008
 
 	smXVirtualScreen  = 76
 	smYVirtualScreen  = 77
@@ -138,14 +137,14 @@ func MouseWheel(delta, x, y, imgW, imgH int) error {
 	return send(&in)
 }
 
-// Key 注入一次键盘事件。vk 为 Windows 虚拟键码；
-// 优先使用 scancode 注入，兼容游戏与远程软件习惯。
+// Key 注入一次键盘事件。vk 为 Windows 虚拟键码。
+//
+// 同时填写 wVk 与 wScan 而不加 KEYEVENTF_SCANCODE：这样既保留完整的扫描码
+// （游戏/底层键盘钩子需要），又走虚拟键码路径，Win 组合键（如 Win+L）等
+// 系统热键才能被识别。
 func Key(vk uint16, down, extended bool) error {
 	scan, _, _ := procMapVirtualKey.Call(uintptr(vk), 0)
-	if scan == 0 {
-		return fmt.Errorf("虚拟键码无对应扫描码: 0x%02X", vk)
-	}
-	flags := uint32(keyScancode)
+	flags := uint32(0)
 	if extended {
 		flags |= keyExtended
 	}
@@ -154,7 +153,7 @@ func Key(vk uint16, down, extended bool) error {
 	}
 	in := input{typ: inputKeyboard}
 	ki := (*keybdInput)(unsafe.Pointer(&in.union[0]))
-	*ki = keybdInput{wScan: uint16(scan), dwFlags: flags}
+	*ki = keybdInput{wVk: vk, wScan: uint16(scan), dwFlags: flags}
 	return send(&in)
 }
 

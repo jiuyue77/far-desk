@@ -1,0 +1,9 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="打包 dist（4 个 exe）" type="GoApplicationRunConfiguration" factoryName="Go Application">
+    <module name="far-desk" />
+    <working_directory value="$PROJECT_DIR$" />
+    <kind value="DIRECTORY" />
+    <directory value="$PROJECT_DIR$/cmd/build" />
+    <method v="2" />
+  </configuration>
+</component>
