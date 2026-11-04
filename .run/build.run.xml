@@ -3,6 +3,7 @@
     <module name="far-desk" />
     <working_directory value="$PROJECT_DIR$" />
     <kind value="DIRECTORY" />
+    <package value="fardesk" />
     <directory value="$PROJECT_DIR$/cmd/build" />
     <method v="2" />
   </configuration>

@@ -5,13 +5,54 @@
 package main
 
 import (
+	"log"
+	"os"
+	"path/filepath"
+	"runtime/debug"
+
 	"github.com/lxn/walk"
 
 	"fardesk/internal/ui"
 )
 
+// initLog 把主控端日志写到 %APPDATA%\FarDesk\viewer.log。
+// GUI 子系统没有控制台，不接文件的话 log.Printf 与 panic 全部丢失，
+// 出现「连上就断」这类问题时没有任何线索。
+func initLog() {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return
+	}
+	dir = filepath.Join(dir, "FarDesk")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	path := filepath.Join(dir, "viewer.log")
+	flag := os.O_CREATE | os.O_APPEND | os.O_WRONLY
+	// 超过 4MB 直接重写，避免长期使用后无限增长。
+	if st, serr := os.Stat(path); serr == nil && st.Size() > 4<<20 {
+		flag |= os.O_TRUNC
+	}
+	f, err := os.OpenFile(path, flag, 0o644)
+	if err != nil {
+		return
+	}
+	log.SetOutput(f)
+	log.SetFlags(log.LstdFlags)
+	os.Stderr = f
+}
+
 func main() {
+	initLog()
+	log.Printf("FarDesk %s 启动", ui.Version)
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("viewer panic: %v\n%s", r, debug.Stack())
+		}
+	}()
 	if err := ui.Run(); err != nil {
+		log.Printf("界面退出: %v", err)
 		walk.MsgBox(nil, "FarDesk", err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
 	}
+	log.Printf("FarDesk 退出")
 }

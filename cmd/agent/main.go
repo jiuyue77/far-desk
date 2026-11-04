@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,6 +52,9 @@ func initLog() {
 		}
 		log.SetOutput(f)
 		log.SetFlags(log.LstdFlags)
+		// GUI 子系统没有控制台：把 stderr 也接到日志文件，
+		// 否则 panic / runtime fatal 会静默消失，只剩「日志停在某一行」。
+		os.Stderr = f
 		return
 	}
 }
@@ -101,6 +105,11 @@ func (s *agentStats) sample() (fps, kbps, encodeMS, captureMS, tilesAvg float64)
 
 func main() {
 	initLog()
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("agent panic: %v\n%s", r, debug.Stack())
+		}
+	}()
 	if sid, err := currentSession(); err == nil {
 		log.Printf("agent %s 启动于会话 %d（%s，窗口站 %s）", agentVersion, sid,
 			sessionStateText(wtsConnectState(sid)), windowStation())
@@ -219,7 +228,20 @@ func main() {
 	done := make(chan error, 1)
 	// fpsCh 接收主控端下发的采集帧率调整（文件传输期间降帧），0 表示暂停采集。
 	fpsCh := make(chan int, 1)
-	go readCtrl(conn, done, clipW, dataAddr, fpsCh)
+	go func() {
+		// 该协程里的 panic 不会经过 main 的 recover，必须自己兜住，
+		// 否则进程会带着一条看不到的 stderr 直接退出（表现为「连上就断」）。
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("控制通道 panic: %v\n%s", r, debug.Stack())
+				select {
+				case done <- fmt.Errorf("控制通道异常: %v", r):
+				default:
+				}
+			}
+		}()
+		readCtrl(conn, done, clipW, dataAddr, fpsCh)
+	}()
 
 	curFPS := *fps
 	paused := false
@@ -249,6 +271,8 @@ func main() {
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 
 	var captureErrOnce bool
+	var fpsLogged bool
+	log.Printf("开始采集推流（目标 %d fps，质量 %d）", curFPS, adaptCtl.Quality())
 	var tickCount int
 	var lastCX, lastCY = -1, -1
 	var lastCVisible bool
@@ -318,6 +342,12 @@ func main() {
 			}
 			writeDur := time.Since(writeStart)
 			st.frame(size, len(tiles), encDur, capDur)
+			if !fpsLogged {
+				fpsLogged = true
+				log.Printf("首帧已发送 %dx%d，脏块 %d，采集 %.1f ms，编码 %.1f ms",
+					frame.Width, frame.Height, len(tiles),
+					float64(capDur)/float64(time.Millisecond), float64(encDur)/float64(time.Millisecond))
+			}
 
 			// 用「采集+编码+发送」占单帧预算的比例做自适应调节。
 			if !paused {

@@ -27,7 +27,7 @@ func checkRotate(t *testing.T, rotation uint32, srcW, srcH, dstW, dstH int, mapB
 	pitch := srcW*4 + pitchPad
 	buf, color := makeSurface(srcW, srcH, pitch)
 	c := &dxgiCapturer{rotation: rotation, w: dstW, h: dstH, pix: make([]byte, dstW*dstH*4)}
-	c.rotate(buf, srcW, srcH, pitch)
+	c.rotate(buf, srcW, srcH, pitch, rotation)
 	for y := 0; y < c.h; y++ {
 		for x := 0; x < c.w; x++ {
 			off := y*c.w*4 + x*4
@@ -61,17 +61,23 @@ func TestRotate270(t *testing.T) {
 	})
 }
 
-func TestNeedsRotateBySurfaceSize(t *testing.T) {
-	// 旋转屏下 ModeDesc 是旋转后的尺寸，判断只能依据实际表面尺寸。
-	c := &dxgiCapturer{rotation: dxgiRotation90, w: 1080, h: 1920, surfW: 1080, surfH: 1920}
-	if !c.needsRotate(1920, 1080) {
-		t.Fatal("表面 1920x1080 应旋转到 1080x1920")
+func TestPickRotationBySurfaceSize(t *testing.T) {
+	// 竖屏：可见桌面 1080x1920，复制表面 1920x1080 且驱动声明 0°。
+	c := &dxgiCapturer{rotation: dxgiRotationIdentity, w: 1080, h: 1920}
+	if got := c.pickRotation(1920, 1080); got != dxgiRotation90 {
+		t.Fatalf("表面 1920x1080 应顺时针旋转 90°，实际 %d", got)
 	}
-	if c.needsRotate(1080, 1920) {
-		t.Fatal("表面已是逻辑方向时不应旋转")
+	if got := c.pickRotation(1080, 1920); got != dxgiRotationIdentity {
+		t.Fatalf("表面已是逻辑方向不应旋转，实际 %d", got)
 	}
-	c.rotation = dxgiRotationIdentity
-	if c.needsRotate(1080, 1920) {
-		t.Fatal("未旋转显示器不应旋转")
+	// 驱动明确声明 270° 时以驱动为准。
+	c.rotation = dxgiRotation270
+	if got := c.pickRotation(1920, 1080); got != dxgiRotation270 {
+		t.Fatalf("应沿用驱动声明的 270°，实际 %d", got)
+	}
+	// 尺寸一致但声明 180° 时需要整帧翻转。
+	c.rotation = dxgiRotation180
+	if got := c.pickRotation(1080, 1920); got != dxgiRotation180 {
+		t.Fatalf("应整帧旋转 180°，实际 %d", got)
 	}
 }

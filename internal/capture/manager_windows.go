@@ -7,8 +7,10 @@ import (
 	"time"
 )
 
-// dxgiRetryInterval 锁屏/失效后重新尝试 DXGI 的最小间隔，避免每次采集都重建 COM。
-const dxgiRetryInterval = 30 * time.Second
+const (
+	// dxgiRetryInterval 锁屏/失效后重新尝试 DXGI 的最小间隔，避免每次采集都重建 COM。
+	dxgiRetryInterval = 30 * time.Second
+)
 
 // Manager 采集源管理器：优先 DXGI（Windows 8+），不可用或处于锁屏/安全桌面时
 // 自动回退 GDI，保证「锁屏、RDP 断开」等场景仍能取到画面。
@@ -16,8 +18,9 @@ type Manager struct {
 	dxgi *dxgiCapturer
 	gdi  *Capturer
 
-	locked  bool
-	lastTry time.Time
+	locked    bool
+	lastFrame time.Time // DXGI 最近一次成功出帧的时间
+	retryAt   time.Time // 允许再次尝试创建 DXGI 的时间
 }
 
 // NewBest 创建采集源：优先 DXGI，失败（Win7 / 远程会话 / 驱动不支持）回退 GDI。
@@ -25,11 +28,12 @@ func NewBest() (*Manager, error) {
 	m := &Manager{}
 	if c, err := newDXGI(); err == nil {
 		m.dxgi = c
+		m.lastFrame = time.Now()
 		log.Printf("采集源: DXGI Desktop Duplication")
 	} else {
 		log.Printf("DXGI 不可用，使用 GDI 采集: %v", err)
+		m.retryAt = time.Now().Add(dxgiRetryInterval)
 	}
-	m.lastTry = time.Now()
 	if m.dxgi == nil {
 		if err := m.ensureGDI(); err != nil {
 			return nil, err
@@ -49,45 +53,63 @@ func (m *Manager) Mode() string {
 
 // SetLocked 通知采集器当前是否处于锁屏 / 安全桌面。
 // 锁屏时 DXGI 拿不到桌面图（Access Lost），必须切 GDI 采集 Winlogon 桌面；
-// 解锁后按最小间隔尝试恢复 DXGI。
+// 解锁后由 Capture 按 retryAt 自动恢复 DXGI。
 func (m *Manager) SetLocked(locked bool) {
 	if locked == m.locked {
 		return
 	}
 	m.locked = locked
-	if locked {
-		if m.dxgi != nil {
-			_ = m.dxgi.Close()
-			m.dxgi = nil
-			log.Printf("检测到锁屏/安全桌面，采集源切换为 GDI")
-		}
+	if !locked {
 		return
 	}
-	if m.dxgi == nil && time.Since(m.lastTry) >= dxgiRetryInterval {
-		m.lastTry = time.Now()
-		if c, err := newDXGI(); err == nil {
-			m.dxgi = c
-			log.Printf("已解除锁屏，采集源恢复为 DXGI")
-		}
+	if m.dxgi != nil {
+		_ = m.dxgi.Close()
+		m.dxgi = nil
+		log.Printf("检测到锁屏/安全桌面，采集源切换为 GDI")
 	}
+	m.retryAt = time.Now().Add(dxgiRetryInterval)
 }
 
 // Capture 取一帧；桌面无变化时返回 (nil, nil)。
 func (m *Manager) Capture() (*Frame, error) {
 	if m.dxgi != nil {
 		f, err := m.dxgi.Capture()
-		if err == nil {
+		switch {
+		case err == nil && f != nil:
+			m.lastFrame = time.Now()
 			return f, nil
+		case err == nil:
+			// 桌面无变化：保持零带宽。静止桌面本来就没有新帧，
+			// 这不属于故障，不能据此判定 DXGI 失效而回退 GDI。
+			return nil, nil
+		default:
+			log.Printf("DXGI 采集中断，回退 GDI: %v", err)
+			m.dropDXGI(dxgiRetryInterval)
 		}
-		log.Printf("DXGI 采集中断，回退 GDI: %v", err)
-		_ = m.dxgi.Close()
-		m.dxgi = nil
-		m.lastTry = time.Now()
+	} else if !m.locked && !m.retryAt.IsZero() && time.Now().After(m.retryAt) {
+		// 回退期间定期重试 DXGI：它能直接拿到合成后的桌面，旋转屏不需要软件旋转。
+		m.retryAt = time.Time{}
+		if c, err := newDXGI(); err == nil {
+			m.dxgi = c
+			m.lastFrame = time.Now()
+			log.Printf("采集源恢复为 DXGI Desktop Duplication")
+		} else {
+			m.retryAt = time.Now().Add(dxgiRetryInterval)
+		}
 	}
 	if err := m.ensureGDI(); err != nil {
 		return nil, err
 	}
 	return m.gdi.Capture()
+}
+
+// dropDXGI 关闭并释放 DXGI，after 之后再尝试重建。
+func (m *Manager) dropDXGI(after time.Duration) {
+	if m.dxgi != nil {
+		_ = m.dxgi.Close()
+		m.dxgi = nil
+	}
+	m.retryAt = time.Now().Add(after)
 }
 
 func (m *Manager) ensureGDI() error {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"time"
 	"unsafe"
@@ -65,6 +66,13 @@ func injectOnInputDesktop(fn func()) error {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		// 独立协程里的 panic 会直接结束进程，这里兜住并记录。
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("桌面注入 panic: %v", r)
+				log.Printf("桌面注入 panic: %v\n%s", r, debug.Stack())
+			}
+		}()
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 

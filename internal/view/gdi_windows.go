@@ -53,7 +53,13 @@ type bitmapInfoHeader struct {
 	biYPelsPerMeter int32
 	biClrUsed       uint32
 	biClrImportant  uint32
+	// 紧跟头部的三个颜色掩码（仅 BI_BITFIELDS 使用）
+	masks [3]uint32
 }
+
+const (
+	biBitfields = 3
+)
 
 // geom 图像在客户区内等比居中后的位置与尺寸
 type geom struct {
@@ -90,15 +96,17 @@ func drawImageAt(hdc windows.Handle, img *image.RGBA, g geom) {
 	}
 	iw, ih := img.Rect.Dx(), img.Rect.Dy()
 
-	// 注意：本机 GDI 对负 biHeight（自顶向下 DIB）处理与文档不符，会上下翻转；
-	// 实测正高度可直接按 RGBA 内存顺序正确绘制，故不取负值。
+	// 通道顺序必须用 BI_BITFIELDS 显式声明：image.RGBA 内存是 R,G,B,A，
+	// 而 32bpp BI_RGB 会被当成 B,G,R,A 读取，导致红蓝互换（画面发黄）。
+	// 负 biHeight 表示自顶向下 DIB，与本机实测的 StretchDIBits 行为一致。
 	bi := bitmapInfoHeader{
 		biSize:        uint32(unsafe.Sizeof(bitmapInfoHeader{})),
 		biWidth:       int32(iw),
-		biHeight:      int32(ih),
+		biHeight:      int32(-ih),
 		biPlanes:      1,
 		biBitCount:    32,
-		biCompression: 0,
+		biCompression: biBitfields,
+		masks:         [3]uint32{0x000000ff, 0x0000ff00, 0x00ff0000},
 	}
 	_, _, _ = procSetStretchBltMode.Call(uintptr(hdc), halftone)
 	_, _, _ = procStretchDIBits.Call(

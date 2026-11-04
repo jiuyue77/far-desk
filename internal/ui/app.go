@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -863,6 +864,7 @@ func (a *App) onSessionEnd(d session.Details, err error) {
 	}
 
 	reason := reasonOf(err)
+	log.Printf("会话结束（%s）：%v", reason, err)
 	rec := history.Record{
 		DeviceID:    dev.ID,
 		Name:        d.Hostname,

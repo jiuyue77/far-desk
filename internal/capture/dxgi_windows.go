@@ -38,6 +38,10 @@ const (
 	dxgiRotation180      = 3
 	dxgiRotation270      = 4
 
+	// dxgiAcquireTimeoutMS 单次取帧的最长等待（毫秒）。到点没新画面返回超时，
+	// 上层据此判定「桌面无变化」并保持零带宽。
+	dxgiAcquireTimeoutMS = 16
+
 	coinitMultithreaded = 0x0
 )
 
@@ -152,6 +156,8 @@ type dxgiMappedRect struct {
 	DepthPitch int32
 }
 
+var errNilCOM = errors.New("COM 接口指针为空")
+
 // comVtbl 取 COM 接口第 index 个方法地址（跳过 IUnknown 的 3 个方法）。
 func comVtbl(obj uintptr, index int) uintptr {
 	vtbl := *(*uintptr)(unsafe.Pointer(obj))
@@ -160,6 +166,9 @@ func comVtbl(obj uintptr, index int) uintptr {
 
 // comCall 调用 COM 方法并把负 HRESULT 转成 error。
 func comCall(obj uintptr, index int, args ...uintptr) (uintptr, error) {
+	if obj == 0 {
+		return 0, errNilCOM
+	}
 	fn := comVtbl(obj, index)
 	full := make([]uintptr, 0, len(args)+1)
 	full = append(full, obj)
@@ -341,18 +350,28 @@ func (c *dxgiCapturer) pickPrimaryOutput() (dxgiOutputDesc, error) {
 	return bestDesc, nil
 }
 
-// needsRotate 判断复制表面与逻辑方向是否需要软件旋转。
-// 注意：旋转屏下 ModeDesc 给的是旋转后的尺寸，不能用来判断；
-// 只能拿实际纹理尺寸与可见桌面尺寸比较（90/270 时二者宽高互换才需旋转）。
-func (c *dxgiCapturer) needsRotate(srcW, srcH int) bool {
-	switch c.rotation {
-	case dxgiRotation180:
-		return true
-	case dxgiRotation90, dxgiRotation270:
-		return srcW != c.w || srcH != c.h
-	default:
-		return false
+// pickRotation 判断把复制表面还原成逻辑桌面需要做的旋转。
+//
+// 不能只信 DXGI_OUTDUPL_DESC.Rotation：实测部分驱动（如本项目的目标机）在
+// 竖屏下报 Rotation=IDENTITY、ModeDesc 报旋转后的 1080x1920，而
+// AcquireNextFrame 拿到的纹理其实是未旋转的 1920x1080，桌面内容横躺在里面。
+// 因此以「纹理实际尺寸 vs 可见桌面尺寸」为准：
+//   - 尺寸一致：不旋转（驱动已按逻辑方向合成）
+//   - 宽高互换：需要 90/270 旋转，方向优先取驱动声明，缺失时按实测顺时针 90°
+func (c *dxgiCapturer) pickRotation(srcW, srcH int) uint32 {
+	if srcW == c.w && srcH == c.h {
+		if c.rotation == dxgiRotation180 {
+			return dxgiRotation180
+		}
+		return dxgiRotationIdentity
 	}
+	if srcW == c.h && srcH == c.w {
+		if c.rotation == dxgiRotation90 || c.rotation == dxgiRotation270 {
+			return c.rotation
+		}
+		return dxgiRotation90
+	}
+	return dxgiRotationIdentity
 }
 
 func rotationDegrees(r uint32) int {
@@ -372,7 +391,9 @@ func rotationDegrees(r uint32) int {
 func (c *dxgiCapturer) Capture() (*Frame, error) {
 	var info dxgiOutduplFrameInfo
 	var res uintptr
-	hr, err := comCall(c.dupl, vtOutduplAcquireNextFrame, 500,
+	// 超时只等到下一帧的时间片：桌面静止时也不要阻塞采集循环，
+	// 否则一次取帧就占满 1/2 秒，帧率会直接掉到 1~2 fps。
+	hr, err := comCall(c.dupl, vtOutduplAcquireNextFrame, dxgiAcquireTimeoutMS,
 		uintptr(unsafe.Pointer(&info)), uintptr(unsafe.Pointer(&res)))
 	if err != nil {
 		switch uint32(hr) {
@@ -385,6 +406,11 @@ func (c *dxgiCapturer) Capture() (*Frame, error) {
 	}
 	// ReleaseFrame 必须与 AcquireNextFrame 配对，且在释放复制表面之后调用。
 	defer func() { _, _ = comCall(c.dupl, vtOutduplReleaseFrame) }()
+	// 驱动偶尔会在成功返回的同时给出空桌面资源（典型场景：显示模式切换后第一帧），
+	// 此时直接跳过本帧，避免后续 QueryInterface 解引用空指针把 agent 打死。
+	if res == 0 {
+		return nil, nil
+	}
 	defer comRelease(res)
 
 	// 只有光标移动时桌面图未更新
@@ -459,24 +485,16 @@ func (c *dxgiCapturer) frameFrom(bits *byte, pitch, srcW, srcH int) (*Frame, err
 		return nil, fmt.Errorf("桌面表面尺寸异常: %dx%d pitch=%d", srcW, srcH, pitch)
 	}
 	src := unsafe.Slice(bits, pitch*srcH)
-	if c.needsRotate(srcW, srcH) {
-		// 90/270 旋转时表面宽高与逻辑方向互换，180/镜像时保持不变
-		wantW, wantH := c.h, c.w
-		if c.rotation == dxgiRotation180 {
-			wantW, wantH = c.w, c.h
-		}
-		if srcW != wantW || srcH != wantH {
-			return nil, fmt.Errorf("旋转尺寸不匹配: 表面 %dx%d 旋转 %d° 期望 %dx%d",
-				srcW, srcH, rotationDegrees(c.rotation), wantW, wantH)
-		}
+	switch rot := c.pickRotation(srcW, srcH); rot {
+	case dxgiRotationIdentity:
+		c.copyStraight(src, srcW, srcH, pitch)
+	default:
 		if !c.rotatedLogged {
 			c.rotatedLogged = true
 			log.Printf("DXGI 画面按 %d° 旋转: 表面 %dx%d -> %dx%d",
-				rotationDegrees(c.rotation), srcW, srcH, c.w, c.h)
+				rotationDegrees(rot), srcW, srcH, c.w, c.h)
 		}
-		c.rotate(src, srcW, srcH, pitch)
-	} else {
-		c.copyStraight(src, srcW, srcH, pitch)
+		c.rotate(src, srcW, srcH, pitch, rot)
 	}
 	c.haveFrame = true
 	return &c.frame, nil
@@ -520,23 +538,29 @@ func (c *dxgiCapturer) copyStraight(src []byte, srcW, srcH, srcPitch int) {
 		n = c.h
 	}
 	for y := 0; y < n; y++ {
-		copy(c.pix[y*c.frame.Stride:y*c.frame.Stride+rowBytes], src[y*srcPitch:y*srcPitch+rowBytes])
+		row := c.pix[y*c.frame.Stride : y*c.frame.Stride+rowBytes]
+		copy(row, src[y*srcPitch:y*srcPitch+rowBytes])
+		bgraToRGBA(row)
 	}
-	for i := 0; i+3 < len(c.pix); i += 4 {
-		v := *(*uint32)(unsafe.Pointer(&c.pix[i]))
+}
+
+// bgraToRGBA 按 32 位整字交换 R/B 通道并补齐 alpha。
+func bgraToRGBA(p []byte) {
+	for i := 0; i+3 < len(p); i += 4 {
+		v := *(*uint32)(unsafe.Pointer(&p[i]))
 		v = (v & 0xff00ff00) | ((v & 0x00ff0000) >> 16) | ((v & 0x000000ff) << 16) | 0xff000000
-		*(*uint32)(unsafe.Pointer(&c.pix[i])) = v
+		*(*uint32)(unsafe.Pointer(&p[i])) = v
 	}
 }
 
 // rotate 把原生方向的复制表面旋转到逻辑方向，同时完成 BGRA→RGBA。
-func (c *dxgiCapturer) rotate(src []byte, srcW, srcH, srcPitch int) {
+func (c *dxgiCapturer) rotate(src []byte, srcW, srcH, srcPitch int, rot uint32) {
 	dstW, dstH := c.w, c.h
 	for y := 0; y < dstH; y++ {
 		dstRow := c.pix[y*dstW*4:]
 		for x := 0; x < dstW; x++ {
 			var sx, sy int
-			switch c.rotation {
+			switch rot {
 			case dxgiRotation90:
 				sx, sy = y, srcH-1-x
 			case dxgiRotation270:
