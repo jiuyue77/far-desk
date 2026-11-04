@@ -19,6 +19,7 @@
 - **设备管理**（M4）：多级嵌套分组、自定义名称/备注、在线状态探测（ICMP 优先、TCP 445 兜底，默认 10s 一轮）；设备库可导出/导入 JSON（不含密码），换电脑继续用
 - **现代化界面**（M4）：浅色/深色/跟随系统主题即时切换、自绘扁平按钮、底部状态栏显示连接质量、异常断线自动重连
 - **设置页与中英文界面**（M4）：语言、主题、端口、探测间隔、帧率（30/60）、画质模式与基础画质；密码经 DPAPI 加密保存
+- **DXGI 桌面复制采集 + 自适应调优**（M5）：Windows 8+ 走 DXGI（旋转屏、视频场景不再逐像素软件旋转），Win7 / 锁屏 / 安全桌面自动回退 GDI；采集-编码-发送耗时反馈动态调整质量与帧率
 - **amd64 + 386 双架构** 产物
 
 ## 目录结构
@@ -32,7 +33,8 @@ far-desk/
 ├── internal/
 │   ├── proto/             # 帧协议、握手认证、通道/消息常量
 │   ├── transport/         # TCP（启用）/ QUIC（保留，modern 分支启用）
-│   ├── capture/           # 屏幕采集（GDI）+ 光标位置
+│   ├── capture/           # 屏幕采集：DXGI Desktop Duplication + GDI 回退（M5）+ 光标位置
+│   ├── adapt/             # 画质/帧率自适应控制器（M5）
 │   ├── encode/            # 32×32 分块脏区 + JPEG
 │   ├── input/             # SendInput 鼠标键盘注入（M2）
 │   ├── clipboard/         # 剪贴板文本读写 + 序号轮询监听（M2）
@@ -41,7 +43,7 @@ far-desk/
 │   ├── filemgr/           # 受控端文件操作：盘符/目录浏览、增删改、移动（M3）
 │   ├── xfer/              # 传输引擎：4 流旁路 + 1MB 分块 + CRC32 + 路径展开（M3）
 │   ├── filectl/           # GUI 文件面板的远端操作客户端（M4）
-│   ├── deploy/            # SMB 推送 + 目标机策略自动修复 + 临时服务启动 + 清理（M4）
+│   ├── deploy/            # SMB 推送 + 目标机策略自动修复 + 临时服务启动 + 清理（M4）；agentbin/ 存放打包时内嵌进 viewer 的 agent
 │   ├── devmgr/            # 设备管理：分组/名称/状态探测 + 设备库导入导出（M4）
 │   ├── store/             # 本地持久化 JSON + DPAPI 凭据加密（M4）
 │   ├── i18n/              # 国际化：go:embed 中英文语言包（M4）
@@ -80,10 +82,12 @@ build.bat
 
 | 产物 | 说明 |
 |------|------|
-| `fardesk-viewer-{amd64,386}.exe` | 主控端 |
-| `fardesk-agent-{amd64,386}.exe` | 受控端（TCP，支持 Win7 SP1+） |
+| `fardesk-viewer-{amd64,386}.exe` | 主控端，**已内置两种架构的 agent**，单独拷走即可用 |
+| `fardesk-agent-{amd64,386}.exe` | 受控端（TCP，支持 Win7 SP1+），保留用于手动部署 |
 
-> `build.bat` 已收敛为单工具链：默认使用 Go 1.20.14，可用 `FARDESK_GO_LEGACY` 覆盖路径；每次构建会先清理旧的 `fardesk-agent-win7-*.exe`。
+> **单文件分发**：`build.bat` 先编译 agent，再把它内嵌进 viewer，所以分发时只需要一个 `fardesk-viewer-*.exe`，不必让 agent 与主控端放在同一目录。推送时 viewer 会把内置 agent 释放到 `%LOCALAPPDATA%\FarDesk\agents\` 再从那里拷贝到目标机。
+>
+> `build.bat` 已收敛为单工具链：默认使用 Go 1.20.14，可用 `FARDESK_GO_LEGACY` 覆盖路径；每次构建会先清理旧的 `fardesk-agent-win7-*.exe`。若用 `go build` 直接编译（未经过 `build.bat`）则不会内嵌，此时仍需把 agent 放在主控端同目录或 `dist/` 下。
 
 > **图标**：4 个 exe 的图标（16/24/32/48/64/128/256 七种尺寸）来自 `assets/app.ico`，由 `rsrc -ico assets/app.ico -arch <amd64|386> -o cmd/<viewer|agent>/rsrc_windows_<arch>.syso` 生成资源包后随构建自动链接；viewer 的 syso 同时包含 `cmd/viewer/viewer.manifest`（DPI 感知 + 通用控件 v6）。主窗口/任务栏图标运行时从同一份资源读取，更换图标后需重新生成这 4 个 syso。
 
@@ -161,7 +165,7 @@ dist\fardesk-agent-amd64.exe -c <主控端IP>:48731 -fps 30 -quality 90 -mode tc
 - [x] **M4 界面与体验完善**：可拖动分栏、浅色/深色/跟随系统主题、自绘扁平按钮、连接质量评价与画面停滞检测、异常断线自动重连、传输队列与失败重试、传输期间自动降帧
 - [x] **M4 实机验收**：自动推送后首帧 1 秒左右；键鼠、剪贴板、盘符浏览、文件传输、断点续传与 SHA256 校验全部通过；目标机策略不合规时自动修复；**锁屏与 RDP 断开状态下仍可连接**（空密码账户自动解锁并恢复画面）
 - [x] **图标与 IDE 支持**：4 个 exe 内嵌多尺寸图标，主窗口/任务栏图标同源；提供 `.run/` 运行配置与 `cmd/build` 一键打包
-- [ ] **M5**：DXGI 桌面复制采集（`modern` 分支），解决旋转屏与高分屏下的帧率瓶颈
+- [x] **M5 DXGI 采集与自适应调优**（main 分支）：`IDXGIOutputDuplication` 桌面复制采集（纯 syscall，无 CGO），仅取变化帧；旋转屏直接按 DXGI 旋转信息换算、不再逐像素软件旋转；Win7/锁屏/远程会话/DXGI 失效自动回退 GDI；按采集+编码+发送耗时占单帧预算的比例自动升降画质与帧率
 
 > 逐项实测数据（目标机环境、耗时分解、帧率与带宽瓶颈分析）记在内部技术方案 §11，不随仓库发布。
 

@@ -113,7 +113,7 @@
 
   "connect.noSelection": "Select a device in the tree first",
   "connect.busy": "A session is active. Disconnect first.",
-  "connect.noAgent": "agent executable not found (fardesk-agent-amd64.exe / fardesk-agent-386.exe). Put it next to the viewer.",
+  "connect.noAgent": "No agent embedded (fardesk-agent-amd64.exe / fardesk-agent-386.exe). Rebuild with build.bat, or put both files next to the viewer.",
   "connect.needPassword": "Enter the administrator password of the target computer",
   "connect.needUser": "Enter the administrator account of the target computer",
   "connect.emptyPasswordHint": "Leave the password empty to use a blank-password account",

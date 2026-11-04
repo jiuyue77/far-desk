@@ -113,7 +113,7 @@
 
   "connect.noSelection": "请先在左侧选择一台设备",
   "connect.busy": "当前已有会话，请先断开",
-  "connect.noAgent": "未找到 agent 程序（fardesk-agent-amd64.exe / fardesk-agent-386.exe），请将其与主控端放在同一目录",
+  "connect.noAgent": "主控端未内置 agent 程序（fardesk-agent-amd64.exe / fardesk-agent-386.exe）。请用 build.bat 重新打包，或把这两个文件放到主控端同目录",
   "connect.needPassword": "请输入目标电脑的管理员密码",
   "connect.needUser": "请输入目标电脑的管理员账号",
   "connect.emptyPasswordHint": "密码留空表示使用空密码账户",

@@ -27,14 +27,24 @@ if not exist dist mkdir dist
 if exist "dist\fardesk-agent-win7-*.exe" del /q "dist\fardesk-agent-win7-*.exe"
 
 for %%A in (amd64 386) do (
-  echo === viewer windows/%%A ===
-  set GOARCH=%%A
-  "%GO%" build -trimpath -ldflags "-s -w -H=windowsgui" -o "dist\fardesk-viewer-%%A.exe" .\cmd\viewer
-  if errorlevel 1 exit /b 1
-
   echo === agent windows/%%A ===
   set GOARCH=%%A
   "%GO%" build -trimpath -ldflags "-s -w -H=windowsgui" -o "dist\fardesk-agent-%%A.exe" .\cmd\agent
+  if errorlevel 1 exit /b 1
+)
+
+rem ========== Stage 2: embed agents into viewer ==========
+rem The viewer carries both agents so it stays a single distributable exe.
+if not exist "internal\deploy\agentbin" mkdir "internal\deploy\agentbin"
+for %%A in (amd64 386) do (
+  copy /y "dist\fardesk-agent-%%A.exe" "internal\deploy\agentbin\fardesk-agent-%%A.exe" >nul
+  if errorlevel 1 exit /b 1
+)
+
+for %%A in (amd64 386) do (
+  echo === viewer windows/%%A ===
+  set GOARCH=%%A
+  "%GO%" build -trimpath -ldflags "-s -w -H=windowsgui" -o "dist\fardesk-viewer-%%A.exe" .\cmd\viewer
   if errorlevel 1 exit /b 1
 )
 

@@ -1047,8 +1047,13 @@ func (a *App) startConnect(dev devmgr.Device, user, pass string) {
 
 // showManual 自动推送失败时给出人工运行 agent 的命令，并继续等待回连。
 func (a *App) showManual(dev devmgr.Device, viewerAddr, sessPass string, cause error) {
-	cmd := fmt.Sprintf("set FARDESK_PASS=%s\nfardesk-agent-amd64.exe -c %s -fps %d -quality %d -mode tcp",
-		sessPass, viewerAddr, a.settings.FPS, a.settings.EffectiveQuality())
+	agentExe := "fardesk-agent-amd64.exe"
+	if list, err := deploy.FindAgents(""); err == nil && len(list) > 0 {
+		// 内嵌 agent 会释放到本地缓存，直接给出可拷贝的完整路径。
+		agentExe = `"` + list[0] + `"`
+	}
+	cmd := fmt.Sprintf("set FARDESK_PASS=%s\n%s -c %s -fps %d -quality %d -mode tcp",
+		sessPass, agentExe, viewerAddr, a.settings.FPS, a.settings.EffectiveQuality())
 	text := i18n.T("connect.manual.text", "err", cause.Error(), "cmd", cmd)
 	walk.MsgBox(a.mw, i18n.T("connect.manual.title"), text, walk.MsgBoxIconWarning|walk.MsgBoxOK)
 	a.setStatus(i18n.T("status.waitingAgent", "ip", dev.IP, "sec", "20"))

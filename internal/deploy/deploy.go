@@ -261,6 +261,10 @@ func FindAgents(dir string) ([]string, error) {
 		}
 	}
 	if len(found) == 0 {
+		// 单文件分发：build.bat 已把 agent 编进 viewer，释放到本地缓存后使用。
+		found = BuiltinAgents()
+	}
+	if len(found) == 0 {
 		return nil, fmt.Errorf("未找到 %s / %s", agentAMD64, agent386)
 	}
 	// amd64 优先

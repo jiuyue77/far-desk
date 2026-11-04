@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"fardesk/internal/adapt"
 	"fardesk/internal/capture"
 	"fardesk/internal/clipboard"
 	"fardesk/internal/encode"
@@ -27,7 +28,7 @@ import (
 	"fardesk/internal/transport"
 )
 
-const agentVersion = "0.4.0-m4"
+const agentVersion = "0.5.0-m5"
 
 // initLog 把日志写到 agent 所在目录（部署后即 %ProgramData%\FarDesk\agent.log），
 // 该目录对服务/会话进程都可写，也不依赖 LOCALAPPDATA 等环境变量（服务启动时可能缺失）。
@@ -200,13 +201,17 @@ func main() {
 		log.Printf("文件传输数据端口: %s", dataAddr)
 	}
 
-	cap, err := capture.New()
+	cap, err := capture.NewBest()
 	if err != nil {
 		log.Fatalf("初始化屏幕采集失败: %v", err)
 	}
 	defer cap.Close()
+	// 启动时若已处于锁屏，直接走 GDI，避免 DXGI 空转。
+	cap.SetLocked(lastDesktopName != "" && lastDesktopName != "Default")
 
 	enc := encode.New(*tile)
+	// 自适应调节：随采集/编码/发送耗时在画质与帧率之间动态取舍。
+	adaptCtl := adapt.New(*quality, *fps)
 	st := &agentStats{last: time.Now()}
 	clipW := &clipboard.Watcher{}
 	clipW.Mark()
@@ -216,8 +221,21 @@ func main() {
 	fpsCh := make(chan int, 1)
 	go readCtrl(conn, done, clipW, dataAddr, fpsCh)
 
+	curFPS := *fps
+	paused := false
 	frameTicker := time.NewTicker(time.Second / time.Duration(*fps))
 	defer frameTicker.Stop()
+	applyFPS := func(v int) {
+		if v <= 0 {
+			paused = true
+			frameTicker.Stop()
+			return
+		}
+		paused = false
+		curFPS = v
+		frameTicker.Reset(time.Second / time.Duration(v))
+	}
+
 	statsTicker := time.NewTicker(time.Second)
 	defer statsTicker.Stop()
 	clipTicker := time.NewTicker(500 * time.Millisecond)
@@ -246,20 +264,21 @@ func main() {
 
 		case v := <-fpsCh:
 			if v <= 0 {
-				frameTicker.Stop()
+				applyFPS(0)
 				log.Printf("主控端请求暂停采集")
 				continue
 			}
 			if v > 120 {
 				v = 120
 			}
-			frameTicker.Reset(time.Second / time.Duration(v))
-			log.Printf("采集帧率调整为 %d fps", v)
+			adaptCtl.SetMaxFPS(v)
+			applyFPS(adaptCtl.FPS())
+			log.Printf("采集帧率调整为 %d fps", curFPS)
 
 		case <-frameTicker.C:
-			capStart := time.Now()
+			frameStart := time.Now()
 			frame, err := cap.Capture()
-			capDur := time.Since(capStart)
+			capDur := time.Since(frameStart)
 			if err != nil {
 				tryUnlockLockedSession()
 				if !captureErrOnce {
@@ -269,9 +288,13 @@ func main() {
 				continue
 			}
 			captureErrOnce = false
+			// 桌面无变化（DXGI 返回空帧）时跳过编码，保持零带宽。
+			if frame == nil {
+				continue
+			}
 
 			start := time.Now()
-			begin, tiles, err := enc.Encode(frame, *quality)
+			begin, tiles, err := enc.Encode(frame, adaptCtl.Quality())
 			encDur := time.Since(start)
 			if err != nil {
 				log.Printf("编码失败: %v", err)
@@ -280,6 +303,7 @@ func main() {
 			if begin == nil {
 				continue
 			}
+			writeStart := time.Now()
 			if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanVideo, Type: proto.VideoFrameBegin, Payload: begin}); err != nil {
 				log.Printf("发送帧头失败: %v", err)
 				return
@@ -292,7 +316,17 @@ func main() {
 				}
 				size += len(t)
 			}
+			writeDur := time.Since(writeStart)
 			st.frame(size, len(tiles), encDur, capDur)
+
+			// 用「采集+编码+发送」占单帧预算的比例做自适应调节。
+			if !paused {
+				adaptCtl.Observe(capDur+encDur+writeDur, time.Second/time.Duration(curFPS))
+				if adaptCtl.FPS() != curFPS {
+					applyFPS(adaptCtl.FPS())
+					log.Printf("自适应调整采集帧率 -> %d fps（JPEG 质量 %d）", curFPS, adaptCtl.Quality())
+				}
+			}
 
 		case <-statsTicker.C:
 			fpsNow, kbps, encMS, capMS, tilesAvg := st.sample()
@@ -324,6 +358,9 @@ func main() {
 
 		case <-lockTicker.C:
 			tryUnlockLockedSession()
+			// 锁屏/安全桌面下 DXGI 取不到画面，切 GDI 采集 Winlogon 桌面。
+			name := inputDesktopName()
+			cap.SetLocked(name != "" && name != "Default")
 
 		case <-cursorTicker.C:
 			x, y, visible := capture.Cursor()
