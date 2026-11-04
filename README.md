@@ -51,8 +51,8 @@ far-desk/
 │   └── view/              # M1/M2 最小渲染窗口（保留作回归单测）
 ├── assets/               # 应用图标（app.ico 多尺寸；app.png 1024 母版）
 ├── .run/                  # IDEA / GoLand 运行配置（打包、运行 viewer）
-├── build.bat              # 构建脚本（单工具链 Go 1.20.14）
-└── dist/                  # 构建产物
+├── build.bat              # 构建脚本（单工具链 Go 1.20.14，产出 FarDesk.exe）
+└── dist/                  # 构建产物：FarDesk.exe（64 位）/ FarDesk-x86.exe（32 位）
 ```
 
 > 完整技术方案（含实机验收记录、目标机环境与内部决策）由项目组内部维护，不随本仓库发布。
@@ -82,14 +82,14 @@ build.bat
 
 | 产物 | 说明 |
 |------|------|
-| `fardesk-viewer-{amd64,386}.exe` | 主控端，**已内置两种架构的 agent**，单独拷走即可用 |
-| `fardesk-agent-{amd64,386}.exe` | 受控端（TCP，支持 Win7 SP1+），保留用于手动部署 |
+| `FarDesk.exe` | 主控端（64 位），**已内置两种架构的 agent**，单独拷走即可用 |
+| `FarDesk-x86.exe` | 主控端（32 位系统用），内容同上 |
 
-> **单文件分发**：`build.bat` 先编译 agent，再把它内嵌进 viewer，所以分发时只需要一个 `fardesk-viewer-*.exe`，不必让 agent 与主控端放在同一目录。推送时 viewer 会把内置 agent 释放到 `%LOCALAPPDATA%\FarDesk\agents\` 再从那里拷贝到目标机。
+> **单文件分发**：`build.bat` 先编译 agent 到 `internal/deploy/agentbin/`，再把它内嵌进主控端，所以分发时只需要一个 `FarDesk.exe`，不必让 agent 与主控端放在同一目录。推送时主控端会把内置 agent 释放到 `%LOCALAPPDATA%\FarDesk\agents\` 再从那里拷贝到目标机。
 >
-> `build.bat` 已收敛为单工具链：默认使用 Go 1.20.14，可用 `FARDESK_GO_LEGACY` 覆盖路径；每次构建会先清理旧的 `fardesk-agent-win7-*.exe`。若用 `go build` 直接编译（未经过 `build.bat`）则不会内嵌，此时仍需把 agent 放在主控端同目录或 `dist/` 下。
+> `build.bat` 已收敛为单工具链：默认使用 Go 1.20.14，可用 `FARDESK_GO_LEGACY` 覆盖路径；每次构建会先清理旧布局残留的 `fardesk-viewer-*.exe` / `fardesk-agent-*.exe`。若用 `go build` 直接编译（未经过 `build.bat`）则不会内嵌，此时仍需把 agent 放在主控端同目录或 `dist/` 下。
 
-> **图标**：4 个 exe 的图标（16/24/32/48/64/128/256 七种尺寸）来自 `assets/app.ico`，由 `rsrc -ico assets/app.ico -arch <amd64|386> -o cmd/<viewer|agent>/rsrc_windows_<arch>.syso` 生成资源包后随构建自动链接；viewer 的 syso 同时包含 `cmd/viewer/viewer.manifest`（DPI 感知 + 通用控件 v6）。主窗口/任务栏图标运行时从同一份资源读取，更换图标后需重新生成这 4 个 syso。
+> **图标**：2 个主控端 exe 的图标（16/24/32/48/64/128/256 七种尺寸）来自 `assets/app.ico`，由 `rsrc -ico assets/app.ico -arch <amd64|386> -o cmd/<viewer|agent>/rsrc_windows_<arch>.syso` 生成资源包后随构建自动链接；viewer 的 syso 同时包含 `cmd/viewer/viewer.manifest`（DPI 感知 + 通用控件 v6）。主窗口/任务栏图标运行时从同一份资源读取，更换图标后需重新生成这些 syso。
 
 ## 在 IntelliJ IDEA / GoLand 里打包与运行
 
@@ -97,18 +97,18 @@ build.bat
 
 | 配置 | 作用 |
 |------|------|
-| 打包 dist（4 个 exe） | 执行 `cmd/build`，它调用仓库根的 `build.bat`，构建日志输出到 Run 窗口，产出 `dist/` 下 4 个 exe |
+| 打包 dist（FarDesk.exe） | 执行 `cmd/build`，它调用仓库根的 `build.bat`，构建日志输出到 Run 窗口，产出 `dist/FarDesk.exe`（32 位另出 `FarDesk-x86.exe`） |
 | 运行 viewer | 以 `cmd/viewer` 为主包启动主控端，可直接打断点调试 |
 
 前提是把 Go 插件配好：`Settings → Plugins` 搜索 **Go** 安装，然后在 `Settings → Go → GOROOT` 选择 Go 1.20.14（`D:\dev_env\Go\go1.20.14`）；模块 SDK 同理选这个版本。工作目录已设为项目根，`build.bat` 会自行定位工具链，无需额外环境变量。
 
 调试受控端：复制「运行 viewer」配置，把 Directory 改成 `$PROJECT_DIR$/cmd/agent`，Parameters 填 `-c <主控端IP>:48731 -mode tcp -fps 30`，Environment 加 `FARDESK_PASS=<主控端会话密码>`（agent 密码必须和主控端一致，否则握手失败）。
 
-暂不装 Go 插件也没关系：`Alt+F12` 打开 IDE 内置终端，执行 `build.bat` 打包，再 `dist\fardesk-viewer-amd64.exe` 运行，效果一致。
+暂不装 Go 插件也没关系：`Alt+F12` 打开 IDE 内置终端，执行 `build.bat` 打包，再 `dist\FarDesk.exe` 运行，效果一致。
 
 ## 快速开始（图形界面）
 
-1. 主控端双击运行 `dist\fardesk-viewer-amd64.exe`（32 位系统用 `fardesk-viewer-386.exe`）。启动即监听 48731（文件传输 48732），状态栏显示当前端口。
+1. 主控端双击运行 `dist\FarDesk.exe`（32 位系统用 `dist\FarDesk-x86.exe`）。启动即监听 48731（文件传输 48732），状态栏显示当前端口。
 2. 点「添加分组」建立多级分组，点「添加设备」填写名称、目标 IP、管理员账号与密码，可选择所属分组；勾选「记住密码」时密码经 DPAPI 加密保存在本机。
 3. 选中设备点「连接」：
    - 主控端自动生成一次性会话密码；
@@ -128,7 +128,7 @@ build.bat
 
 ```bat
 set FARDESK_PASS=<主控端会话密码>
-dist\fardesk-agent-amd64.exe -c <主控端IP>:48731 -fps 30 -quality 90 -mode tcp
+internal\deploy\agentbin\fardesk-agent-amd64.exe -c <主控端IP>:48731 -fps 30 -quality 90 -mode tcp
 ```
 
 > agent 日志写入目标机 agent 所在目录 `C:\ProgramData\FarDesk\agent.log`（手动运行时写到 exe 同目录）。
