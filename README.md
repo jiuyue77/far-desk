@@ -113,7 +113,8 @@ build.bat
 3. 选中设备点「连接」：
    - 主控端自动生成一次性会话密码；
    - 通过 SMB（`\\IP\C$`）把 `fardesk-agent-*.exe` 拷到目标 `C:\ProgramData\FarDesk`，密码写入 `agent.key`（agent 读取后立即删除）；
-   - 若目标机因 `LocalAccountTokenFilterPolicy` / `LimitBlankPasswordUse` 拒绝访问，主控端会**自动远程修复策略并重连**，无需手工 `reg add`；
+   - 若目标机因 `LocalAccountTokenFilterPolicy` / `LimitBlankPasswordUse` 拒绝访问，主控端会**用目标管理员凭据建立 IPC$ 会话后自动远程修复策略并重连**，无需手工 `reg add`；
+   - 例外：目标机开启「远程 UAC 令牌过滤」时，远程注册表与 SCM 同样会被过滤令牌拒绝，无法远程自我解除。此时按提示在该目标机上以管理员身份执行一次 `reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v LocalAccountTokenFilterPolicy /t REG_DWORD /d 1 /f` 并重启，之后即可全自动连接（一次性操作，不会每次都要做）；也可以按弹窗里的命令在受控端手动运行 agent 临时连上；
    - 用 `sc` 建一个临时服务，**以 agent 自身作为服务映像**启动（SYSTEM），agent 再把自己提升到登录用户的交互会话，服务定义 25 秒后自动删除；
    - agent 反向回连主控端，握手成功后右侧显示对方桌面。
    - 目标机**锁屏**或 **RDP 会话断开**时同样能连上（自动切换到 Winlogon 安全桌面注入键鼠）；空密码账户锁屏会自动注入回车解锁。

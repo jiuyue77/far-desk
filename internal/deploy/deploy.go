@@ -119,7 +119,7 @@ func Push(t Target, opt Options) (Result, error) {
 		notes, perr := Prepare(ip, t.User, t.Password)
 		res.Notes = notes
 		if perr != nil && len(notes) == 0 {
-			return Result{}, fmt.Errorf("%v；自动修复目标机策略失败: %v", err, perr)
+			return Result{}, &FixError{Cause: err, Detail: perr}
 		}
 		// 策略改动对已建立的会话不生效，必须断开重连一次。
 		disconnectSMB(ip)
@@ -313,12 +313,36 @@ func (e *AuthError) Error() string {
 	}
 }
 
+// FixError SMB 访问被拒、自动修复目标机策略也被拒绝：只能由用户在目标机本地做一次性处理。
+type FixError struct {
+	Cause  error
+	Detail error
+}
+
+func (e *FixError) Error() string {
+	return "目标机拒绝了管理共享访问（" + strings.TrimSuffix(errnoText(fixErrCode(e.Cause)), ".") + "），" +
+		"自动修复策略也被拒绝：\n" + e.Detail.Error() +
+		"\n这通常说明目标机开启了「远程 UAC 令牌过滤」，或该账号不在管理员组，远程无法自行解除。\n" +
+		"请在该目标机上以管理员身份执行一次：\n" +
+		`reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v LocalAccountTokenFilterPolicy /t REG_DWORD /d 1 /f` +
+		"\n然后重启目标机再连接。"
+}
+
+func (e *FixError) Unwrap() error { return e.Cause }
+
+func fixErrCode(err error) uint32 {
+	if ae, ok := err.(*AuthError); ok {
+		return ae.Code
+	}
+	return 0
+}
+
 func connectSMB(ip, user, password string) error {
-	ret := addConn(ip, user, password)
+	ret := addConn(`\\`+ip+`\C$`, user, password)
 	if ret == 1219 {
 		// 本机已存在指向该目标的另一套凭据，断开后重试一次
 		disconnectSMB(ip)
-		ret = addConn(ip, user, password)
+		ret = addConn(`\\`+ip+`\C$`, user, password)
 	}
 	// 85 = ERROR_ALREADY_ASSIGNED，视为已连接
 	if ret != 0 && ret != 85 {
@@ -327,8 +351,21 @@ func connectSMB(ip, user, password string) error {
 	return nil
 }
 
-func addConn(ip, user, password string) uint32 {
-	remote, err := windows.UTF16PtrFromString(`\\` + ip + `\C$`)
+// connectShare 建立到目标机某个共享的 SMB 会话（1219 冲突时断开重试一次）。
+func connectShare(remote, ip, user, password string) error {
+	ret := addConn(remote, user, password)
+	if ret == 1219 {
+		disconnectSMB(ip)
+		ret = addConn(remote, user, password)
+	}
+	if ret != 0 && ret != 85 {
+		return &AuthError{IP: ip, EmptyPwd: password == "", Code: uint32(ret)}
+	}
+	return nil
+}
+
+func addConn(remote, user, password string) uint32 {
+	remotePtr, err := windows.UTF16PtrFromString(remote)
 	if err != nil {
 		return 123 // ERROR_INVALID_NAME
 	}
@@ -339,7 +376,7 @@ func addConn(ip, user, password string) uint32 {
 	// 密码即使是空串也必须传 L""：传 NULL 会让系统改用当前登录用户的默认凭据，
 	// 从而把「空密码」误判成密码错误。
 	passPtr, _ := windows.UTF16PtrFromString(password)
-	nr := netResource{Type: resourcetypeDisk, RemoteName: remote}
+	nr := netResource{Type: resourcetypeDisk, RemoteName: remotePtr}
 	ret, _, _ := procWNetAddConn2.Call(
 		uintptr(unsafe.Pointer(&nr)),
 		uintptr(unsafe.Pointer(passPtr)),
@@ -352,13 +389,16 @@ func addConn(ip, user, password string) uint32 {
 func disconnectSMB(ip string) {
 	// IPC$ 与 C$ 各自独立占用「服务器 + 用户」槽位，1219 冲突可能来自任一共享，
 	// 因此两者都要断开（SCM / 远程服务管理走 IPC$）。
-	for _, share := range []string{`C$`, `IPC$`} {
-		remote, err := windows.UTF16PtrFromString(`\\` + ip + `\` + share)
-		if err != nil {
-			continue
-		}
-		_, _, _ = procWNetCancelConn2.Call(uintptr(unsafe.Pointer(remote)), 0, 0)
+	disconnectShare(ip, `C$`)
+	disconnectShare(ip, `IPC$`)
+}
+
+func disconnectShare(ip, share string) {
+	remote, err := windows.UTF16PtrFromString(`\\` + ip + `\` + share)
+	if err != nil {
+		return
 	}
+	_, _, _ = procWNetCancelConn2.Call(uintptr(unsafe.Pointer(remote)), 0, 0)
 }
 
 func copyFile(src, dst string) error {

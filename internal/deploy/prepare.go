@@ -29,6 +29,13 @@ const (
 //   - LocalAccountTokenFilterPolicy=1：允许本地管理员账号通过网络访问管理共享；
 //   - LimitBlankPasswordUse=0：允许空密码账号做网络登录（仅密码为空时处理）。
 func Prepare(ip, user, password string) (notes []string, err error) {
+	// 远程注册表与 SCM 都走 SMB 命名管道，会复用针对该服务器已建立的会话凭据。
+	// 主控端进程通常不是目标机上的账号，若不先用目标管理员凭据建立 IPC$ 会话，
+	// reg/sc 会用本机登录用户令牌，必然「拒绝访问」。
+	if connectShare(`\\`+ip+`\IPC$`, ip, user, password) == nil {
+		defer disconnectShare(ip, "IPC$")
+	}
+
 	restore := enableRemoteRegistry(ip)
 	if restore != nil {
 		defer restore()
