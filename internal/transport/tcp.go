@@ -1,5 +1,5 @@
 // Package transport 向上暴露统一的帧连接接口。
-// 阶段一（main）仅启用 TCP；QUIC 实现保留在 quic.go，待 modern 分支启用（见技术方案 §13）。
+// TCP 承载：兼容性最好，默认传输方式。
 package transport
 
 import (

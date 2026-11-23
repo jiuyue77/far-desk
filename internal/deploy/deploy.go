@@ -57,7 +57,7 @@ type Options struct {
 	Password string // 会话密码（agent 侧从环境变量读取）
 	FPS      int
 	Quality  int
-	Mode     string // 传输协议：tcp / quic / auto
+	Mode     string // 传输协议：tcp / udp / quic / auto
 	AgentDir string // 本地 agent 所在目录
 }
 
@@ -162,7 +162,7 @@ func Push(t Target, opt Options) (Result, error) {
 	}
 	exePath := remoteRoot + `\` + name
 	mode := opt.Mode
-	if mode != "quic" && mode != "auto" {
+	if mode != "udp" && mode != "quic" && mode != "auto" {
 		mode = "tcp"
 	}
 	args := fmt.Sprintf("-c %s -fps %d -quality %d -mode %s -key %s", viewerAddr, opt.FPS, opt.Quality, mode, keyPath)

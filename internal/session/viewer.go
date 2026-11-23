@@ -23,7 +23,8 @@ type Details struct {
 	Hostname   string
 	OS         string
 	Agent      string
-	Protocol   string
+	Protocol   string // 实际传输方式：tcp / udp / quic
+	Mode       string // 受控端选择的模式：tcp / udp / quic / auto
 	RemoteAddr string
 	Width      int
 	Height     int
@@ -117,6 +118,7 @@ func (v *Viewer) Handle(c proto.FrameConn) error {
 		OS:         hello.OS,
 		Agent:      hello.Agent,
 		Protocol:   c.Method(),
+		Mode:       hello.Transport,
 		RemoteAddr: c.RemoteAddr().String(),
 		Started:    started,
 	}

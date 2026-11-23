@@ -128,6 +128,10 @@ func (a *App) applyTheme(mode string) {
 	if a.sessWin != nil {
 		themeAll(a.sessWin, p)
 	}
+	if a.sessBar != nil {
+		// 悬浮工具条使用表面色，与画面区域形成层次。
+		a.sessBar.SetBackground(themeBrush(p.Surface))
+	}
 	if a.remote != nil {
 		a.remote.Invalidate()
 	}

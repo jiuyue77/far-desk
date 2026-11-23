@@ -26,8 +26,8 @@ var (
 	qualityNames  = []string{"流畅", "均衡", "高清"}
 	qualityValues = []int{70, 85, 92}
 
-	transportNames  = []string{"TCP（兼容）", "QUIC（低延迟）", "自动（优先 QUIC）"}
-	transportValues = []string{"tcp", "quic", "auto"}
+	transportNames  = []string{"TCP（稳定兼容）", "UDP（可靠 UDP，低延迟）", "QUIC（加密低延迟）", "自动（QUIC → UDP → TCP）"}
+	transportValues = []string{"tcp", "udp", "quic", "auto"}
 )
 
 type agentUI struct {

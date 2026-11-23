@@ -34,7 +34,7 @@ import (
 	"fardesk/internal/transport"
 )
 
-const agentVersion = "0.8.0"
+const agentVersion = "0.8.2"
 
 // 当前推流画面尺寸（可能已按主控端要求缩放），输入与光标坐标都以此为基准。
 var (
@@ -149,7 +149,7 @@ func main() {
 	var (
 		server    = flag.String("c", "127.0.0.1:48731", "主控端地址 host:port")
 		pass      = flag.String("pass", "", "连接密码（默认取 FARDESK_PASS 环境变量）")
-		mode      = flag.String("mode", "tcp", "传输协议：tcp / quic / auto（auto=QUIC 优先，失败回退 TCP）")
+		mode      = flag.String("mode", "tcp", "传输协议：tcp / udp / quic / auto（auto 依次尝试 QUIC → UDP → TCP）")
 		fps       = flag.Int("fps", 30, "采集帧率 (30/60)")
 		quality   = flag.Int("quality", 90, "JPEG 质量 (50-95)")
 		tile      = flag.Int("tile", 32, "脏块尺寸")
@@ -217,7 +217,7 @@ func main() {
 	log.Printf("当前输入桌面: %s（Winlogon 表示锁屏）", lastDesktopName)
 
 	tpMode := strings.ToLower(strings.TrimSpace(*mode))
-	if tpMode != "tcp" && tpMode != "quic" && tpMode != "auto" {
+	if tpMode != "tcp" && tpMode != "udp" && tpMode != "quic" && tpMode != "auto" {
 		log.Printf("未知传输协议 %q，改用 tcp", *mode)
 		tpMode = "tcp"
 	}
@@ -236,24 +236,32 @@ func main() {
 	var info *proto.SessionInfo
 	hostname, _ := os.Hostname()
 	hello := proto.Hello{
-		OS:       fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
-		Hostname: hostname,
-		Agent:    agentVersion,
+		OS:        fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
+		Hostname:  hostname,
+		Agent:     agentVersion,
+		Transport: tpMode,
 	}
-	// auto：优先 QUIC，QUIC 不可用时回退 TCP，兼顾低延迟与兼容性。
+	// 点对点直连（P2P 组网模型）：auto 依次尝试 QUIC → UDP → TCP。
 	order := []string{tpMode}
 	if tpMode == "auto" {
-		order = []string{"quic", "tcp"}
+		order = []string{"quic", "udp", "tcp"}
 	}
 	backoff := 2 * time.Second
 	for attempt := 1; ; attempt++ {
 		var err error
 		for _, m := range order {
-			hello.Transport = m
 			var c proto.FrameConn
-			if m == "quic" {
+			switch m {
+			case "quic":
 				c, err = transport.DialQUIC(*server, 5*time.Second)
-			} else {
+			case "udp":
+				ua, uerr := transport.UDPAddr(*server)
+				if uerr != nil {
+					err = uerr
+					continue
+				}
+				c, err = transport.DialUDP(ua, *pass, 5*time.Second)
+			default:
 				c, err = transport.DialTCP(*server, 5*time.Second)
 			}
 			if err != nil {

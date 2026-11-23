@@ -22,7 +22,7 @@ const tailLen = 4096
 type Config struct {
 	Server   string `json:"server"`            // 主控端地址 host:port
 	Password string `json:"password"`          // 配对密码
-	Mode     string `json:"mode,omitempty"`    // 传输协议：tcp / quic / auto
+	Mode     string `json:"mode,omitempty"`    // 传输协议：tcp / udp / quic / auto
 	FPS      int    `json:"fps,omitempty"`     // 目标帧率
 	Quality  int    `json:"quality,omitempty"` // JPEG 质量
 }

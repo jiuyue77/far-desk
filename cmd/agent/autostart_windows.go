@@ -14,7 +14,7 @@ import (
 // installAutostart 把 agent 复制到用户目录，并在“启动”文件夹写入隐藏启动脚本。
 // 只写入当前用户（HKCU/启动目录），不需要管理员权限；下次登录由 wscript 静默拉起。
 func installAutostart(server, pass, mode string, fps, quality int) (string, error) {
-	if mode != "quic" && mode != "auto" {
+	if mode != "udp" && mode != "quic" && mode != "auto" {
 		mode = "tcp"
 	}
 	exe, err := os.Executable()

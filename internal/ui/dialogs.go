@@ -324,9 +324,10 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	transportLabel.SetText(i18n.T("settings.transport"))
 	_ = transportLabel.SetMinMaxSize(walk.Size{Width: 100}, walk.Size{Width: 100})
 	transportCombo, _ := walk.NewComboBox(transportRow)
-	transports := []string{"tcp", "quic", "auto"}
+	transports := []string{"tcp", "udp", "quic", "auto"}
 	transportCombo.SetModel([]string{
 		i18n.T("settings.transport.tcp"),
+		i18n.T("settings.transport.udp"),
 		i18n.T("settings.transport.quic"),
 		i18n.T("settings.transport.auto"),
 	})
@@ -572,11 +573,15 @@ func formatDetails(d session.Details) string {
 	if d.Width > 0 && d.Height > 0 {
 		res = fmt.Sprintf("%dx%d", d.Width, d.Height)
 	}
+	protoText := strings.ToUpper(d.Protocol)
+	if d.Mode == "auto" {
+		protoText = "AUTO / " + protoText
+	}
 	lines := []string{
 		i18n.T("details.host") + ": " + d.Hostname,
 		i18n.T("details.os") + ": " + d.OS,
 		i18n.T("details.addr") + ": " + d.RemoteAddr,
-		i18n.T("details.protocol") + ": " + strings.ToUpper(d.Protocol),
+		i18n.T("details.protocol") + ": " + protoText,
 		i18n.T("details.resolution") + ": " + res,
 		fmt.Sprintf("%s: %.1f", i18n.T("details.fps"), d.FPS),
 		fmt.Sprintf("%s: %.0f KB/s", i18n.T("details.kbps"), d.KBps),

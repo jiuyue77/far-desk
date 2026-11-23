@@ -36,7 +36,7 @@ func NewShare() *Share { return &Share{} }
 
 // SetSession 设置下载文件内嵌的连接参数。
 func (s *Share) SetSession(server, password, mode string, fps, quality int) {
-	if mode != "quic" && mode != "auto" {
+	if mode != "udp" && mode != "quic" && mode != "auto" {
 		mode = "tcp"
 	}
 	s.mu.Lock()

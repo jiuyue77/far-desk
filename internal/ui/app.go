@@ -41,7 +41,7 @@ import (
 )
 
 // Version 主控端版本
-const Version = "0.8.0"
+const Version = "0.8.2"
 
 // tbButton 按钮条中的按钮与其对应菜单动作。
 type tbButton struct {
@@ -94,11 +94,13 @@ type App struct {
 	audio    *audio.Player
 	listener *transport.TCPListener
 	quicLn   *transport.QUICListener
+	udpLn    *transport.UDPListener
 	dataLn   *transport.TCPListener
 	share    *deploy.Share
 
 	// 远程会话独立窗口：仅在有会话时显示，主窗口只保留设备列表
 	sessWin              *walk.MainWindow
+	sessVideo            *walk.Composite
 	sessBar              *walk.Composite
 	sessInfo             *walk.LinkLabel
 	sessQuality          *walk.Label
@@ -107,8 +109,13 @@ type App struct {
 	btnSessionSettings   *flatButton
 	btnSessionFiles      *flatButton
 	btnSessionDisconnect *flatButton
+	btnBarHide           *flatButton
+	btnToolbarShow       *flatButton
 	qualityIdx           int
 	audioOn              bool
+	barX, barY           int  // 悬浮工具条在视频容器内的像素坐标
+	barPlaced            bool // 用户是否手动拖动过工具条
+	barHidden            bool // 本次会话是否隐藏了工具条
 
 	connMu     sync.Mutex
 	connecting bool
@@ -271,6 +278,14 @@ func (a *App) initNetwork() error {
 		log.Printf("QUIC 监听失败（UDP %d 不可用，仅 TCP 可用）: %v", a.settings.ListenPort, qerr)
 	} else {
 		a.quicLn = ql
+	}
+
+	// 可靠 UDP 与 QUIC 同属 UDP，使用主控端口 + UDPPortOffset 错开监听。
+	udpPort := a.settings.ListenPort + transport.UDPPortOffset
+	if ul, uerr := transport.ListenUDP(fmt.Sprintf(":%d", udpPort), a.settings.PairKey); uerr != nil {
+		log.Printf("可靠 UDP 监听失败（UDP %d 不可用，UDP 传输不可用）: %v", udpPort, uerr)
+	} else {
+		a.udpLn = ul
 	}
 
 	dl, err := transport.ListenTCP(fmt.Sprintf(":%d", a.settings.DataPort))
@@ -442,30 +457,43 @@ func (a *App) buildSessionWindow() error {
 	sw.SetSize(walk.Size{Width: 1280, Height: 800})
 	// 归属主窗口：从属窗口始终位于主窗口之上，连接后不会被主窗口遮住。
 	win.SetWindowLongPtr(sw.Handle(), win.GWLP_HWNDPARENT, uintptr(a.mw.Handle()))
-	// 三行网格：工具条固定高度 / 画面吃掉全部富余空间 / 会话信息栏。
+	// 两行网格：视频容器吃掉全部富余空间 / 会话信息栏。
 	grid := walk.NewGridLayout()
 	grid.SetMargins(walk.Margins{})
 	grid.SetSpacing(0)
 	sw.SetLayout(grid)
 	sw.StatusBar().SetVisible(false)
 
-	// 会话工具条：画质循环 / 声音开关 / 文件 / 断开，靠右排列。
-	sessBar, err := walk.NewComposite(sw)
+	// 视频容器：画面铺满，悬浮工具条作为其子控件手动定位（拖动/隐藏）。
+	video, err := walk.NewComposite(sw)
+	if err != nil {
+		return err
+	}
+	a.sessVideo = video
+
+	// 悬浮工具条：拖动手柄 / 画质 / 声音 / 设置 / 文件 / 断开 / 隐藏。
+	sessBar, err := walk.NewComposite(video)
 	if err != nil {
 		return err
 	}
 	sessHBox := walk.NewHBoxLayout()
-	sessHBox.SetMargins(walk.Margins{HNear: 2, VNear: 2, HFar: 2, VFar: 2})
+	sessHBox.SetMargins(walk.Margins{HNear: 4, VNear: 2, HFar: 4, VFar: 2})
 	sessHBox.SetSpacing(6)
 	sessHBox.SetAlignment(walk.AlignHNearVNear)
 	sessBar.SetLayout(sessHBox)
-	if err := sessBar.SetMinMaxSize(walk.Size{Height: 34}, walk.Size{Height: 34}); err != nil {
-		return err
-	}
 	a.sessBar = sessBar
-	if _, err = walk.NewHSpacer(sessBar); err != nil {
-		return err
+	_ = sessBar.SetBoundsPixels(walk.Rectangle{X: 8, Y: 8, Width: 528, Height: 34})
+	sessBar.SetBackground(themeBrush(activePalette.Surface))
+
+	grip, gerr := walk.NewLabel(sessBar)
+	if gerr == nil {
+		grip.SetText("⠿")
+		grip.SetTextAlignment(walk.AlignCenter)
+		grip.SetToolTipText(i18n.T("session.toolbar.drag"))
+		_ = grip.SetMinMaxSize(walk.Size{Width: 20}, walk.Size{Width: 20})
+		a.attachBarDrag(grip)
 	}
+	a.attachBarDrag(sessBar)
 
 	audioLabel := i18n.T("session.audio.off")
 	if a.audioOn {
@@ -491,12 +519,20 @@ func (a *App) buildSessionWindow() error {
 		false, 68, 30, a.disconnect); err != nil {
 		return err
 	}
+	if a.btnBarHide, err = newFlatButtonSized(sessBar, "✕", false, 30, 30, func() {
+		a.setSessionBarVisible(false)
+	}); err != nil {
+		return err
+	}
+	_ = a.btnBarHide.SetToolTipText(i18n.T("session.toolbar.hide"))
 
-	rv, err := newRemoteView(sw, a)
+	rv, err := newRemoteView(video, a)
 	if err != nil {
 		return err
 	}
 	a.remote = rv
+	// 远程画面后创建会覆盖同层控件，重新把工具条提到最上层保持悬浮。
+	_ = a.sessBar.BringToTop()
 	rv.setPlaceholder(i18n.T("viewer.placeholder"))
 
 	// 会话信息栏：与主窗口一样显示协议/分辨率/帧率/码率/RTT 与画质评价，
@@ -529,21 +565,27 @@ func (a *App) buildSessionWindow() error {
 	if err := footHBox.SetStretchFactor(a.sessInfo, 1); err != nil {
 		return err
 	}
+	if a.btnToolbarShow, err = newFlatButtonSized(foot, i18n.T("session.toolbar.show"),
+		false, 68, 24, a.toggleSessionBar); err != nil {
+		return err
+	}
+	_ = a.btnToolbarShow.SetToolTipText(i18n.T("session.toolbar.show"))
 
-	if err := grid.SetRange(sessBar, walk.Rectangle{X: 0, Y: 0, Width: 1, Height: 1}); err != nil {
+	if err := grid.SetRange(video, walk.Rectangle{X: 0, Y: 0, Width: 1, Height: 1}); err != nil {
 		return err
 	}
-	if err := grid.SetRange(rv, walk.Rectangle{X: 0, Y: 1, Width: 1, Height: 1}); err != nil {
+	if err := grid.SetRange(foot, walk.Rectangle{X: 0, Y: 1, Width: 1, Height: 1}); err != nil {
 		return err
 	}
-	if err := grid.SetRange(foot, walk.Rectangle{X: 0, Y: 2, Width: 1, Height: 1}); err != nil {
-		return err
-	}
-	for row, factor := range []int{1, 1000, 1} {
+	for row, factor := range []int{1000, 1} {
 		if err := grid.SetRowStretchFactor(row, factor); err != nil {
 			return err
 		}
 	}
+
+	video.SizeChanged().Attach(func() {
+		a.layoutSessionVideo()
+	})
 
 	// 关闭会话窗口即断开连接；阻止销毁窗口，下次连接复用。
 	sw.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
@@ -583,9 +625,152 @@ func (a *App) showSessionWindow() {
 	}
 	win.BringWindowToTop(a.sessWin.Handle())
 	win.SetForegroundWindow(a.sessWin.Handle())
+	a.barHidden = false
+	if a.sessBar != nil {
+		a.sessBar.SetVisible(true)
+	}
+	a.layoutSessionVideo()
 	if a.remote != nil {
 		_ = a.remote.SetFocus()
 	}
+}
+
+// layoutSessionVideo 手动布局视频区域：画面铺满容器，悬浮工具条限制在可见范围内。
+func (a *App) layoutSessionVideo() {
+	if a.sessVideo == nil {
+		return
+	}
+	cb := a.sessVideo.ClientBoundsPixels()
+	if a.remote != nil && cb.Width > 0 && cb.Height > 0 {
+		_ = a.remote.SetBoundsPixels(walk.Rectangle{Width: cb.Width, Height: cb.Height})
+	}
+	if a.sessBar == nil {
+		return
+	}
+	bb := a.sessBar.BoundsPixels()
+	bw, bh := bb.Width, bb.Height
+	if bw <= 0 {
+		bw = 528
+	}
+	if bh <= 0 {
+		bh = 34
+	}
+	if !a.barPlaced {
+		a.barX = (cb.Width - bw) / 2
+		if a.barX < 8 {
+			a.barX = 8
+		}
+		a.barY = 8
+	}
+	maxX, maxY := cb.Width-bw, cb.Height-bh
+	if maxX < 0 {
+		maxX = 0
+	}
+	if maxY < 0 {
+		maxY = 0
+	}
+	if a.barX > maxX {
+		a.barX = maxX
+	}
+	if a.barY > maxY {
+		a.barY = maxY
+	}
+	if a.barX < 0 {
+		a.barX = 0
+	}
+	if a.barY < 0 {
+		a.barY = 0
+	}
+	_ = a.sessBar.SetBoundsPixels(walk.Rectangle{X: a.barX, Y: a.barY, Width: bw, Height: bh})
+}
+
+// moveSessionBar 把工具条移动到视频容器内指定像素位置。
+func (a *App) moveSessionBar(x, y int) {
+	if a.sessVideo == nil || a.sessBar == nil {
+		return
+	}
+	bb := a.sessBar.BoundsPixels()
+	cb := a.sessVideo.ClientBoundsPixels()
+	maxX, maxY := cb.Width-bb.Width, cb.Height-bb.Height
+	if maxX < 0 {
+		maxX = 0
+	}
+	if maxY < 0 {
+		maxY = 0
+	}
+	if x < 0 {
+		x = 0
+	}
+	if y < 0 {
+		y = 0
+	}
+	if x > maxX {
+		x = maxX
+	}
+	if y > maxY {
+		y = maxY
+	}
+	a.barX, a.barY = x, y
+	a.barPlaced = true
+	_ = a.sessBar.SetBoundsPixels(walk.Rectangle{X: x, Y: y, Width: bb.Width, Height: bb.Height})
+}
+
+// attachBarDrag 让工具条本身或拖动手柄支持鼠标拖动。
+func (a *App) attachBarDrag(w walk.Widget) {
+	var dragging bool
+	var grabX, grabY int
+	w.MouseDown().Attach(func(x, y int, button walk.MouseButton) {
+		if button != walk.LeftButton || a.sessBar == nil || a.sessVideo == nil || !a.sessBar.Visible() {
+			return
+		}
+		var pt win.POINT
+		if !win.GetCursorPos(&pt) {
+			return
+		}
+		win.ScreenToClient(a.sessVideo.Handle(), &pt)
+		bb := a.sessBar.BoundsPixels()
+		grabX = int(pt.X) - bb.X
+		grabY = int(pt.Y) - bb.Y
+		dragging = true
+		win.SetCapture(w.Handle())
+	})
+	w.MouseMove().Attach(func(x, y int, button walk.MouseButton) {
+		if !dragging {
+			return
+		}
+		var pt win.POINT
+		if !win.GetCursorPos(&pt) {
+			return
+		}
+		win.ScreenToClient(a.sessVideo.Handle(), &pt)
+		a.moveSessionBar(int(pt.X)-grabX, int(pt.Y)-grabY)
+	})
+	w.MouseUp().Attach(func(x, y int, button walk.MouseButton) {
+		if !dragging {
+			return
+		}
+		dragging = false
+		win.ReleaseCapture()
+	})
+}
+
+// setSessionBarVisible 显示/隐藏悬浮工具条。
+func (a *App) setSessionBarVisible(visible bool) {
+	a.barHidden = !visible
+	if a.sessBar != nil {
+		a.sessBar.SetVisible(visible)
+	}
+	if visible {
+		a.layoutSessionVideo()
+	}
+}
+
+// toggleSessionBar 由底部信息栏按钮切换工具条显隐。
+func (a *App) toggleSessionBar() {
+	if a.sessBar == nil {
+		return
+	}
+	a.setSessionBarVisible(!a.sessBar.Visible())
 }
 
 // hideSessionWindow 隐藏会话窗口（断开后主窗口仍保留）。
@@ -721,6 +906,13 @@ func (a *App) retranslate() {
 	}
 	if a.btnSessionDisconnect != nil {
 		a.btnSessionDisconnect.SetText(i18n.T("session.disconnect"))
+	}
+	if a.btnBarHide != nil {
+		_ = a.btnBarHide.SetToolTipText(i18n.T("session.toolbar.hide"))
+	}
+	if a.btnToolbarShow != nil {
+		a.btnToolbarShow.SetText(i18n.T("session.toolbar.show"))
+		_ = a.btnToolbarShow.SetToolTipText(i18n.T("session.toolbar.show"))
 	}
 	if a.tree != nil {
 		a.tree.resetText()
@@ -879,6 +1071,9 @@ func (a *App) startAccept() {
 	if a.quicLn != nil {
 		go accept(a.quicLn)
 	}
+	if a.udpLn != nil {
+		go accept(a.udpLn)
+	}
 }
 
 func (a *App) startProbe() {
@@ -959,6 +1154,9 @@ func (a *App) shutdown() {
 	}
 	if a.quicLn != nil {
 		_ = a.quicLn.Close()
+	}
+	if a.udpLn != nil {
+		_ = a.udpLn.Close()
 	}
 	if a.dataLn != nil {
 		_ = a.dataLn.Close()

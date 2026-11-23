@@ -156,7 +156,7 @@ func LoadSettings() Settings {
 		s.DataPort = 48732
 	}
 	switch s.Transport {
-	case "tcp", "quic", "auto":
+	case "tcp", "udp", "quic", "auto":
 	default:
 		s.Transport = "tcp"
 	}

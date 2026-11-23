@@ -96,14 +96,14 @@ type Frame struct {
 	Payload []byte
 }
 
-// FrameConn 传输层抽象：TCP 与 QUIC 均实现该接口
+// FrameConn 传输层抽象：TCP / UDP / QUIC 均实现该接口
 type FrameConn interface {
 	ReadFrame() (*Frame, error)
 	WriteFrame(f *Frame) error
 	SetDeadline(t time.Time) error
 	Close() error
 	RemoteAddr() net.Addr
-	// Method 返回传输方式："tcp" / "quic"
+	// Method 返回传输方式："tcp" / "udp" / "quic"
 	Method() string
 }
 
