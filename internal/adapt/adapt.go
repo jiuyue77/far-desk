@@ -61,6 +61,22 @@ func (c *Controller) Quality() int { return c.quality }
 // FPS 返回当前应使用的采集帧率。
 func (c *Controller) FPS() int { return c.fps }
 
+// SetBaseQuality 更新用户选择的基础画质，并立即生效；
+// 之后仍按负载在质量下限与该值之间自适应。
+func (c *Controller) SetBaseQuality(v int) {
+	if v > 95 {
+		v = 95
+	}
+	if v < MinQuality {
+		v = MinQuality
+	}
+	c.baseQuality = v
+	c.quality = v
+	c.busy, c.idle = 0, 0
+	// 刚切换画质时先观察一个周期，避免首帧（整屏编码）立即触发降档。
+	c.lastAdjust = time.Now()
+}
+
 // SetMaxFPS 更新用户目标帧率（设置页 / 文件传输降帧），当前帧率不高于它。
 func (c *Controller) SetMaxFPS(v int) {
 	if v < MinFPS {
@@ -75,32 +91,33 @@ func (c *Controller) SetMaxFPS(v int) {
 	}
 }
 
-// Observe 上报一帧的耗时（采集+编码+发送）与本帧时间预算。
-// 连续 2 次过载才降档、连续 4 次有余量才升档，避免抖动。
+// Observe 上报一帧的处理耗时（编码+发送，不含等待采集的空闲时间）与本帧时间预算。
+// 升降档都受 interval 冷却约束，避免静态画面下质量来回抖动。
 func (c *Controller) Observe(cost, budget time.Duration) {
 	if budget <= 0 || cost < 0 {
 		return
 	}
+	now := time.Now()
 	if c.lastAdjust.IsZero() {
-		c.lastAdjust = time.Now()
+		c.lastAdjust = now
 	}
 	load := float64(cost) / float64(budget)
 	switch {
 	case load > busyThreshold:
 		c.idle = 0
 		c.busy++
-		if c.busy >= 2 {
+		if c.busy >= 3 && now.Sub(c.lastAdjust) >= c.interval {
 			c.busy = 0
 			c.degrade()
-			c.lastAdjust = time.Now()
+			c.lastAdjust = now
 		}
 	case load < idleThreshold:
 		c.busy = 0
 		c.idle++
-		if c.idle >= 4 && time.Since(c.lastAdjust) >= c.interval {
+		if c.idle >= 6 && now.Sub(c.lastAdjust) >= c.interval {
 			c.idle = 0
 			c.upgrade()
-			c.lastAdjust = time.Now()
+			c.lastAdjust = now
 		}
 	default:
 		c.busy, c.idle = 0, 0

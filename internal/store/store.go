@@ -78,6 +78,8 @@ type Settings struct {
 	FPS              int    `json:"fps"`
 	QualityMode      string `json:"qualityMode"` // clear / balanced / smooth
 	Quality          int    `json:"quality"`
+	AudioEnabled     bool   `json:"audioEnabled"` // 连接后自动转发受控端声音
+	PairKey          string `json:"pairKey"`      // 固定配对密码：手动安装的常驻 agent 使用
 	ProbeIntervalSec int    `json:"probeIntervalSec"`
 	SaveCredential   bool   `json:"saveCredential"`
 	AutoCleanup      bool   `json:"autoCleanup"`
@@ -93,6 +95,7 @@ func DefaultSettings() Settings {
 		FPS:              30,
 		QualityMode:      "balanced",
 		Quality:          90,
+		AudioEnabled:     true,
 		ProbeIntervalSec: 10,
 		SaveCredential:   true,
 		AutoCleanup:      true,

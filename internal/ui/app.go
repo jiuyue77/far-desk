@@ -27,6 +27,7 @@ import (
 	"github.com/lxn/walk"
 	"github.com/lxn/win"
 
+	"fardesk/internal/audio"
 	"fardesk/internal/clipboard"
 	"fardesk/internal/deploy"
 	"fardesk/internal/devmgr"
@@ -40,7 +41,7 @@ import (
 )
 
 // Version 主控端版本
-const Version = "0.4.0-m4"
+const Version = "0.6.0-m7"
 
 // tbButton 按钮条中的按钮与其对应菜单动作。
 type tbButton struct {
@@ -91,8 +92,18 @@ type App struct {
 	sess     *session.Viewer
 	files    *filectl.Client
 	clip     *clipboard.Watcher
+	audio    *audio.Player
 	listener *transport.TCPListener
 	dataLn   *transport.TCPListener
+
+	// 会话工具条：画质循环、声音开关、文件、断开
+	sessBar              *walk.Composite
+	btnQuality           *flatButton
+	btnAudio             *flatButton
+	btnSessionFiles      *flatButton
+	btnSessionDisconnect *flatButton
+	qualityIdx           int
+	audioOn              bool
 
 	connMu     sync.Mutex
 	connecting bool
@@ -101,6 +112,7 @@ type App struct {
 	curPass    string
 	curAgents  []string
 	connMarked bool
+	sessSynced bool
 
 	detailMu sync.Mutex
 	details  session.Details
@@ -117,6 +129,13 @@ type App struct {
 // Run 启动主控端 GUI，阻塞直到主窗口关闭。
 func Run() error {
 	settings := store.LoadSettings()
+	if settings.PairKey == "" {
+		// 固定配对密码：手动安装的常驻 agent 每次都用它回连，避免每次生成新密码。
+		settings.PairKey = randomPassword()
+		if err := store.SaveSettings(settings); err != nil {
+			log.Printf("保存配对密码失败: %v", err)
+		}
+	}
 	i18n.SetLang(settings.Language)
 	activePalette = resolvePalette(settings.Theme)
 
@@ -158,6 +177,10 @@ func (a *App) initSession() error {
 	clipW.Mark()
 	a.clip = clipW
 
+	a.qualityIdx = qualityModeIndex(a.settings.QualityMode)
+	a.audioOn = a.settings.AudioEnabled
+	a.audio = audio.NewPlayer()
+
 	a.sess = &session.Viewer{
 		Inbox: make(chan *proto.Frame, 256),
 		OnStatus: func(s string) {
@@ -185,9 +208,30 @@ func (a *App) initSession() error {
 			a.detailMu.Unlock()
 			a.markConnected()
 			a.ui(func() {
+				a.syncSessionControls()
 				a.info.SetText(infoLink(fmt.Sprintf("%s · %dx%d · %.1f fps · %.0f KB/s · RTT %.1f ms",
 					strings.ToUpper(d.Protocol), d.Width, d.Height, d.FPS, d.KBps, d.RTTMS)))
 			})
+		},
+		OnAudioFormat: func(rate, channels, bits int) {
+			if a.audio == nil {
+				return
+			}
+			if err := a.audio.Start(audio.Format{Rate: rate, Channels: channels, Bits: bits}); err != nil {
+				log.Printf("音频播放初始化失败: %v", err)
+				a.sess.SetRemoteAudio(false)
+				msg := i18n.T("status.audioError", "err", err.Error())
+				a.ui(func() {
+					a.audioOn = false
+					a.refreshSessionBar()
+					a.setStatus(msg)
+				})
+			}
+		},
+		OnAudioPCM: func(pcm []byte) {
+			if a.audio != nil {
+				a.audio.Write(pcm)
+			}
 		},
 		OnEnd: func(d session.Details, err error) {
 			a.onSessionEnd(d, err)
@@ -263,6 +307,46 @@ func (a *App) buildWindow() error {
 	}
 	a.bar = bar
 
+	// 会话工具条：连接后可用，画质循环 / 声音开关 / 文件 / 断开。
+	sessBar, err := walk.NewComposite(content)
+	if err != nil {
+		return err
+	}
+	sessHBox := walk.NewHBoxLayout()
+	sessHBox.SetMargins(walk.Margins{HNear: 2, VNear: 2, HFar: 2, VFar: 2})
+	sessHBox.SetSpacing(6)
+	sessHBox.SetAlignment(walk.AlignHNearVNear)
+	sessBar.SetLayout(sessHBox)
+	if err := sessBar.SetMinMaxSize(walk.Size{Height: 34}, walk.Size{Height: 34}); err != nil {
+		return err
+	}
+	a.sessBar = sessBar
+	// 工具条靠右排列，贴近常见远控软件的悬浮控制区。
+	if _, err = walk.NewHSpacer(sessBar); err != nil {
+		return err
+	}
+
+	audioLabel := i18n.T("session.audio.off")
+	if a.audioOn {
+		audioLabel = i18n.T("session.audio.on")
+	}
+	if a.btnQuality, err = newFlatButtonSized(sessBar,
+		i18n.T("session.quality", "mode", i18n.T("settings.quality."+qualityModes[a.qualityIdx])),
+		false, 128, 30, a.cycleQuality); err != nil {
+		return err
+	}
+	if a.btnAudio, err = newFlatButtonSized(sessBar, audioLabel, false, 92, 30, a.toggleAudio); err != nil {
+		return err
+	}
+	if a.btnSessionFiles, err = newFlatButtonSized(sessBar, i18n.T("session.files"),
+		false, 68, 30, a.openFiles); err != nil {
+		return err
+	}
+	if a.btnSessionDisconnect, err = newFlatButtonSized(sessBar, i18n.T("session.disconnect"),
+		false, 68, 30, a.disconnect); err != nil {
+		return err
+	}
+
 	// 主体：可拖动的左右分隔（左侧设备树 + 右侧远程画面）
 	body, err := walk.NewComposite(content)
 	if err != nil {
@@ -315,14 +399,17 @@ func (a *App) buildWindow() error {
 	if err := grid.SetRange(bar, walk.Rectangle{X: 0, Y: 0, Width: 1, Height: 1}); err != nil {
 		return err
 	}
-	if err := grid.SetRange(body, walk.Rectangle{X: 0, Y: 1, Width: 1, Height: 1}); err != nil {
+	if err := grid.SetRange(sessBar, walk.Rectangle{X: 0, Y: 1, Width: 1, Height: 1}); err != nil {
 		return err
 	}
-	if err := grid.SetRange(footer, walk.Rectangle{X: 0, Y: 2, Width: 1, Height: 1}); err != nil {
+	if err := grid.SetRange(body, walk.Rectangle{X: 0, Y: 2, Width: 1, Height: 1}); err != nil {
 		return err
 	}
-	// 行 1 吃掉几乎全部富余高度。
-	for row, factor := range []int{1, 1000, 1} {
+	if err := grid.SetRange(footer, walk.Rectangle{X: 0, Y: 3, Width: 1, Height: 1}); err != nil {
+		return err
+	}
+	// 行 2 吃掉几乎全部富余高度。
+	for row, factor := range []int{1, 1, 1000, 1} {
 		if err := grid.SetRowStretchFactor(row, factor); err != nil {
 			return err
 		}
@@ -642,6 +729,14 @@ func (a *App) startAccept() {
 				_ = c.Close()
 				continue
 			}
+			// 常驻 agent 会持续重试；主控端未发起连接时直接拒绝，避免误建会话。
+			a.connMu.Lock()
+			connecting := a.connecting
+			a.connMu.Unlock()
+			if !connecting {
+				_ = c.Close()
+				continue
+			}
 			go func(conn proto.FrameConn) {
 				_ = a.sess.Handle(conn)
 			}(c)
@@ -719,6 +814,9 @@ func (a *App) shutdown() {
 	if a.sess != nil {
 		a.sess.Disconnect()
 	}
+	if a.audio != nil {
+		a.audio.Close()
+	}
 	if a.listener != nil {
 		_ = a.listener.Close()
 	}
@@ -787,6 +885,86 @@ func (a *App) currentGroup() *devmgr.Group {
 	return n.group
 }
 
+// qualityModes 与设置页画质模式顺序一致。
+var qualityModes = []string{"clear", "balanced", "smooth"}
+
+func qualityModeIndex(mode string) int {
+	for i, m := range qualityModes {
+		if m == mode {
+			return i
+		}
+	}
+	return 1
+}
+
+// syncSessionControls 会话建立后下发一次画质与声音设置（仅执行一次）。
+func (a *App) syncSessionControls() {
+	a.connMu.Lock()
+	if a.sessSynced {
+		a.connMu.Unlock()
+		return
+	}
+	a.sessSynced = true
+	a.connMu.Unlock()
+
+	a.qualityIdx = qualityModeIndex(a.settings.QualityMode)
+	a.audioOn = a.settings.AudioEnabled
+	a.sess.SetRemoteQuality(a.settings.EffectiveQuality())
+	a.sess.SetRemoteAudio(a.audioOn)
+	a.refreshSessionBar()
+}
+
+// cycleQuality 在清晰优先/均衡/流畅之间循环，立即通知受控端并持久化。
+func (a *App) cycleQuality() {
+	if !a.sess.IsActive() {
+		return
+	}
+	a.qualityIdx = (a.qualityIdx + 1) % len(qualityModes)
+	a.settings.QualityMode = qualityModes[a.qualityIdx]
+	a.sess.SetRemoteQuality(a.settings.EffectiveQuality())
+	if err := store.SaveSettings(a.settings); err != nil {
+		log.Printf("保存画质设置失败: %v", err)
+	}
+	a.refreshSessionBar()
+}
+
+// toggleAudio 开关受控端声音转发，下一次连接沿用该选择。
+func (a *App) toggleAudio() {
+	if !a.sess.IsActive() {
+		return
+	}
+	a.audioOn = !a.audioOn
+	a.settings.AudioEnabled = a.audioOn
+	a.sess.SetRemoteAudio(a.audioOn)
+	if err := store.SaveSettings(a.settings); err != nil {
+		log.Printf("保存声音设置失败: %v", err)
+	}
+	a.refreshSessionBar()
+}
+
+// refreshSessionBar 刷新会话工具条文字与可用状态。
+func (a *App) refreshSessionBar() {
+	if a.btnQuality == nil {
+		return
+	}
+	idx := a.qualityIdx
+	if idx < 0 || idx >= len(qualityModes) {
+		idx = 1
+	}
+	a.btnQuality.SetText(i18n.T("session.quality",
+		"mode", i18n.T("settings.quality."+qualityModes[idx])))
+	if a.audioOn {
+		a.btnAudio.SetText(i18n.T("session.audio.on"))
+	} else {
+		a.btnAudio.SetText(i18n.T("session.audio.off"))
+	}
+	active := a.sess.IsActive()
+	a.btnQuality.SetActive(active)
+	a.btnAudio.SetActive(active)
+	a.btnSessionFiles.SetActive(active)
+	a.btnSessionDisconnect.SetActive(active)
+}
+
 func (a *App) updateActions() {
 	active := a.sess.IsActive()
 	dev := a.currentDevice()
@@ -825,6 +1003,7 @@ func (a *App) updateActions() {
 			b.btn.SetActive(b.act.Enabled())
 		}
 	}
+	a.refreshSessionBar()
 }
 
 // markConnected 首次收到会话统计时标记设备已连接。
@@ -857,7 +1036,12 @@ func (a *App) onSessionEnd(d session.Details, err error) {
 	a.curUser, a.curPass = "", ""
 	a.connecting = false
 	a.connMarked = false
+	a.sessSynced = false
 	a.connMu.Unlock()
+
+	if a.audio != nil {
+		a.audio.Close()
+	}
 
 	if dev.ID != "" {
 		a.devices.SetStatus(dev.ID, devmgr.StatusUnknown)
@@ -984,7 +1168,10 @@ func (a *App) startConnect(dev devmgr.Device, user, pass string) {
 		return
 	}
 
-	sessPass := randomPassword()
+	sessPass := a.settings.PairKey
+	if sessPass == "" {
+		sessPass = randomPassword()
+	}
 	a.sess.Password = sessPass
 
 	a.connMu.Lock()
@@ -993,6 +1180,7 @@ func (a *App) startConnect(dev devmgr.Device, user, pass string) {
 	a.curPass = pass
 	a.connecting = true
 	a.connMarked = false
+	a.sessSynced = false
 	a.curAgents = nil
 	a.connMu.Unlock()
 
@@ -1013,8 +1201,10 @@ func (a *App) startConnect(dev devmgr.Device, user, pass string) {
 	viewerAddr := net.JoinHostPort(localIP, fmt.Sprint(a.settings.ListenPort))
 
 	go func() {
+		manual := false
 		res, err := deploy.Push(deploy.Target{IP: dev.IP, User: user, Password: pass}, opts)
 		if err != nil {
+			manual = true
 			a.ui(func() {
 				a.showManual(dev, viewerAddr, sessPass, err)
 			})
@@ -1028,6 +1218,19 @@ func (a *App) startConnect(dev devmgr.Device, user, pass string) {
 			}
 		}
 
+		if manual {
+			// 手动运行需要目标机先下载/拷贝 agent，不设固定超时，由“断开”取消。
+			for !a.sess.IsActive() && !a.closing.Load() {
+				a.connMu.Lock()
+				still := a.connecting
+				a.connMu.Unlock()
+				if !still {
+					return
+				}
+				time.Sleep(300 * time.Millisecond)
+			}
+			return
+		}
 		deadline := time.Now().Add(20 * time.Second)
 		for time.Now().Before(deadline) {
 			if a.sess.IsActive() {
@@ -1054,11 +1257,11 @@ func (a *App) showManual(dev devmgr.Device, viewerAddr, sessPass string, cause e
 		// 内嵌 agent 会释放到本地缓存，直接给出可拷贝的完整路径。
 		agentExe = `"` + list[0] + `"`
 	}
-	cmd := fmt.Sprintf("set FARDESK_PASS=%s\n%s -c %s -fps %d -quality %d -mode tcp",
-		sessPass, agentExe, viewerAddr, a.settings.FPS, a.settings.EffectiveQuality())
+	cmd := fmt.Sprintf("%s -install -c %s -pass %s -fps %d -quality %d -mode tcp",
+		agentExe, viewerAddr, sessPass, a.settings.FPS, a.settings.EffectiveQuality())
 	text := i18n.T("connect.manual.text", "err", cause.Error(), "cmd", cmd)
 	walk.MsgBox(a.mw, i18n.T("connect.manual.title"), text, walk.MsgBoxIconWarning|walk.MsgBoxOK)
-	a.setStatus(i18n.T("status.waitingAgent", "ip", dev.IP, "sec", "20"))
+	a.setStatus(i18n.T("status.waitingAgentManual", "ip", dev.IP))
 }
 
 func (a *App) disconnect() {

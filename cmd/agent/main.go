@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"fardesk/internal/adapt"
+	"fardesk/internal/audio"
 	"fardesk/internal/capture"
 	"fardesk/internal/clipboard"
 	"fardesk/internal/encode"
@@ -29,7 +30,7 @@ import (
 	"fardesk/internal/transport"
 )
 
-const agentVersion = "0.5.0-m5"
+const agentVersion = "0.6.0-m7"
 
 // initLog 把日志写到 agent 所在目录（部署后即 %ProgramData%\FarDesk\agent.log），
 // 该目录对服务/会话进程都可写，也不依赖 LOCALAPPDATA 等环境变量（服务启动时可能缺失）。
@@ -120,13 +121,15 @@ func main() {
 	}
 
 	var (
-		server  = flag.String("c", "127.0.0.1:48731", "主控端地址 host:port")
-		pass    = flag.String("pass", "", "连接密码（默认取 FARDESK_PASS 环境变量）")
-		mode    = flag.String("mode", "tcp", "传输模式（阶段一固定 tcp）")
-		fps     = flag.Int("fps", 30, "采集帧率 (30/60)")
-		quality = flag.Int("quality", 90, "JPEG 质量 (50-95)")
-		tile    = flag.Int("tile", 32, "脏块尺寸")
-		keyFile = flag.String("key", "", "连接密码文件（由主控端下发，读取后立即删除）")
+		server    = flag.String("c", "127.0.0.1:48731", "主控端地址 host:port")
+		pass      = flag.String("pass", "", "连接密码（默认取 FARDESK_PASS 环境变量）")
+		mode      = flag.String("mode", "tcp", "传输模式（阶段一固定 tcp）")
+		fps       = flag.Int("fps", 30, "采集帧率 (30/60)")
+		quality   = flag.Int("quality", 90, "JPEG 质量 (50-95)")
+		tile      = flag.Int("tile", 32, "脏块尺寸")
+		keyFile   = flag.String("key", "", "连接密码文件（由主控端下发，读取后立即删除）")
+		install   = flag.Bool("install", false, "安装为登录自启动（复制到用户目录并写入启动项）")
+		uninstall = flag.Bool("uninstall", false, "移除登录自启动")
 	)
 	flag.Parse()
 
@@ -141,6 +144,22 @@ func main() {
 	}
 	if *pass == "" {
 		log.Fatalf("缺少连接密码：请通过 -pass、-key 或 FARDESK_PASS 提供")
+	}
+
+	if *uninstall {
+		if err := uninstallAutostart(); err != nil {
+			log.Fatalf("移除登录自启动失败: %v", err)
+		}
+		log.Printf("已移除登录自启动")
+		return
+	}
+	if *install {
+		vbs, err := installAutostart(*server, *pass, *fps, *quality)
+		if err != nil {
+			log.Fatalf("安装登录自启动失败: %v", err)
+		}
+		log.Printf("已安装登录自启动：%s", vbs)
+		return
 	}
 
 	// 由临时服务（SYSTEM / Session 0）启动时，先把断开的会话接回控制台，
@@ -164,38 +183,40 @@ func main() {
 
 	capture.InitDPI()
 
-	// 目标机可能在 30 秒内才拉起回连（服务/计划任务启动有延迟），重试避免一次失败就退出。
+	// 连接主控端并完成握手。自启动安装后主控端可能尚未进入连接状态，
+	// 失败时持续退避重试，直到用户在主控端点“连接”。
 	var conn proto.FrameConn
-	var err error
-	for attempt := 1; attempt <= 8; attempt++ {
-		conn, err = transport.DialTCP(*server, 5*time.Second)
-		if err == nil {
-			break
-		}
-		log.Printf("连接主控端失败（第 %d 次）: %v", attempt, err)
-		if attempt < 8 {
-			time.Sleep(2 * time.Second)
-		}
-	}
-	if err != nil {
-		log.Fatalf("连接主控端失败: %v", err)
-	}
-	defer conn.Close()
-
+	var info *proto.SessionInfo
 	hostname, _ := os.Hostname()
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 	hello := proto.Hello{
 		OS:        fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
 		Hostname:  hostname,
 		Agent:     agentVersion,
 		Transport: "tcp",
 	}
-	info, err := proto.ClientHandshake(conn, hello, *pass)
-	if err != nil {
-		log.Fatalf("握手失败: %v", err)
+	backoff := 2 * time.Second
+	for attempt := 1; ; attempt++ {
+		var err error
+		conn, err = transport.DialTCP(*server, 5*time.Second)
+		if err == nil {
+			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+			info, err = proto.ClientHandshake(conn, hello, *pass)
+			if err == nil {
+				_ = conn.SetDeadline(time.Time{})
+				break
+			}
+			_ = conn.Close()
+		}
+		if attempt <= 3 || attempt%10 == 0 {
+			log.Printf("连接主控端失败（第 %d 次）: %v", attempt, err)
+		}
+		time.Sleep(backoff)
+		if backoff < 10*time.Second {
+			backoff += 2 * time.Second
+		}
 	}
-	_ = conn.SetDeadline(time.Time{})
 	log.Printf("已连接主控端 %s [tcp]", conn.RemoteAddr())
+	defer conn.Close()
 
 	// 文件传输旁路连接同样由 agent 反向拨号到主控端数据端口
 	dataAddr := ""
@@ -228,6 +249,9 @@ func main() {
 	done := make(chan error, 1)
 	// fpsCh 接收主控端下发的采集帧率调整（文件传输期间降帧），0 表示暂停采集。
 	fpsCh := make(chan int, 1)
+	// audioCh 接收声音转发开关，qualityCh 接收运行时画质调整。
+	audioCh := make(chan bool, 1)
+	qualityCh := make(chan int, 1)
 	go func() {
 		// 该协程里的 panic 不会经过 main 的 recover，必须自己兜住，
 		// 否则进程会带着一条看不到的 stderr 直接退出（表现为「连上就断」）。
@@ -240,8 +264,44 @@ func main() {
 				}
 			}
 		}()
-		readCtrl(conn, done, clipW, dataAddr, fpsCh)
+		readCtrl(conn, done, clipW, dataAddr, fpsCh, qualityCh, audioCh)
 	}()
+
+	// 声音环回采集只在主控端请求时开启，每次会话结束时释放设备。
+	var audioCap *audio.Capture
+	stopAudio := func() {
+		if audioCap != nil {
+			audioCap.Stop()
+			audioCap = nil
+			log.Printf("音频转发已停止")
+		}
+	}
+	defer stopAudio()
+	startAudio := func() {
+		if audioCap != nil {
+			return
+		}
+		formatSent := false
+		c, err := audio.StartCapture(func(f audio.Format, pcm []byte) error {
+			if !formatSent {
+				hdr := make([]byte, 8)
+				binary.BigEndian.PutUint32(hdr[0:4], uint32(f.Rate))
+				binary.BigEndian.PutUint16(hdr[4:6], uint16(f.Channels))
+				binary.BigEndian.PutUint16(hdr[6:8], uint16(f.Bits))
+				if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanAudio, Type: proto.AudioFormat, Payload: hdr}); err != nil {
+					return err
+				}
+				formatSent = true
+				log.Printf("音频转发已开启：%d Hz / %d 声道 / 16 bit PCM", f.Rate, f.Channels)
+			}
+			return conn.WriteFrame(&proto.Frame{Chan: proto.ChanAudio, Type: proto.AudioPCM, Payload: pcm})
+		})
+		if err != nil {
+			log.Printf("开启音频转发失败: %v", err)
+			return
+		}
+		audioCap = c
+	}
 
 	curFPS := *fps
 	paused := false
@@ -299,6 +359,17 @@ func main() {
 			applyFPS(adaptCtl.FPS())
 			log.Printf("采集帧率调整为 %d fps", curFPS)
 
+		case on := <-audioCh:
+			if on {
+				startAudio()
+			} else {
+				stopAudio()
+			}
+
+		case q := <-qualityCh:
+			adaptCtl.SetBaseQuality(q)
+			log.Printf("基础画质调整为 JPEG %d", adaptCtl.Quality())
+
 		case <-frameTicker.C:
 			frameStart := time.Now()
 			frame, err := cap.Capture()
@@ -349,9 +420,10 @@ func main() {
 					float64(capDur)/float64(time.Millisecond), float64(encDur)/float64(time.Millisecond))
 			}
 
-			// 用「采集+编码+发送」占单帧预算的比例做自适应调节。
+			// 只用「编码+发送」耗时做自适应：采集等待（静态画面下最长 20ms）
+			// 是空闲时间而非负载，计入会导致画质在静态桌面被误降到最低并来回抖动。
 			if !paused {
-				adaptCtl.Observe(capDur+encDur+writeDur, time.Second/time.Duration(curFPS))
+				adaptCtl.Observe(encDur+writeDur, time.Second/time.Duration(curFPS))
 				if adaptCtl.FPS() != curFPS {
 					applyFPS(adaptCtl.FPS())
 					log.Printf("自适应调整采集帧率 -> %d fps（JPEG 质量 %d）", curFPS, adaptCtl.Quality())
@@ -412,7 +484,8 @@ func main() {
 	}
 }
 
-func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher, dataAddr string, fpsCh chan<- int) {
+func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher, dataAddr string,
+	fpsCh, qualityCh chan<- int, audioCh chan<- bool) {
 	for {
 		f, err := conn.ReadFrame()
 		if err != nil {
@@ -429,6 +502,20 @@ func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher,
 			if len(f.Payload) >= 2 {
 				select {
 				case fpsCh <- int(binary.BigEndian.Uint16(f.Payload[:2])):
+				default:
+				}
+			}
+		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlSetQuality:
+			if len(f.Payload) >= 1 {
+				select {
+				case qualityCh <- int(f.Payload[0]):
+				default:
+				}
+			}
+		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlSetAudio:
+			if len(f.Payload) >= 1 {
+				select {
+				case audioCh <- f.Payload[0] != 0:
 				default:
 				}
 			}

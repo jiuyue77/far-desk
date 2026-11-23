@@ -52,6 +52,10 @@ type Viewer struct {
 	OnEnd func(Details, error)
 	// OnFile 收到 file 通道消息（目录浏览/文件操作/传输协商结果）
 	OnFile func(typ uint8, payload []byte)
+	// OnAudioFormat 收到远端音频格式（PCM16），用于初始化播放设备
+	OnAudioFormat func(rate, channels, bits int)
+	// OnAudioPCM 收到一段远端 PCM16 数据
+	OnAudioPCM func(pcm []byte)
 
 	// Inbox 待发送的输入/剪贴板帧；由调用方初始化。无会话时写入会被丢弃。
 	Inbox chan *proto.Frame
@@ -227,6 +231,20 @@ func (v *Viewer) readLoop(c proto.FrameConn, st *connStats) error {
 			if v.OnFile != nil {
 				v.OnFile(f.Type, f.Payload)
 			}
+		case proto.ChanAudio:
+			switch f.Type {
+			case proto.AudioFormat:
+				if len(f.Payload) >= 8 && v.OnAudioFormat != nil {
+					v.OnAudioFormat(
+						int(binary.BigEndian.Uint32(f.Payload[0:4])),
+						int(binary.BigEndian.Uint16(f.Payload[4:6])),
+						int(binary.BigEndian.Uint16(f.Payload[6:8])))
+				}
+			case proto.AudioPCM:
+				if v.OnAudioPCM != nil {
+					v.OnAudioPCM(f.Payload)
+				}
+			}
 		}
 	}
 }
@@ -303,7 +321,44 @@ func (v *Viewer) SetRemoteFPS(fps int) {
 	}
 	buf := make([]byte, 2)
 	binary.BigEndian.PutUint16(buf, uint16(fps))
-	v.Send(&proto.Frame{Chan: proto.ChanCtrl, Type: proto.CtrlSetFPS, Payload: buf})
+	v.sendCtrl(proto.CtrlSetFPS, buf)
+}
+
+// SetRemoteAudio 请求受控端开启/关闭系统声音环回采集。
+func (v *Viewer) SetRemoteAudio(on bool) {
+	if !v.active.Load() {
+		return
+	}
+	b := byte(0)
+	if on {
+		b = 1
+	}
+	v.sendCtrl(proto.CtrlSetAudio, []byte{b})
+}
+
+// SetRemoteQuality 运行时切换受控端基础 JPEG 质量，立即生效。
+func (v *Viewer) SetRemoteQuality(q int) {
+	if !v.active.Load() {
+		return
+	}
+	if q < 1 {
+		q = 1
+	}
+	if q > 100 {
+		q = 100
+	}
+	v.sendCtrl(proto.CtrlSetQuality, []byte{byte(q)})
+}
+
+// sendCtrl 直接写控制帧，避免输入队列拥塞时丢失画质/音频设置。
+func (v *Viewer) sendCtrl(typ uint8, payload []byte) {
+	v.connMu.Lock()
+	c := v.conn
+	v.connMu.Unlock()
+	if c == nil {
+		return
+	}
+	_ = c.WriteFrame(&proto.Frame{Chan: proto.ChanCtrl, Type: typ, Payload: payload})
 }
 
 // Disconnect 主动断开当前会话（可在任意协程调用）。

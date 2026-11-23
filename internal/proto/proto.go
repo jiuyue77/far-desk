@@ -30,6 +30,7 @@ const (
 	ChanFile   uint8 = 3
 	ChanClip   uint8 = 4
 	ChanCursor uint8 = 5
+	ChanAudio  uint8 = 6
 )
 
 // ctrl 通道消息类型
@@ -41,8 +42,10 @@ const (
 	CtrlErr           uint8 = 5
 	CtrlPing          uint8 = 6
 	CtrlPong          uint8 = 7
-	CtrlStats         uint8 = 8 // agent → viewer，JSON：编码耗时/帧率/码率
-	CtrlSetFPS        uint8 = 9 // viewer → agent，fps(2)：调整采集帧率，0 表示暂停
+	CtrlStats         uint8 = 8  // agent → viewer，JSON：编码耗时/帧率/码率
+	CtrlSetFPS        uint8 = 9  // viewer → agent，fps(2)：调整采集帧率，0 表示暂停
+	CtrlSetAudio      uint8 = 10 // viewer → agent，on(1)：开启/关闭系统声音环回采集
+	CtrlSetQuality    uint8 = 11 // viewer → agent，quality(1)：运行时切换基础 JPEG 质量
 )
 
 // video 通道消息类型
@@ -72,6 +75,15 @@ const (
 // cursor 通道消息类型
 const (
 	CursorPos uint8 = 1 // x(2) y(2) visible(1)
+)
+
+// audio 通道消息类型
+//
+//	AudioFormat : rate(4) channels(2) bits(2)   采集开始时的 PCM 格式
+//	AudioPCM    : 小端 PCM16 交织数据，长度为帧对齐的整数倍
+const (
+	AudioFormat uint8 = 1
+	AudioPCM    uint8 = 2
 )
 
 // Frame 一个协议帧

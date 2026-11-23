@@ -11,11 +11,11 @@ func TestDegradeQualityThenFPS(t *testing.T) {
 	c := New(90, 30)
 	c.interval = 0
 	heavy := budget30 * 95 / 100 // 95% 预算
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 3; i++ {
 		c.Observe(heavy, budget30)
 	}
 	if c.Quality() != 85 {
-		t.Fatalf("首次过载应只降质量到 85，实际 %d", c.Quality())
+		t.Fatalf("连续 3 帧过载应只降质量到 85，实际 %d", c.Quality())
 	}
 	// 持续过载：质量降到下限后开始降帧率
 	for i := 0; i < 200; i++ {

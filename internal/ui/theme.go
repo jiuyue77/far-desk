@@ -209,6 +209,11 @@ type flatButton struct {
 }
 
 func newFlatButton(parent walk.Container, text string, primary bool, onClick func()) (*flatButton, error) {
+	return newFlatButtonSized(parent, text, primary, 92, 32, onClick)
+}
+
+// newFlatButtonSized 创建指定尺寸的扁平按钮，供会话工具条等紧凑布局使用。
+func newFlatButtonSized(parent walk.Container, text string, primary bool, width, height int, onClick func()) (*flatButton, error) {
 	b := &flatButton{text: text, primary: primary, enabled: true, onClick: onClick}
 	cw, err := walk.NewCustomWidgetPixels(parent, wsTabStop, b.paint)
 	if err != nil {
@@ -217,7 +222,7 @@ func newFlatButton(parent walk.Container, text string, primary bool, onClick fun
 	b.CustomWidget = cw
 	cw.SetPaintMode(walk.PaintNoErase)
 	cw.SetInvalidatesOnResize(true)
-	_ = cw.SetMinMaxSize(walk.Size{Width: 92, Height: 32}, walk.Size{Width: 92, Height: 32})
+	_ = cw.SetMinMaxSize(walk.Size{Width: width, Height: height}, walk.Size{Width: width, Height: height})
 
 	cw.MouseMove().Attach(func(x, y int, button walk.MouseButton) {
 		if !b.hover {

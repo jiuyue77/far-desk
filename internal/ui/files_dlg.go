@@ -24,7 +24,9 @@ import (
 // fileEntry 文件面板中的一行。
 type fileEntry struct {
 	Dir     bool
+	Drive   bool // 盘符行：Name 仅用于显示，Path 才是真实路径
 	Name    string
+	Path    string
 	Size    int64
 	ModTime time.Time
 }
@@ -44,7 +46,7 @@ func (m *fileModel) Value(row, col int) interface{} {
 	e := m.rows[row]
 	switch col {
 	case 0:
-		if e.Dir && !strings.HasSuffix(e.Name, `\`) {
+		if e.Dir && !e.Drive && !strings.HasSuffix(e.Name, `\`) {
 			return e.Name + `\`
 		}
 		return e.Name
@@ -176,7 +178,7 @@ func (d *fileDialog) build(owner walk.Form, title string) error {
 	tv.ItemActivated().Attach(func() {
 		if e, ok := d.pick(d.remoteTV, d.remoteModel); ok {
 			if e.Dir {
-				d.reloadRemote(joinRemote(d.remotePath, e.Name))
+				d.reloadRemote(entryPath(d.remotePath, e))
 				return
 			}
 			d.enqueue(d.remoteTasks([]fileEntry{e}))
@@ -371,7 +373,7 @@ func (d *fileDialog) openRemote() {
 		return
 	}
 	if e.Dir {
-		d.reloadRemote(joinRemote(d.remotePath, e.Name))
+		d.reloadRemote(entryPath(d.remotePath, e))
 		return
 	}
 	d.enqueue(d.remoteTasks([]fileEntry{e}))
@@ -482,9 +484,9 @@ func (d *fileDialog) reloadRemote(path string) {
 				for _, dr := range drives {
 					name := dr.Path
 					if dr.Label != "" {
-						name = dr.Path + "  " + dr.Label
+						name = dr.Label + " (" + strings.TrimSuffix(dr.Path, `\`) + ")"
 					}
-					rows = append(rows, fileEntry{Dir: true, Name: name, Size: dr.Total})
+					rows = append(rows, fileEntry{Dir: true, Drive: true, Name: name, Path: dr.Path, Size: dr.Total})
 				}
 			}
 		} else {
@@ -568,6 +570,15 @@ func defaultLocalDir() string {
 		return home
 	}
 	return `C:\`
+}
+
+// entryPath 返回进入目录时应使用的真实路径：盘符行直接用 Path，
+// 普通目录则基于当前路径拼接。
+func entryPath(base string, e fileEntry) string {
+	if e.Path != "" {
+		return e.Path
+	}
+	return joinRemote(base, e.Name)
 }
 
 func joinRemote(base, name string) string {

@@ -264,7 +264,7 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 		return in, false
 	}
 	dlg.SetTitle(i18n.T("settings.title"))
-	dlg.SetSize(walk.Size{Width: 460, Height: 580})
+	dlg.SetSize(walk.Size{Width: 460, Height: 620})
 	dlg.SetLayout(walk.NewVBoxLayout())
 
 	// 通用
@@ -359,6 +359,10 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	qualityEdit := fieldRow(disp, i18n.T("settings.quality"))
 	qualityEdit.SetText(strconv.Itoa(in.Quality))
 
+	audioChk, _ := walk.NewCheckBox(disp)
+	audioChk.SetText(i18n.T("settings.audio"))
+	audioChk.SetChecked(in.AudioEnabled)
+
 	btnRow, _ := walk.NewComposite(dlg)
 	btnRow.SetLayout(walk.NewHBoxLayout())
 	_, _ = walk.NewHSpacer(btnRow)
@@ -405,6 +409,7 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 		}
 		out.SaveCredential = saveChk.Checked()
 		out.AutoCleanup = cleanChk.Checked()
+		out.AudioEnabled = audioChk.Checked()
 		if i := themeCombo.CurrentIndex(); i >= 0 && i < len(themeModes) {
 			out.Theme = themeModes[i]
 		}
