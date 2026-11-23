@@ -51,7 +51,6 @@
   "menu.device.deleteGroup": "删除分组",
   "menu.device.probe": "刷新在线状态",
   "menu.view": "视图",
-  "menu.view.files": "文件管理",
   "menu.view.details": "连接详情",
   "menu.view.history": "连接历史",
   "menu.help": "帮助",
@@ -61,7 +60,6 @@
   "tb.addGroup": "添加分组",
   "tb.connect": "连接",
   "tb.disconnect": "断开",
-  "tb.files": "文件管理",
   "tb.settings": "设置",
 
   "session.quality": "画质：{mode}",

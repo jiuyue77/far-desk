@@ -81,7 +81,6 @@ type App struct {
 	actDelete      *walk.Action
 	actRenameGroup *walk.Action
 	actDeleteGroup *walk.Action
-	actFiles       *walk.Action
 	actDetails     *walk.Action
 	actSettings    *walk.Action
 	actProbe       *walk.Action
@@ -100,6 +99,8 @@ type App struct {
 	// 远程会话独立窗口：仅在有会话时显示，主窗口只保留设备列表
 	sessWin              *walk.MainWindow
 	sessBar              *walk.Composite
+	sessInfo             *walk.LinkLabel
+	sessQuality          *walk.Label
 	btnQuality           *flatButton
 	btnAudio             *flatButton
 	btnSessionFiles      *flatButton
@@ -215,8 +216,12 @@ func (a *App) initSession() error {
 			a.markConnected()
 			a.ui(func() {
 				a.syncSessionControls()
-				a.info.SetText(infoLink(fmt.Sprintf("%s · %dx%d · %.1f fps · %.0f KB/s · RTT %.1f ms",
-					strings.ToUpper(d.Protocol), d.Width, d.Height, d.FPS, d.KBps, d.RTTMS)))
+				text := fmt.Sprintf("%s · %dx%d · %.1f fps · %.0f KB/s · RTT %.1f ms",
+					strings.ToUpper(d.Protocol), d.Width, d.Height, d.FPS, d.KBps, d.RTTMS)
+				a.info.SetText(infoLink(text))
+				if a.sessInfo != nil {
+					a.sessInfo.SetText(infoLink(text))
+				}
 			})
 		},
 		OnAudioFormat: func(rate, channels, bits int) {
@@ -341,6 +346,9 @@ func (a *App) buildWindow() error {
 	if a.quality, err = walk.NewLabel(footer); err != nil {
 		return err
 	}
+	// 状态文字可能很长（如策略修复结果），允许省略，否则会把窗口最小宽度
+	// 撑到文本宽度，导致窗口无法缩小。
+	_ = a.status.SetEllipsisMode(walk.EllipsisEnd)
 	// 中间段只展示关键指标，且整段做成链接：点击后弹出完整连接详情。
 	_ = a.info.SetToolTipText(i18n.T("status.infoTooltip"))
 	a.info.LinkActivated().Attach(func(*walk.LinkLabelLink) {
@@ -422,7 +430,9 @@ func (a *App) buildSessionWindow() error {
 	}
 	sw.SetTitle(i18n.T("session.window"))
 	sw.SetSize(walk.Size{Width: 1280, Height: 800})
-	// 两行网格：工具条固定高度 / 画面吃掉全部富余空间。
+	// 归属主窗口：从属窗口始终位于主窗口之上，连接后不会被主窗口遮住。
+	win.SetWindowLongPtr(sw.Handle(), win.GWLP_HWNDPARENT, uintptr(a.mw.Handle()))
+	// 三行网格：工具条固定高度 / 画面吃掉全部富余空间 / 会话信息栏。
 	grid := walk.NewGridLayout()
 	grid.SetMargins(walk.Margins{})
 	grid.SetSpacing(0)
@@ -474,17 +484,51 @@ func (a *App) buildSessionWindow() error {
 	}
 	a.remote = rv
 	rv.setPlaceholder(i18n.T("viewer.placeholder"))
+
+	// 会话信息栏：与主窗口一样显示协议/分辨率/帧率/码率/RTT 与画质评价，
+	// 会话期间无需切回主窗口查看。
+	foot, err := walk.NewComposite(sw)
+	if err != nil {
+		return err
+	}
+	footHBox := walk.NewHBoxLayout()
+	footHBox.SetMargins(walk.Margins{HNear: 8, VNear: 4, HFar: 8, VFar: 4})
+	footHBox.SetSpacing(12)
+	foot.SetLayout(footHBox)
+	if a.sessInfo, err = walk.NewLinkLabel(foot); err != nil {
+		return err
+	}
+	if a.sessQuality, err = walk.NewLabel(foot); err != nil {
+		return err
+	}
+	if err := a.sessQuality.SetTextAlignment(walk.AlignFar); err != nil {
+		return err
+	}
+	a.sessInfo.LinkActivated().Attach(func(*walk.LinkLabelLink) {
+		a.detailMu.Lock()
+		started := !a.details.Started.IsZero()
+		a.detailMu.Unlock()
+		if started {
+			a.openDetails()
+		}
+	})
+	if err := footHBox.SetStretchFactor(a.sessInfo, 1); err != nil {
+		return err
+	}
+
 	if err := grid.SetRange(sessBar, walk.Rectangle{X: 0, Y: 0, Width: 1, Height: 1}); err != nil {
 		return err
 	}
 	if err := grid.SetRange(rv, walk.Rectangle{X: 0, Y: 1, Width: 1, Height: 1}); err != nil {
 		return err
 	}
-	if err := grid.SetRowStretchFactor(0, 1); err != nil {
+	if err := grid.SetRange(foot, walk.Rectangle{X: 0, Y: 2, Width: 1, Height: 1}); err != nil {
 		return err
 	}
-	if err := grid.SetRowStretchFactor(1, 1000); err != nil {
-		return err
+	for row, factor := range []int{1, 1000, 1} {
+		if err := grid.SetRowStretchFactor(row, factor); err != nil {
+			return err
+		}
 	}
 
 	// 关闭会话窗口即断开连接；阻止销毁窗口，下次连接复用。
@@ -523,6 +567,7 @@ func (a *App) showSessionWindow() {
 	if win.IsIconic(a.sessWin.Handle()) {
 		win.ShowWindow(a.sessWin.Handle(), win.SW_RESTORE)
 	}
+	win.BringWindowToTop(a.sessWin.Handle())
 	win.SetForegroundWindow(a.sessWin.Handle())
 	if a.remote != nil {
 		_ = a.remote.SetFocus()
@@ -600,8 +645,6 @@ func (a *App) buildMenu() {
 	add(devMenu, a.actProbe)
 
 	viewMenu := sub(menu, "menu.view")
-	a.actFiles = newAction("menu.view.files", a.openFiles)
-	add(viewMenu, a.actFiles)
 	a.actDetails = newAction("menu.view.details", a.openDetails)
 	add(viewMenu, a.actDetails)
 	add(viewMenu, newAction("menu.view.history", a.openHistory))
@@ -609,11 +652,10 @@ func (a *App) buildMenu() {
 	helpMenu := sub(menu, "menu.help")
 	add(helpMenu, newAction("menu.help.about", a.about))
 
-	// 快捷键：Ctrl+N 添加设备、Ctrl+Shift+N 添加分组、F5 刷新探测、Ctrl+O 文件管理
+	// 快捷键：Ctrl+N 添加设备、Ctrl+Shift+N 添加分组、F5 刷新探测
 	_ = a.actAddDevice.SetShortcut(walk.Shortcut{Modifiers: walk.ModControl, Key: walk.KeyN})
 	_ = a.actAddGroup.SetShortcut(walk.Shortcut{Modifiers: walk.ModControl | walk.ModShift, Key: walk.KeyN})
 	_ = a.actProbe.SetShortcut(walk.Shortcut{Key: walk.KeyF5})
-	_ = a.actFiles.SetShortcut(walk.Shortcut{Modifiers: walk.ModControl, Key: walk.KeyO})
 }
 
 // buildTreeMenu 装配设备树右键菜单，并让右键先选中悬停项。
@@ -708,7 +750,6 @@ func (a *App) buildButtonBar() {
 		{"tb.addGroup", a.addGroup, a.actAddGroup},
 		{"tb.connect", a.connectSelected, a.actConnect},
 		{"tb.disconnect", a.disconnect, a.actDisconnect},
-		{"tb.files", a.openFiles, a.actFiles},
 		{"tb.settings", a.openSettings, a.actSettings},
 	}
 	for _, op := range ops {
@@ -764,6 +805,9 @@ func (a *App) startHealth() {
 			a.ui(func() {
 				if a.quality != nil {
 					_ = a.quality.SetText(t)
+				}
+				if a.sessQuality != nil {
+					_ = a.sessQuality.SetText(t)
 				}
 			})
 		}
@@ -1064,9 +1108,6 @@ func (a *App) updateActions() {
 	if a.actDeleteGroup != nil {
 		a.actDeleteGroup.SetEnabled(group != nil)
 	}
-	if a.actFiles != nil {
-		a.actFiles.SetEnabled(active)
-	}
 	if a.actDetails != nil {
 		a.actDetails.SetEnabled(active)
 	}
@@ -1232,6 +1273,12 @@ func (a *App) onSessionEnd(d session.Details, err error) {
 		a.info.SetText("")
 		if a.quality != nil {
 			_ = a.quality.SetText("")
+		}
+		if a.sessInfo != nil {
+			a.sessInfo.SetText("")
+		}
+		if a.sessQuality != nil {
+			_ = a.sessQuality.SetText("")
 		}
 		if a.remote != nil {
 			a.remote.reset()

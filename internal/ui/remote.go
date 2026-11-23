@@ -37,7 +37,8 @@ func newRemoteView(parent walk.Container, app *App) (*remoteView, error) {
 		return nil, err
 	}
 	rv.CustomWidget = cw
-	cw.SetPaintMode(walk.PaintNoErase)
+	// 双缓冲：光标移动会触发重绘，单缓冲重绘会先填背景再贴图，肉眼可见闪烁。
+	cw.SetPaintMode(walk.PaintBuffered)
 	cw.SetInvalidatesOnResize(true)
 
 	cw.MouseMove().Attach(func(x, y int, button walk.MouseButton) {

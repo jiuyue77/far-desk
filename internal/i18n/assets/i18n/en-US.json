@@ -51,7 +51,6 @@
   "menu.device.deleteGroup": "Delete Group",
   "menu.device.probe": "Refresh Status",
   "menu.view": "View",
-  "menu.view.files": "File Manager",
   "menu.view.details": "Connection Details",
   "menu.view.history": "Connection History",
   "menu.help": "Help",
@@ -61,7 +60,6 @@
   "tb.addGroup": "Add Group",
   "tb.connect": "Connect",
   "tb.disconnect": "Disconnect",
-  "tb.files": "Files",
   "tb.settings": "Settings",
 
   "session.quality": "Quality: {mode}",
