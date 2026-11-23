@@ -49,6 +49,6 @@
 
 - [x] `internal/ui/app.go` `Version` 与 `cmd/agent/main.go` `agentVersion` = `0.8.2`。
 - [x] `gofmt -w`；`go build ./...`；`go test ./internal/... ./cmd/...`；JSON 校验。
-- [ ] `.\build.bat` 产出双架构产物。
-- [ ] `git add -A` + 提交：`feat: 新增 UDP 可靠传输与可拖拽会话工具条`。
-- [ ] `git status --short`、`git log --oneline -2`、`git fsck` 复核。
+- [x] `.\build.bat` 产出双架构产物。
+- [x] `git add -A` + 提交：`feat: 新增 UDP 可靠传输与可拖拽会话工具条`。
+- [x] `git status --short`、`git log --oneline -2`、`git fsck` 复核。

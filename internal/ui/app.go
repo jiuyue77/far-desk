@@ -487,7 +487,7 @@ func (a *App) buildSessionWindow() error {
 
 	grip, gerr := walk.NewLabel(sessBar)
 	if gerr == nil {
-		grip.SetText("⠿")
+		grip.SetText("≡")
 		grip.SetTextAlignment(walk.AlignCenter)
 		grip.SetToolTipText(i18n.T("session.toolbar.drag"))
 		_ = grip.SetMinMaxSize(walk.Size{Width: 20}, walk.Size{Width: 20})
@@ -519,7 +519,7 @@ func (a *App) buildSessionWindow() error {
 		false, 68, 30, a.disconnect); err != nil {
 		return err
 	}
-	if a.btnBarHide, err = newFlatButtonSized(sessBar, "✕", false, 30, 30, func() {
+	if a.btnBarHide, err = newFlatButtonSized(sessBar, "×", false, 30, 30, func() {
 		a.setSessionBarVisible(false)
 	}); err != nil {
 		return err
