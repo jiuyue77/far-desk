@@ -41,7 +41,7 @@ import (
 )
 
 // Version 主控端版本
-const Version = "0.7.0"
+const Version = "0.8.0"
 
 // tbButton 按钮条中的按钮与其对应菜单动作。
 type tbButton struct {
@@ -104,6 +104,7 @@ type App struct {
 	sessQuality          *walk.Label
 	btnQuality           *flatButton
 	btnAudio             *flatButton
+	btnSessionSettings   *flatButton
 	btnSessionFiles      *flatButton
 	btnSessionDisconnect *flatButton
 	qualityIdx           int
@@ -478,6 +479,10 @@ func (a *App) buildSessionWindow() error {
 	if a.btnAudio, err = newFlatButtonSized(sessBar, audioLabel, false, 92, 30, a.toggleAudio); err != nil {
 		return err
 	}
+	if a.btnSessionSettings, err = newFlatButtonSized(sessBar, i18n.T("session.settings"),
+		false, 68, 30, a.openSessionSettings); err != nil {
+		return err
+	}
 	if a.btnSessionFiles, err = newFlatButtonSized(sessBar, i18n.T("session.files"),
 		false, 68, 30, a.openFiles); err != nil {
 		return err
@@ -707,6 +712,9 @@ func (a *App) retranslate() {
 	}
 	for _, b := range a.tbButtons {
 		b.btn.SetText(i18n.T(b.key))
+	}
+	if a.btnSessionSettings != nil {
+		a.btnSessionSettings.SetText(i18n.T("session.settings"))
 	}
 	if a.btnSessionFiles != nil {
 		a.btnSessionFiles.SetText(i18n.T("session.files"))
@@ -1046,6 +1054,29 @@ func (a *App) syncSessionControls() {
 	a.audioOn = a.settings.AudioEnabled
 	a.sess.SetRemoteQuality(a.settings.EffectiveQuality())
 	a.sess.SetRemoteAudio(a.audioOn)
+	a.sess.SetRemoteFPS(a.settings.FPS)
+	a.sess.SetRemoteResolution(store.ResolutionSize(a.settings.Resolution))
+	a.refreshSessionBar()
+}
+
+// openSessionSettings 会话内设置：分辨率 / 视频质量 / 采集帧率 / 视频偏好。
+// 修改立即下发到当前会话，并保存为后续会话默认值。
+func (a *App) openSessionSettings() {
+	if !a.sess.IsActive() {
+		return
+	}
+	out, ok := showSessionSettings(a.sessWin, a.settings)
+	if !ok {
+		return
+	}
+	a.settings = out
+	a.qualityIdx = qualityModeIndex(a.settings.QualityMode)
+	a.sess.SetRemoteQuality(a.settings.EffectiveQuality())
+	a.sess.SetRemoteFPS(a.settings.FPS)
+	a.sess.SetRemoteResolution(store.ResolutionSize(a.settings.Resolution))
+	if err := store.SaveSettings(a.settings); err != nil {
+		log.Printf("保存会话设置失败: %v", err)
+	}
 	a.refreshSessionBar()
 }
 
@@ -1096,6 +1127,7 @@ func (a *App) refreshSessionBar() {
 	active := a.sess.IsActive()
 	a.btnQuality.SetActive(active)
 	a.btnAudio.SetActive(active)
+	a.btnSessionSettings.SetActive(active)
 	a.btnSessionFiles.SetActive(active)
 	a.btnSessionDisconnect.SetActive(active)
 }

@@ -446,6 +446,126 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	return out, confirmed
 }
 
+// showSessionSettings 远程会话内的视频设置：分辨率 / 视频质量 / 采集帧率 / 视频偏好。
+func showSessionSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
+	dlg, err := walk.NewDialog(owner)
+	if err != nil {
+		return in, false
+	}
+	dlg.SetTitle(i18n.T("session.settings.title"))
+	dlg.SetSize(walk.Size{Width: 420, Height: 300})
+	dlg.SetLayout(walk.NewVBoxLayout())
+
+	video, _ := walk.NewGroupBox(dlg)
+	video.SetTitle(i18n.T("session.settings.video"))
+	video.SetLayout(walk.NewVBoxLayout())
+
+	comboRow := func(label string) *walk.ComboBox {
+		row, _ := walk.NewComposite(video)
+		row.SetLayout(walk.NewHBoxLayout())
+		lbl, _ := walk.NewLabel(row)
+		lbl.SetText(label)
+		_ = lbl.SetMinMaxSize(walk.Size{Width: 100}, walk.Size{Width: 100})
+		combo, _ := walk.NewComboBox(row)
+		return combo
+	}
+
+	// 分辨率：受控端按等比缩放到不超过所选尺寸，不会放大。
+	resValues := []string{"native", "1920x1080", "1280x720", "1024x768"}
+	resCombo := comboRow(i18n.T("session.settings.resolution"))
+	resCombo.SetModel([]string{
+		i18n.T("session.settings.res.native"),
+		"1920×1080",
+		"1280×720",
+		"1024×768",
+	})
+	resIdx := 0
+	for i, v := range resValues {
+		if v == in.Resolution {
+			resIdx = i
+		}
+	}
+	resCombo.SetCurrentIndex(resIdx)
+
+	// 视频质量：映射到基础 JPEG 质量，视频偏好会在此基础上限幅。
+	qualities := []int{70, 85, 92}
+	qualityCombo := comboRow(i18n.T("session.settings.quality"))
+	qualityCombo.SetModel([]string{
+		i18n.T("session.settings.quality.low"),
+		i18n.T("session.settings.quality.medium"),
+		i18n.T("session.settings.quality.high"),
+	})
+	qualityIdx := 0
+	switch {
+	case in.Quality >= 90:
+		qualityIdx = 2
+	case in.Quality >= 80:
+		qualityIdx = 1
+	}
+	qualityCombo.SetCurrentIndex(qualityIdx)
+
+	fpsCombo := comboRow(i18n.T("session.settings.fps"))
+	fpsCombo.SetModel([]string{"30 fps", "60 fps"})
+	if in.FPS == 60 {
+		fpsCombo.SetCurrentIndex(1)
+	} else {
+		fpsCombo.SetCurrentIndex(0)
+	}
+
+	prefs := []string{"smooth", "balanced", "clear"}
+	prefCombo := comboRow(i18n.T("session.settings.preference"))
+	prefCombo.SetModel([]string{
+		i18n.T("session.settings.pref.smooth"),
+		i18n.T("session.settings.pref.balanced"),
+		i18n.T("session.settings.pref.clear"),
+	})
+	prefIdx := 1
+	for i, p := range prefs {
+		if p == in.QualityMode {
+			prefIdx = i
+		}
+	}
+	prefCombo.SetCurrentIndex(prefIdx)
+
+	// 说明放在分辨率下拉框的提示里，避免长文本在窄对话框中截断。
+	resCombo.SetToolTipText(i18n.T("session.settings.tip"))
+
+	btnRow, _ := walk.NewComposite(dlg)
+	btnRow.SetLayout(walk.NewHBoxLayout())
+	_, _ = walk.NewHSpacer(btnRow)
+	okBtn, _ := walk.NewPushButton(btnRow)
+	okBtn.SetText(i18n.T("common.ok"))
+	cancelBtn, _ := walk.NewPushButton(btnRow)
+	cancelBtn.SetText(i18n.T("common.cancel"))
+	dlg.SetDefaultButton(okBtn)
+	dlg.SetCancelButton(cancelBtn)
+
+	out := in
+	confirmed := false
+	cancelBtn.Clicked().Attach(func() { dlg.Cancel() })
+	okBtn.Clicked().Attach(func() {
+		if i := resCombo.CurrentIndex(); i >= 0 && i < len(resValues) {
+			out.Resolution = resValues[i]
+		}
+		if i := qualityCombo.CurrentIndex(); i >= 0 && i < len(qualities) {
+			out.Quality = qualities[i]
+		}
+		if fpsCombo.CurrentIndex() == 1 {
+			out.FPS = 60
+		} else {
+			out.FPS = 30
+		}
+		if i := prefCombo.CurrentIndex(); i >= 0 && i < len(prefs) {
+			out.QualityMode = prefs[i]
+		}
+		confirmed = true
+		dlg.Accept()
+	})
+	themeAll(dlg, activePalette)
+	dlg.Run()
+	return out, confirmed
+}
+
 // formatDetails 把会话快照格式化为详情文本。
 func formatDetails(d session.Details) string {
 	res := "-"

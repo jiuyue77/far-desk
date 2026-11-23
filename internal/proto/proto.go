@@ -48,6 +48,7 @@ const (
 	CtrlSetQuality    uint8 = 11 // viewer → agent，quality(1)：运行时切换基础 JPEG 质量
 	CtrlSysPrep       uint8 = 12 // viewer → agent：一次性解锁空密码网络登录/远程 UAC/管理共享
 	CtrlSysPrepResult uint8 = 13 // agent → viewer，JSON：目标机设置结果
+	CtrlSetResolution uint8 = 14 // viewer → agent，w(2) h(2)：输出分辨率，0 0 表示原始分辨率
 )
 
 // video 通道消息类型

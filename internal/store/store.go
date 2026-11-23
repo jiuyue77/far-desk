@@ -79,6 +79,7 @@ type Settings struct {
 	FPS              int    `json:"fps"`
 	QualityMode      string `json:"qualityMode"` // clear / balanced / smooth
 	Quality          int    `json:"quality"`
+	Resolution       string `json:"resolution"`   // native / 1920x1080 / 1280x720 / 1024x768（输出分辨率）
 	AudioEnabled     bool   `json:"audioEnabled"` // 连接后自动转发受控端声音
 	PairKey          string `json:"pairKey"`      // 固定配对密码：手动安装的常驻 agent 使用
 	ProbeIntervalSec int    `json:"probeIntervalSec"`
@@ -97,6 +98,7 @@ func DefaultSettings() Settings {
 		FPS:              30,
 		QualityMode:      "balanced",
 		Quality:          90,
+		Resolution:       "native",
 		AudioEnabled:     true,
 		ProbeIntervalSec: 10,
 		SaveCredential:   true,
@@ -120,6 +122,19 @@ func (s Settings) EffectiveQuality() int {
 	default:
 		return s.Quality
 	}
+}
+
+// ResolutionSize 把设置中的输出分辨率转换为宽高，0,0 表示跟随受控端原始分辨率。
+func ResolutionSize(v string) (int, int) {
+	switch v {
+	case "1920x1080":
+		return 1920, 1080
+	case "1280x720":
+		return 1280, 720
+	case "1024x768":
+		return 1024, 768
+	}
+	return 0, 0
 }
 
 // LoadSettings 读取设置，缺失字段用默认值补齐。
@@ -155,6 +170,11 @@ func LoadSettings() Settings {
 	}
 	if s.Quality < 50 || s.Quality > 95 {
 		s.Quality = 90
+	}
+	switch s.Resolution {
+	case "native", "1920x1080", "1280x720", "1024x768":
+	default:
+		s.Resolution = "native"
 	}
 	if s.ProbeIntervalSec < 3 || s.ProbeIntervalSec > 600 {
 		s.ProbeIntervalSec = 10

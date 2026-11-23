@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"image"
 	"io"
 	"log"
 	"net"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -32,7 +34,22 @@ import (
 	"fardesk/internal/transport"
 )
 
-const agentVersion = "0.7.0"
+const agentVersion = "0.8.0"
+
+// 当前推流画面尺寸（可能已按主控端要求缩放），输入与光标坐标都以此为基准。
+var (
+	streamW atomic.Int32
+	streamH atomic.Int32
+)
+
+// streamSize 返回当前推流尺寸，尚未采集到画面时回退到屏幕原始分辨率。
+func streamSize() (int, int) {
+	w, h := int(streamW.Load()), int(streamH.Load())
+	if w <= 0 || h <= 0 {
+		return capture.ScreenSize()
+	}
+	return w, h
+}
 
 // initLog 把日志写到 agent 所在目录（部署后即 %ProgramData%\FarDesk\agent.log），
 // 该目录对服务/会话进程都可写，也不依赖 LOCALAPPDATA 等环境变量（服务启动时可能缺失）。
@@ -124,6 +141,8 @@ func main() {
 	}
 	logSessions()
 	if w, h := capture.ScreenSize(); w > 0 && h > 0 {
+		streamW.Store(int32(w))
+		streamH.Store(int32(h))
 		log.Printf("屏幕 %dx%d，旋转 %d°", w, h, capture.DisplayOrientation())
 	}
 
@@ -297,6 +316,8 @@ func main() {
 	// audioCh 接收声音转发开关，qualityCh 接收运行时画质调整。
 	audioCh := make(chan bool, 1)
 	qualityCh := make(chan int, 1)
+	// resizeCh 接收输出分辨率调整，[0,0] 表示恢复原始分辨率。
+	resizeCh := make(chan [2]int, 1)
 	go func() {
 		// 该协程里的 panic 不会经过 main 的 recover，必须自己兜住，
 		// 否则进程会带着一条看不到的 stderr 直接退出（表现为「连上就断」）。
@@ -309,7 +330,7 @@ func main() {
 				}
 			}
 		}()
-		readCtrl(conn, done, clipW, dataAddr, fpsCh, qualityCh, audioCh)
+		readCtrl(conn, done, clipW, dataAddr, fpsCh, qualityCh, audioCh, resizeCh)
 	}()
 
 	// 声音环回采集只在主控端请求时开启，每次会话结束时释放设备。
@@ -381,6 +402,11 @@ func main() {
 	var tickCount int
 	var lastCX, lastCY = -1, -1
 	var lastCVisible bool
+	// 输出分辨率上限，0,0 表示原始分辨率；实际按原始比例等比缩放，不放大。
+	var targetW, targetH int
+	var scaled *image.RGBA
+	// forceFull 在分辨率/画质切换后强制取一帧并完整编码，静止桌面也能立即看到效果。
+	forceFull := false
 
 	for {
 		select {
@@ -413,11 +439,26 @@ func main() {
 
 		case q := <-qualityCh:
 			adaptCtl.SetBaseQuality(q)
+			forceFull = true
 			log.Printf("基础画质调整为 JPEG %d", adaptCtl.Quality())
+
+		case rs := <-resizeCh:
+			targetW, targetH = rs[0], rs[1]
+			forceFull = true
+			lastCX, lastCY = -1, -1
+			if targetW <= 0 || targetH <= 0 {
+				targetW, targetH = 0, 0
+				log.Printf("输出分辨率恢复为原始分辨率")
+			} else {
+				log.Printf("输出分辨率上限调整为 %dx%d（等比缩放，不放大）", targetW, targetH)
+			}
 
 		case <-frameTicker.C:
 			frameStart := time.Now()
 			frame, err := cap.Capture()
+			if err == nil && frame == nil && forceFull {
+				frame, err = cap.CaptureFull()
+			}
 			capDur := time.Since(frameStart)
 			if err != nil {
 				tryUnlockLockedSession()
@@ -432,6 +473,16 @@ func main() {
 			if frame == nil {
 				continue
 			}
+			if forceFull {
+				// 尺寸/质量变化后丢弃脏块历史，下一帧必须完整发送。
+				enc = encode.New(*tile)
+				forceFull = false
+			}
+			if targetW > 0 && targetH > 0 {
+				frame, scaled = scaleFrame(frame, targetW, targetH, scaled)
+			}
+			streamW.Store(int32(frame.Width))
+			streamH.Store(int32(frame.Height))
 
 			start := time.Now()
 			begin, tiles, err := enc.Encode(frame, adaptCtl.Quality())
@@ -515,6 +566,19 @@ func main() {
 				continue
 			}
 			lastCX, lastCY, lastCVisible = x, y, visible
+			// 推流画面被缩放时，把光标位置换算到缩放后的图像坐标。
+			if sw, sh := streamSize(); sw > 0 && sh > 0 {
+				if nw, nh := capture.ScreenSize(); nw > 0 && nh > 0 && (sw != nw || sh != nh) {
+					x = x * sw / nw
+					y = y * sh / nh
+				}
+			}
+			if x < 0 {
+				x = 0
+			}
+			if y < 0 {
+				y = 0
+			}
 			payload := make([]byte, 5)
 			binary.BigEndian.PutUint16(payload[0:2], uint16(x))
 			binary.BigEndian.PutUint16(payload[2:4], uint16(y))
@@ -530,7 +594,7 @@ func main() {
 }
 
 func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher, dataAddr string,
-	fpsCh, qualityCh chan<- int, audioCh chan<- bool) {
+	fpsCh, qualityCh chan<- int, audioCh chan<- bool, resizeCh chan<- [2]int) {
 	for {
 		f, err := conn.ReadFrame()
 		if err != nil {
@@ -554,6 +618,16 @@ func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher,
 			if len(f.Payload) >= 1 {
 				select {
 				case qualityCh <- int(f.Payload[0]):
+				default:
+				}
+			}
+		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlSetResolution:
+			if len(f.Payload) >= 4 {
+				select {
+				case resizeCh <- [2]int{
+					int(binary.BigEndian.Uint16(f.Payload[0:2])),
+					int(binary.BigEndian.Uint16(f.Payload[2:4])),
+				}:
 				default:
 				}
 			}
@@ -587,9 +661,9 @@ func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher,
 	}
 }
 
-// handleInput 把主控端下发的输入事件注入本机。坐标为远端图像像素坐标。
+// handleInput 把主控端下发的输入事件注入本机。坐标为当前推流图像像素坐标。
 func handleInput(f *proto.Frame) {
-	imgW, imgH := capture.ScreenSize()
+	imgW, imgH := streamSize()
 	switch f.Type {
 	case proto.InputMouseMove:
 		if len(f.Payload) < 4 {

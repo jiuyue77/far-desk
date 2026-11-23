@@ -343,6 +343,29 @@ func (v *Viewer) SetRemoteAudio(on bool) {
 	v.sendCtrl(proto.CtrlSetAudio, []byte{b})
 }
 
+// SetRemoteResolution 请求受控端按目标分辨率等比缩放推流，0,0 表示恢复原始分辨率。
+func (v *Viewer) SetRemoteResolution(w, h int) {
+	if !v.active.Load() {
+		return
+	}
+	if w < 0 {
+		w = 0
+	}
+	if h < 0 {
+		h = 0
+	}
+	if w > 65535 {
+		w = 65535
+	}
+	if h > 65535 {
+		h = 65535
+	}
+	buf := make([]byte, 4)
+	binary.BigEndian.PutUint16(buf[0:2], uint16(w))
+	binary.BigEndian.PutUint16(buf[2:4], uint16(h))
+	v.sendCtrl(proto.CtrlSetResolution, buf)
+}
+
 // SetRemoteQuality 运行时切换受控端基础 JPEG 质量，立即生效。
 func (v *Viewer) SetRemoteQuality(q int) {
 	if !v.active.Load() {

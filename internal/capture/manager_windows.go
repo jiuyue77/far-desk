@@ -103,6 +103,15 @@ func (m *Manager) Capture() (*Frame, error) {
 	return m.gdi.Capture()
 }
 
+// CaptureFull 强制取一帧完整画面。用于分辨率/画质切换后立即刷新，
+// 即使桌面静止也能通过 GDI 出帧；下一次 Capture 会继续走 DXGI。
+func (m *Manager) CaptureFull() (*Frame, error) {
+	if err := m.ensureGDI(); err != nil {
+		return nil, err
+	}
+	return m.gdi.Capture()
+}
+
 // dropDXGI 关闭并释放 DXGI，after 之后再尝试重建。
 func (m *Manager) dropDXGI(after time.Duration) {
 	if m.dxgi != nil {
