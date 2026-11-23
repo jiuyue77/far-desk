@@ -1,7 +1,7 @@
 // Package i18n 提供内嵌语言包与取词接口。
 //
 // 语言包为扁平 JSON（点分 key），通过 go:embed 内嵌进二进制；
-// 新增语言只需新增 assets/i18n/<lang>.json，无需修改代码。
+// 新增语言只需新增 assets/<lang>.json，无需修改代码。
 package i18n
 
 import (
@@ -13,7 +13,7 @@ import (
 	"sync"
 )
 
-//go:embed assets/i18n/*.json
+//go:embed assets/*.json
 var packs embed.FS
 
 // Default 默认语言
@@ -26,7 +26,7 @@ var (
 )
 
 func init() {
-	entries, err := packs.ReadDir("assets/i18n")
+	entries, err := packs.ReadDir("assets")
 	if err != nil {
 		return
 	}
@@ -34,7 +34,7 @@ func init() {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
-		data, err := packs.ReadFile("assets/i18n/" + e.Name())
+		data, err := packs.ReadFile("assets/" + e.Name())
 		if err != nil {
 			continue
 		}
