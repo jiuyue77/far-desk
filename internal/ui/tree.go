@@ -173,5 +173,9 @@ func (t *deviceTree) Refresh(lib devmgr.Library) {
 
 func deviceText(d devmgr.Device) string {
 	status := i18n.T("status." + d.Status)
+	// 名称默认取 IP 时只显示一次；不同分组出现相同 IP 属于正常情况，设备仍按 ID 独立展示。
+	if strings.TrimSpace(d.Name) == "" || d.Name == d.IP {
+		return fmt.Sprintf("%s  [%s]", d.IP, status)
+	}
 	return fmt.Sprintf("%s  (%s)  [%s]", d.Name, d.IP, status)
 }

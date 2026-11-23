@@ -32,7 +32,7 @@ import (
 	"fardesk/internal/transport"
 )
 
-const agentVersion = "0.6.0-m7"
+const agentVersion = "0.7.0"
 
 // initLog 把日志写到 agent 所在目录（部署后即 %ProgramData%\FarDesk\agent.log），
 // 该目录对服务/会话进程都可写，也不依赖 LOCALAPPDATA 等环境变量（服务启动时可能缺失）。

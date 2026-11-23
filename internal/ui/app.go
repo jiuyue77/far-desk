@@ -41,7 +41,7 @@ import (
 )
 
 // Version 主控端版本
-const Version = "0.6.0-m7"
+const Version = "0.7.0"
 
 // tbButton 按钮条中的按钮与其对应菜单动作。
 type tbButton struct {
@@ -780,11 +780,12 @@ func initialSize(dpi int) walk.Size {
 	sh := int(win.GetSystemMetrics(win.SM_CYSCREEN))
 	w := (sw - 40) * 96 / dpi
 	h := (sh - 100) * 96 / dpi
-	if w > 1200 {
-		w = 1200
+	// 默认窗口保持紧凑，优先把屏幕空间留给远程会话窗口。
+	if w > 900 {
+		w = 900
 	}
-	if h > 780 {
-		h = 780
+	if h > 620 {
+		h = 620
 	}
 	return walk.Size{Width: w, Height: h}
 }
