@@ -80,14 +80,15 @@ func ListenQUIC(addr string) (*QUICListener, error) {
 	return &QUICListener{ln: ln}, nil
 }
 
-// Accept 接受一个 QUIC 连接及其首条双向流
+// Accept 接受一个 QUIC 连接及其首条双向流。
+// 连接等待不设超时（由 Close 解除阻塞），流等待 10 秒防止空连接占住接入协程。
 func (l *QUICListener) Accept() (proto.FrameConn, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	conn, err := l.ln.Accept(ctx)
+	conn, err := l.ln.Accept(context.Background())
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	stream, err := conn.AcceptStream(ctx)
 	if err != nil {
 		_ = conn.CloseWithError(1, "no stream")

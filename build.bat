@@ -4,7 +4,8 @@ cd /d "%~dp0"
 
 rem ========== Stage 1: single toolchain ==========
 rem Go 1.20.14 is the last official Go release supporting Windows 7.
-rem The main line is TCP-only (Go 1.20 UDP read path breaks QUIC on Windows).
+rem The main line supports TCP and QUIC (quic-go v0.40.x supports Go 1.20).
+rem Default transport is TCP; Win7 / UDP-blocked networks stay on TCP.
 rem Products: dist\FarDesk.exe (amd64) / dist\FarDesk-x86.exe (386)
 rem Override the toolchain path with FARDESK_GO_LEGACY.
 

@@ -35,9 +35,12 @@ type Share struct {
 func NewShare() *Share { return &Share{} }
 
 // SetSession 设置下载文件内嵌的连接参数。
-func (s *Share) SetSession(server, password string, fps, quality int) {
+func (s *Share) SetSession(server, password, mode string, fps, quality int) {
+	if mode != "quic" && mode != "auto" {
+		mode = "tcp"
+	}
 	s.mu.Lock()
-	s.cfg = agentcfg.Config{Server: server, Password: password, FPS: fps, Quality: quality}
+	s.cfg = agentcfg.Config{Server: server, Password: password, Mode: mode, FPS: fps, Quality: quality}
 	s.cfgSet = true
 	s.mu.Unlock()
 }

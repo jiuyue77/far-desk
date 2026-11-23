@@ -318,6 +318,27 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	probeEdit := fieldRow(conn, i18n.T("settings.probeInterval"))
 	probeEdit.SetText(strconv.Itoa(in.ProbeIntervalSec))
 
+	transportRow, _ := walk.NewComposite(conn)
+	transportRow.SetLayout(walk.NewHBoxLayout())
+	transportLabel, _ := walk.NewLabel(transportRow)
+	transportLabel.SetText(i18n.T("settings.transport"))
+	_ = transportLabel.SetMinMaxSize(walk.Size{Width: 100}, walk.Size{Width: 100})
+	transportCombo, _ := walk.NewComboBox(transportRow)
+	transports := []string{"tcp", "quic", "auto"}
+	transportCombo.SetModel([]string{
+		i18n.T("settings.transport.tcp"),
+		i18n.T("settings.transport.quic"),
+		i18n.T("settings.transport.auto"),
+	})
+	transportIdx := 0
+	for i, m := range transports {
+		if m == in.Transport {
+			transportIdx = i
+		}
+	}
+	transportCombo.SetCurrentIndex(transportIdx)
+	transportCombo.SetToolTipText(i18n.T("settings.transport.tip"))
+
 	// 显示
 	disp, _ := walk.NewGroupBox(dlg)
 	disp.SetTitle(i18n.T("settings.display"))
@@ -399,6 +420,9 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 		out.ListenPort = listenPort
 		out.DataPort = dataPort
 		out.ProbeIntervalSec = probe
+		if i := transportCombo.CurrentIndex(); i >= 0 && i < len(transports) {
+			out.Transport = transports[i]
+		}
 		out.Quality = quality
 		if fpsCombo.CurrentIndex() == 1 {
 			out.FPS = 60

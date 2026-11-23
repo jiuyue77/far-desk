@@ -130,7 +130,7 @@ func main() {
 	var (
 		server    = flag.String("c", "127.0.0.1:48731", "主控端地址 host:port")
 		pass      = flag.String("pass", "", "连接密码（默认取 FARDESK_PASS 环境变量）")
-		mode      = flag.String("mode", "tcp", "传输模式（阶段一固定 tcp）")
+		mode      = flag.String("mode", "tcp", "传输协议：tcp / quic / auto（auto=QUIC 优先，失败回退 TCP）")
 		fps       = flag.Int("fps", 30, "采集帧率 (30/60)")
 		quality   = flag.Int("quality", 90, "JPEG 质量 (50-95)")
 		tile      = flag.Int("tile", 32, "脏块尺寸")
@@ -147,7 +147,7 @@ func main() {
 	if *ui || (len(os.Args) == 1 && !*headless) {
 		cfg, ok := agentcfg.FromSelf()
 		if *pass != "" && *server != "127.0.0.1:48731" {
-			cfg = agentcfg.Config{Server: *server, Password: *pass, FPS: *fps, Quality: *quality}
+			cfg = agentcfg.Config{Server: *server, Password: *pass, Mode: *mode, FPS: *fps, Quality: *quality}
 			ok = true
 		}
 		runAgentUI(cfg, ok)
@@ -175,7 +175,7 @@ func main() {
 		return
 	}
 	if *install {
-		vbs, err := installAutostart(*server, *pass, *fps, *quality)
+		vbs, err := installAutostart(*server, *pass, *mode, *fps, *quality)
 		if err != nil {
 			log.Fatalf("安装登录自启动失败: %v", err)
 		}
@@ -197,8 +197,10 @@ func main() {
 	lastDesktopName = inputDesktopName()
 	log.Printf("当前输入桌面: %s（Winlogon 表示锁屏）", lastDesktopName)
 
-	if *mode != "tcp" {
-		log.Fatalf("阶段一仅支持 TCP；QUIC 将在 modern 分支提供（见技术方案 §13）")
+	tpMode := strings.ToLower(strings.TrimSpace(*mode))
+	if tpMode != "tcp" && tpMode != "quic" && tpMode != "auto" {
+		log.Printf("未知传输协议 %q，改用 tcp", *mode)
+		tpMode = "tcp"
 	}
 	if *fps < 1 {
 		*fps = 30
@@ -215,23 +217,40 @@ func main() {
 	var info *proto.SessionInfo
 	hostname, _ := os.Hostname()
 	hello := proto.Hello{
-		OS:        fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
-		Hostname:  hostname,
-		Agent:     agentVersion,
-		Transport: "tcp",
+		OS:       fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
+		Hostname: hostname,
+		Agent:    agentVersion,
+	}
+	// auto：优先 QUIC，QUIC 不可用时回退 TCP，兼顾低延迟与兼容性。
+	order := []string{tpMode}
+	if tpMode == "auto" {
+		order = []string{"quic", "tcp"}
 	}
 	backoff := 2 * time.Second
 	for attempt := 1; ; attempt++ {
 		var err error
-		conn, err = transport.DialTCP(*server, 5*time.Second)
-		if err == nil {
-			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-			info, err = proto.ClientHandshake(conn, hello, *pass)
+		for _, m := range order {
+			hello.Transport = m
+			var c proto.FrameConn
+			if m == "quic" {
+				c, err = transport.DialQUIC(*server, 5*time.Second)
+			} else {
+				c, err = transport.DialTCP(*server, 5*time.Second)
+			}
+			if err != nil {
+				continue
+			}
+			_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+			info, err = proto.ClientHandshake(c, hello, *pass)
 			if err == nil {
-				_ = conn.SetDeadline(time.Time{})
+				_ = c.SetDeadline(time.Time{})
+				conn = c
 				break
 			}
-			_ = conn.Close()
+			_ = c.Close()
+		}
+		if conn != nil {
+			break
 		}
 		if attempt <= 3 || attempt%10 == 0 {
 			log.Printf("连接主控端失败（第 %d 次）: %v", attempt, err)
@@ -241,7 +260,7 @@ func main() {
 			backoff += 2 * time.Second
 		}
 	}
-	log.Printf("已连接主控端 %s [tcp]", conn.RemoteAddr())
+	log.Printf("已连接主控端 %s [%s]", conn.RemoteAddr(), conn.Method())
 	defer conn.Close()
 
 	// 文件传输旁路连接同样由 agent 反向拨号到主控端数据端口

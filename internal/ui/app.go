@@ -93,6 +93,7 @@ type App struct {
 	clip     *clipboard.Watcher
 	audio    *audio.Player
 	listener *transport.TCPListener
+	quicLn   *transport.QUICListener
 	dataLn   *transport.TCPListener
 	share    *deploy.Share
 
@@ -262,6 +263,14 @@ func (a *App) initNetwork() error {
 		return fmt.Errorf("监听端口 %d 失败: %w", a.settings.ListenPort, err)
 	}
 	a.listener = l
+
+	// QUIC 与 TCP 使用同一端口号（UDP/TCP 互不影响）。始终尝试监听，
+	// 这样无论受控端选择 TCP、QUIC 还是自动模式都能接入；UDP 不可用时仅失去 QUIC。
+	if ql, qerr := transport.ListenQUIC(fmt.Sprintf(":%d", a.settings.ListenPort)); qerr != nil {
+		log.Printf("QUIC 监听失败（UDP %d 不可用，仅 TCP 可用）: %v", a.settings.ListenPort, qerr)
+	} else {
+		a.quicLn = ql
+	}
 
 	dl, err := transport.ListenTCP(fmt.Sprintf(":%d", a.settings.DataPort))
 	if err != nil {
@@ -832,9 +841,11 @@ func qualityText(d session.Details) string {
 }
 
 func (a *App) startAccept() {
-	go func() {
+	accept := func(ln interface {
+		Accept() (proto.FrameConn, error)
+	}) {
 		for {
-			c, err := a.listener.Accept()
+			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
@@ -854,7 +865,11 @@ func (a *App) startAccept() {
 				_ = a.sess.Handle(conn)
 			}(c)
 		}
-	}()
+	}
+	go accept(a.listener)
+	if a.quicLn != nil {
+		go accept(a.quicLn)
+	}
 }
 
 func (a *App) startProbe() {
@@ -932,6 +947,9 @@ func (a *App) shutdown() {
 	}
 	if a.listener != nil {
 		_ = a.listener.Close()
+	}
+	if a.quicLn != nil {
+		_ = a.quicLn.Close()
 	}
 	if a.dataLn != nil {
 		_ = a.dataLn.Close()
@@ -1410,7 +1428,7 @@ func (a *App) startConnect(dev devmgr.Device, user, pass string) {
 	}
 	viewerAddr := net.JoinHostPort(localIP, fmt.Sprint(a.settings.ListenPort))
 	if a.share != nil {
-		a.share.SetSession(viewerAddr, sessPass, a.settings.FPS, a.settings.EffectiveQuality())
+		a.share.SetSession(viewerAddr, sessPass, a.settings.Transport, a.settings.FPS, a.settings.EffectiveQuality())
 	}
 
 	opts := deploy.Options{
@@ -1419,6 +1437,7 @@ func (a *App) startConnect(dev devmgr.Device, user, pass string) {
 		Password: sessPass,
 		FPS:      a.settings.FPS,
 		Quality:  a.settings.EffectiveQuality(),
+		Mode:     a.settings.Transport,
 		AgentDir: agentDir,
 	}
 

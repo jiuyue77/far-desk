@@ -13,7 +13,10 @@ import (
 
 // installAutostart 把 agent 复制到用户目录，并在“启动”文件夹写入隐藏启动脚本。
 // 只写入当前用户（HKCU/启动目录），不需要管理员权限；下次登录由 wscript 静默拉起。
-func installAutostart(server, pass string, fps, quality int) (string, error) {
+func installAutostart(server, pass, mode string, fps, quality int) (string, error) {
+	if mode != "quic" && mode != "auto" {
+		mode = "tcp"
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return "", err
@@ -42,8 +45,8 @@ func installAutostart(server, pass string, fps, quality int) (string, error) {
 		return "", err
 	}
 	vbs := filepath.Join(startup, "FarDeskAgent.vbs")
-	script := fmt.Sprintf("Set sh = CreateObject(\"WScript.Shell\")\r\nsh.Run \"\"\"%s\"\" -c %s -pass %s -fps %d -quality %d -mode tcp\", 0, False\r\n",
-		dest, server, pass, fps, quality)
+	script := fmt.Sprintf("Set sh = CreateObject(\"WScript.Shell\")\r\nsh.Run \"\"\"%s\"\" -c %s -pass %s -fps %d -quality %d -mode %s\", 0, False\r\n",
+		dest, server, pass, fps, quality, mode)
 	if err := os.WriteFile(vbs, []byte(script), 0o644); err != nil {
 		return "", err
 	}

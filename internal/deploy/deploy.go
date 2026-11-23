@@ -57,6 +57,7 @@ type Options struct {
 	Password string // 会话密码（agent 侧从环境变量读取）
 	FPS      int
 	Quality  int
+	Mode     string // 传输协议：tcp / quic / auto
 	AgentDir string // 本地 agent 所在目录
 }
 
@@ -160,7 +161,11 @@ func Push(t Target, opt Options) (Result, error) {
 		return Result{}, fmt.Errorf("写入连接密码文件失败: %w", err)
 	}
 	exePath := remoteRoot + `\` + name
-	args := fmt.Sprintf("-c %s -fps %d -quality %d -mode tcp -key %s", viewerAddr, opt.FPS, opt.Quality, keyPath)
+	mode := opt.Mode
+	if mode != "quic" && mode != "auto" {
+		mode = "tcp"
+	}
+	args := fmt.Sprintf("-c %s -fps %d -quality %d -mode %s -key %s", viewerAddr, opt.FPS, opt.Quality, mode, keyPath)
 
 	// 优先用临时服务启动：服务以 SYSTEM 进入交互式会话，锁屏状态下也能采集并解锁。
 	if err := runService(ip, exePath, args); err != nil {

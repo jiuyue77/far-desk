@@ -25,6 +25,9 @@ import (
 var (
 	qualityNames  = []string{"流畅", "均衡", "高清"}
 	qualityValues = []int{70, 85, 92}
+
+	transportNames  = []string{"TCP（兼容）", "QUIC（低延迟）", "自动（优先 QUIC）"}
+	transportValues = []string{"tcp", "quic", "auto"}
 )
 
 type agentUI struct {
@@ -34,6 +37,7 @@ type agentUI struct {
 	pass    *walk.LineEdit
 	fps     *walk.ComboBox
 	quality *walk.ComboBox
+	mode    *walk.ComboBox
 	btnConn *walk.PushButton
 	btnStop *walk.PushButton
 	logBox  *walk.TextEdit
@@ -78,6 +82,7 @@ func runAgentUI(cfg agentcfg.Config, auto bool) {
 	u.fps = uiCombo(mw, "帧率", []string{"30", "60"}, fpsIdx)
 
 	u.quality = uiCombo(mw, "画质", qualityNames, qualityIndex(cfg.Quality))
+	u.mode = uiCombo(mw, "传输协议", transportNames, transportIndex(cfg.Mode))
 
 	btnRow, _ := walk.NewComposite(mw)
 	btnRow.SetLayout(walk.NewHBoxLayout())
@@ -142,6 +147,15 @@ func uiCombo(parent walk.Container, label string, items []string, idx int) *walk
 	return combo
 }
 
+func transportIndex(m string) int {
+	for i, v := range transportValues {
+		if v == m {
+			return i
+		}
+	}
+	return 0
+}
+
 func qualityIndex(q int) int {
 	switch {
 	case q <= 78:
@@ -182,13 +196,17 @@ func (u *agentUI) connect() {
 	if qi < 0 || qi >= len(qualityValues) {
 		qi = 2
 	}
+	mi := u.mode.CurrentIndex()
+	if mi < 0 || mi >= len(transportValues) {
+		mi = 0
+	}
 	args := []string{
 		"-headless",
 		"-c", server,
 		"-pass", pass,
 		"-fps", strconv.Itoa(fps),
 		"-quality", strconv.Itoa(qualityValues[qi]),
-		"-mode", "tcp",
+		"-mode", transportValues[mi],
 	}
 	cmd := exec.Command(exe, args...)
 	cmd.Env = append(os.Environ(), "FARDESK_UI_STREAM=1")
