@@ -42,6 +42,8 @@ type Device struct {
 	PasswordEnc   string `json:"passwordEnc,omitempty"`
 	Note          string `json:"note,omitempty"`
 	LastConnected int64  `json:"lastConnected,omitempty"`
+	// Prepared 目标机已由受控端完成远程登录策略设置，直接推送应可成功
+	Prepared bool `json:"prepared,omitempty"`
 
 	// Status 运行时状态，不持久化
 	Status string `json:"-"`

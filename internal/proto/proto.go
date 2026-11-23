@@ -46,6 +46,8 @@ const (
 	CtrlSetFPS        uint8 = 9  // viewer → agent，fps(2)：调整采集帧率，0 表示暂停
 	CtrlSetAudio      uint8 = 10 // viewer → agent，on(1)：开启/关闭系统声音环回采集
 	CtrlSetQuality    uint8 = 11 // viewer → agent，quality(1)：运行时切换基础 JPEG 质量
+	CtrlSysPrep       uint8 = 12 // viewer → agent：一次性解锁空密码网络登录/远程 UAC/管理共享
+	CtrlSysPrepResult uint8 = 13 // agent → viewer，JSON：目标机设置结果
 )
 
 // video 通道消息类型

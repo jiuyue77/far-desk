@@ -121,9 +121,10 @@ type App struct {
 	manualDlg *walk.Dialog // 推送失败兜底对话框（连接成功后自动关闭）
 
 	// 画面保活与质量评估
-	lastFrame atomic.Int64 // UnixNano
-	userEnded atomic.Bool  // 用户主动断开（不自动重连）
-	reconnect atomic.Int32 // 自动重连次数
+	lastFrame  atomic.Int64 // UnixNano
+	userEnded  atomic.Bool  // 用户主动断开（不自动重连）
+	manualConn atomic.Bool  // 本次连接走了下载兜底（受控端由目标机本机启动）
+	reconnect  atomic.Int32 // 自动重连次数
 
 	stopProbe chan struct{}
 	closing   atomic.Bool
@@ -240,6 +241,9 @@ func (a *App) initSession() error {
 		},
 		OnEnd: func(d session.Details, err error) {
 			a.onSessionEnd(d, err)
+		},
+		OnSysPrep: func(r proto.SysPrepResult) {
+			a.onSysPrep(r)
 		},
 	}
 	a.files = filectl.New(a.sess)
@@ -1093,6 +1097,84 @@ func (a *App) markConnected() {
 		a.showSessionWindow()
 		a.closeManualDialog()
 	})
+	// 第一次连上某台设备时，借受控端一次性解锁远程登录策略：
+	// 空密码网络登录、远程 UAC 令牌过滤、管理共享与文件共享防火墙。
+	if !dev.Prepared {
+		a.ui(func() { a.setStatus(i18n.T("status.prepareRunning")) })
+		a.sess.RequestSysPrep()
+	}
+}
+
+// onSysPrep 受控端完成远程登录设置后回调（会话读取线程）。
+// 成功后记录目标机账号并置 Prepared，下次连接直接走自动推送。
+func (a *App) onSysPrep(r proto.SysPrepResult) {
+	log.Printf("目标机设置结果: %s\\%s 管理员=%v 空密码=%v 成功=%v 失败=%v",
+		r.Computer, r.User, r.Admin, r.EmptyPassword, r.Applied, r.Errors)
+
+	a.connMu.Lock()
+	dev := a.curDev
+	pass := a.curPass
+	manual := a.manualConn.Load()
+	a.connMu.Unlock()
+	if dev.ID == "" {
+		return
+	}
+
+	updated := dev
+	passwordChanged := false
+	changed := false
+	if len(r.Errors) == 0 {
+		updated.Prepared = true
+		changed = true
+	}
+	// 下载兜底时受控端由目标机本机启动，它报告的账号就是可直接用于
+	// 自动推送的账号；把用户名（及空密码标记）记录到设备。
+	if r.User != "" && (manual || dev.AdminUser == "") {
+		if r.Computer != "" {
+			updated.AdminUser = r.Computer + `\` + r.User
+		} else {
+			updated.AdminUser = r.User
+		}
+		updated.SaveCredential = true
+		changed = true
+		if manual && r.EmptyPassword {
+			updated.EmptyPassword = true
+			updated.PasswordEnc = ""
+			passwordChanged = true
+			pass = ""
+		}
+	}
+	if changed {
+		if err := a.devices.UpdateDevice(updated, pass, passwordChanged); err != nil {
+			log.Printf("保存目标机远程登录信息失败: %v", err)
+		} else {
+			a.connMu.Lock()
+			if a.curDev.ID == updated.ID {
+				a.curDev = updated
+				if passwordChanged {
+					a.curPass = pass
+				}
+			}
+			a.connMu.Unlock()
+			a.ui(func() { a.refreshTree() })
+		}
+	}
+
+	userLabel := r.User
+	if r.Computer != "" && r.User != "" {
+		userLabel = r.Computer + `\` + r.User
+	}
+	a.ui(func() {
+		switch {
+		case len(r.Errors) > 0:
+			a.setStatus(i18n.T("status.prepareFail", "err", strings.Join(r.Errors, "；")))
+		case !r.Admin:
+			a.setStatus(i18n.T("status.prepareNoAdmin", "user", userLabel))
+		default:
+			a.setStatus(i18n.T("status.prepared",
+				"items", strings.Join(r.Applied, "、"), "user", userLabel))
+		}
+	})
 }
 
 func (a *App) onSessionEnd(d session.Details, err error) {
@@ -1262,6 +1344,7 @@ func (a *App) startConnect(dev devmgr.Device, user, pass string) {
 	a.sessSynced = false
 	a.curAgents = nil
 	a.connMu.Unlock()
+	a.manualConn.Store(false)
 
 	a.setStatus(i18n.T("status.deploying", "ip", dev.IP))
 	if a.remote != nil {
@@ -1330,8 +1413,9 @@ func (a *App) startConnect(dev devmgr.Device, user, pass string) {
 		}
 		if pushErr != nil {
 			manual = true
+			a.manualConn.Store(true)
 			a.ui(func() {
-				a.showManual(dev, viewerAddr, sessPass, pushErr)
+				a.showManual(dev, pushErr)
 			})
 		} else {
 			a.connMu.Lock()
@@ -1375,12 +1459,9 @@ func (a *App) startConnect(dev devmgr.Device, user, pass string) {
 	}()
 }
 
-// showManual 自动推送失败时的兜底：优先给出内网下载地址（agent.exe 已内置
-// 本次会话参数，目标机双击即自动连接），同时保留可复制的手动运行命令。
-func (a *App) showManual(dev devmgr.Device, viewerAddr, sessPass string, cause error) {
-	cmd := fmt.Sprintf("agent.exe -c %s -pass %s -fps %d -quality %d -mode tcp",
-		viewerAddr, sessPass, a.settings.FPS, a.settings.EffectiveQuality())
-
+// showManual 自动推送失败时的兜底：只给出内网下载地址（agent.exe 已内置
+// 本次会话参数，目标机下载后双击即自动连接），不再要求用户输入命令行。
+func (a *App) showManual(dev devmgr.Device, cause error) {
 	url := ""
 	if a.share != nil {
 		if _, err := a.share.Ensure(); err == nil {
@@ -1394,14 +1475,14 @@ func (a *App) showManual(dev devmgr.Device, viewerAddr, sessPass string, cause e
 		}
 	}
 	if url == "" {
-		text := i18n.T("connect.manual.text", "err", cause.Error(), "cmd", cmd)
+		text := i18n.T("connect.manual.text", "err", cause.Error())
 		walk.MsgBox(a.mw, i18n.T("connect.manual.title"), text, walk.MsgBoxIconWarning|walk.MsgBoxOK)
 	} else {
 		var owner walk.Form = a.mw
 		if a.sessWin != nil && a.sessWin.Visible() {
 			owner = a.sessWin
 		}
-		showManualDialog(a, owner, cause.Error(), url, cmd)
+		showManualDialog(a, owner, cause.Error(), url)
 	}
 	a.setStatus(i18n.T("status.waitingAgentManual", "ip", dev.IP))
 }

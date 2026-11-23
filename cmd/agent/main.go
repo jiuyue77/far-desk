@@ -540,6 +540,17 @@ func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher,
 				default:
 				}
 			}
+		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlSysPrep:
+			// 设置项较多且要执行命令，放到独立协程，避免阻塞输入/心跳。
+			go func() {
+				res := applySysPrep()
+				payload, _ := json.Marshal(res)
+				if err := conn.WriteFrame(&proto.Frame{
+					Chan: proto.ChanCtrl, Type: proto.CtrlSysPrepResult, Payload: payload,
+				}); err != nil {
+					log.Printf("发送目标机设置结果失败: %v", err)
+				}
+			}()
 		case f.Chan == proto.ChanInput:
 			handleInput(f)
 		case f.Chan == proto.ChanClip && f.Type == proto.ClipText:

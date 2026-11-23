@@ -299,24 +299,20 @@ func (e *AuthError) Error() string {
 	switch e.Code {
 	case 1327: // 账户限制：空密码禁止网络登录 / 账户禁用 / 登录时段限制
 		if e.EmptyPwd {
-			return base + "。目标机禁止空密码账户进行网络登录（Windows 安全策略 LimitBlankPasswordUse=1），" +
-				"这个限制在目标机服务端，主控端无法远程绕过。\n" +
-				"如果坚持使用空密码，请把主控端的 far-desk\\tools\\enable-target-deploy.bat 拷贝到目标机，" +
-				"右键以管理员身份运行一次；也可手动执行：\n" +
-				`reg add "HKLM\SYSTEM\CurrentControlSet\Control\Lsa" /v LimitBlankPasswordUse /t REG_DWORD /d 0 /f` + "\n" +
-				`reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v LocalAccountTokenFilterPolicy /t REG_DWORD /d 1 /f` + "\n" +
-				"之后直接点「连接」即可全自动推送，不再需要任何目标机操作。"
+			return base + "。目标机禁止空密码账户进行网络登录（Windows 安全策略），" +
+				"该限制在目标机服务端，主控端无法远程绕过；" +
+				"按下方地址在目标机运行一次 agent 后会自动解锁。"
 		}
 		return base + "。目标机账户被限制登录（密码过期 / 账户禁用 / 登录时段限制），请检查该账号或改用其他管理员账号。"
 	case 1326: // 账号或密码错误
-		return base + "。目标机账号或密码不正确：请在设备属性里改成目标机真实的管理员账号（例如内置 Administrator）。" +
-			"如果该账号是空密码，目标机还需要允许空密码网络登录（见 1327 的处理说明）。"
+		return base + "。目标机账号或密码不正确：请在设备属性里改成目标机真实的管理员账号；" +
+			"若该账号为空密码，运行一次 agent 后会自动解锁空密码网络登录。"
 	case 86: // 密码错误
 		return base + "。请确认账号密码；本地账户建议写成 计算机名\\用户名。"
 	case 5: // 认证通过但无权限：多为远程 UAC 过滤或账号不在管理员组
-		return base + "。账号已通过认证但无管理共享权限：请确认该账号属于管理员组，并在目标机执行 reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\" /v LocalAccountTokenFilterPolicy /t REG_DWORD /d 1 /f 以允许远程管理共享访问。"
+		return base + "。账号已通过认证但无管理共享权限：运行一次 agent 会自动关闭远程 UAC 过滤并恢复管理共享；若仍失败，请确认该账号属于管理员组。"
 	case 1219: // 已有不同凭据的连接
-		return base + "。本机已用其他凭据连接该目标，请先执行 net use \\\\" + e.IP + "\\C$ /delete 后重试。"
+		return base + "。本机已用其他凭据连接该目标，请稍后重试或重启主控端。"
 	case 53, 67, 1231: // 网络路径不可达 / C$ 关闭
 		return base + "。请确认目标在线、已开启「文件和打印机共享」与 C$ 管理共享。"
 	default:

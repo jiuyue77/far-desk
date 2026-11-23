@@ -499,15 +499,15 @@ func showDetails(owner walk.Form, get func() session.Details) {
 // humanBytes 人类可读字节数。
 func humanBytes(n int64) string { return filectl.HumanBytes(n) }
 
-// showManualDialog 自动推送失败时的兜底窗口：给出内网下载地址（agent 已内置
-// 本次会话参数，目标机双击即可连接）与手动运行命令。
-func showManualDialog(a *App, owner walk.Form, errText, url, cmd string) {
+// showManualDialog 自动推送失败时的兜底窗口：只给出内网下载地址（agent 已
+// 内置本次会话参数，目标机下载后双击即可连接）。
+func showManualDialog(a *App, owner walk.Form, errText, url string) {
 	dlg, err := walk.NewDialog(owner)
 	if err != nil {
 		return
 	}
 	dlg.SetTitle(i18n.T("connect.manual.title"))
-	dlg.SetSize(walk.Size{Width: 700, Height: 560})
+	dlg.SetSize(walk.Size{Width: 700, Height: 470})
 	dlg.SetLayout(walk.NewVBoxLayout())
 
 	tip, _ := walk.NewLabel(dlg)
@@ -521,7 +521,6 @@ func showManualDialog(a *App, owner walk.Form, errText, url, cmd string) {
 	if url != "" {
 		copyRow(dlg, i18n.T("connect.manual.url"), url)
 	}
-	copyRow(dlg, i18n.T("connect.manual.cmd"), cmd)
 
 	hint, _ := walk.NewLabel(dlg)
 	hint.SetText(i18n.T("connect.manual.hint"))
@@ -545,7 +544,7 @@ func showManualDialog(a *App, owner walk.Form, errText, url, cmd string) {
 		})
 	})
 	// 内容较长时布局会把对话框压扁，显式锁定尺寸。
-	dlg.SetMinMaxSize(walk.Size{Width: 700, Height: 560}, walk.Size{Width: 700, Height: 560})
+	dlg.SetMinMaxSize(walk.Size{Width: 700, Height: 470}, walk.Size{Width: 700, Height: 470})
 
 	themeAll(dlg, activePalette)
 	a.manualDlg = dlg

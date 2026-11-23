@@ -52,6 +52,8 @@ type Viewer struct {
 	OnEnd func(Details, error)
 	// OnFile 收到 file 通道消息（目录浏览/文件操作/传输协商结果）
 	OnFile func(typ uint8, payload []byte)
+	// OnSysPrep 收到受控端一次性系统设置结果
+	OnSysPrep func(proto.SysPrepResult)
 	// OnAudioFormat 收到远端音频格式（PCM16），用于初始化播放设备
 	OnAudioFormat func(rate, channels, bits int)
 	// OnAudioPCM 收到一段远端 PCM16 数据
@@ -175,6 +177,11 @@ func (v *Viewer) readLoop(c proto.FrameConn, st *connStats) error {
 				var s agentStats
 				if json.Unmarshal(f.Payload, &s) == nil {
 					st.setEncode(s.EncodeMS)
+				}
+			case proto.CtrlSysPrepResult:
+				var r proto.SysPrepResult
+				if json.Unmarshal(f.Payload, &r) == nil && v.OnSysPrep != nil {
+					v.OnSysPrep(r)
 				}
 			}
 		case proto.ChanVideo:
@@ -348,6 +355,15 @@ func (v *Viewer) SetRemoteQuality(q int) {
 		q = 100
 	}
 	v.sendCtrl(proto.CtrlSetQuality, []byte{byte(q)})
+}
+
+// RequestSysPrep 请求受控端一次性解锁空密码网络登录、远程 UAC 令牌过滤
+// 与管理共享。受控端完成后回 CtrlSysPrepResult。
+func (v *Viewer) RequestSysPrep() {
+	if !v.active.Load() {
+		return
+	}
+	v.sendCtrl(proto.CtrlSysPrep, nil)
 }
 
 // sendCtrl 直接写控制帧，避免输入队列拥塞时丢失画质/音频设置。
