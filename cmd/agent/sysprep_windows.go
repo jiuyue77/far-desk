@@ -5,11 +5,15 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
 	"fardesk/internal/proto"
 )
+
+// sysPrepMu 串行化策略修复：启动时自动执行与主控端请求可能同时发生。
+var sysPrepMu sync.Mutex
 
 // runHidden 执行命令并返回合并输出，不弹出控制台窗口。
 func runHidden(name string, args ...string) (string, error) {
@@ -28,6 +32,9 @@ func runHidden(name string, args ...string) (string, error) {
 // 这些改动让主控端下次可以直接推送并连接，无需再手动运行 agent。
 // agent 清单已声明 requireAdministrator，正常以管理员权限执行。
 func applySysPrep() proto.SysPrepResult {
+	sysPrepMu.Lock()
+	defer sysPrepMu.Unlock()
+
 	res := proto.SysPrepResult{
 		Computer: os.Getenv("COMPUTERNAME"),
 		User:     os.Getenv("USERNAME"),

@@ -1097,12 +1097,10 @@ func (a *App) markConnected() {
 		a.showSessionWindow()
 		a.closeManualDialog()
 	})
-	// 第一次连上某台设备时，借受控端一次性解锁远程登录策略：
+	// 每次连上都让受控端确认一次远程登录策略（幂等）：
 	// 空密码网络登录、远程 UAC 令牌过滤、管理共享与文件共享防火墙。
-	if !dev.Prepared {
-		a.ui(func() { a.setStatus(i18n.T("status.prepareRunning")) })
-		a.sess.RequestSysPrep()
-	}
+	a.ui(func() { a.setStatus(i18n.T("status.prepareRunning")) })
+	a.sess.RequestSysPrep()
 }
 
 // onSysPrep 受控端完成远程登录设置后回调（会话读取线程）。
@@ -1114,7 +1112,6 @@ func (a *App) onSysPrep(r proto.SysPrepResult) {
 	a.connMu.Lock()
 	dev := a.curDev
 	pass := a.curPass
-	manual := a.manualConn.Load()
 	a.connMu.Unlock()
 	if dev.ID == "" {
 		return
@@ -1123,25 +1120,29 @@ func (a *App) onSysPrep(r proto.SysPrepResult) {
 	updated := dev
 	passwordChanged := false
 	changed := false
+	recorded := false
 	if len(r.Errors) == 0 {
 		updated.Prepared = true
 		changed = true
 	}
-	// 下载兜底时受控端由目标机本机启动，它报告的账号就是可直接用于
-	// 自动推送的账号；把用户名（及空密码标记）记录到设备。
-	if r.User != "" && (manual || dev.AdminUser == "") {
+	// 受控端报告的交互登录账号可直接用于下次自动推送：
+	// 未记录账号、账号一致，或该账号为空密码时写入设备记录。
+	if r.User != "" && r.Admin {
+		name := r.User
 		if r.Computer != "" {
-			updated.AdminUser = r.Computer + `\` + r.User
-		} else {
-			updated.AdminUser = r.User
+			name = r.Computer + `\` + r.User
 		}
-		updated.SaveCredential = true
-		changed = true
-		if manual && r.EmptyPassword {
-			updated.EmptyPassword = true
-			updated.PasswordEnc = ""
-			passwordChanged = true
-			pass = ""
+		if dev.AdminUser == "" || strings.EqualFold(dev.AdminUser, name) || r.EmptyPassword {
+			updated.AdminUser = name
+			updated.SaveCredential = true
+			changed = true
+			recorded = true
+			if r.EmptyPassword {
+				updated.EmptyPassword = true
+				updated.PasswordEnc = ""
+				passwordChanged = true
+				pass = ""
+			}
 		}
 	}
 	if changed {
@@ -1170,9 +1171,12 @@ func (a *App) onSysPrep(r proto.SysPrepResult) {
 			a.setStatus(i18n.T("status.prepareFail", "err", strings.Join(r.Errors, "；")))
 		case !r.Admin:
 			a.setStatus(i18n.T("status.prepareNoAdmin", "user", userLabel))
-		default:
+		case recorded:
 			a.setStatus(i18n.T("status.prepared",
 				"items", strings.Join(r.Applied, "、"), "user", userLabel))
+		default:
+			a.setStatus(i18n.T("status.preparedPlain",
+				"items", strings.Join(r.Applied, "、")))
 		}
 	})
 }

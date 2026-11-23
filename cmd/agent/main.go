@@ -189,6 +189,11 @@ func main() {
 	if promoteToActiveSession(*pass) {
 		return
 	}
+	// 已在交互式会话中运行（双击下载版或界面拉起）：启动时先自行完成一次
+	// 远程登录修复（幂等），不依赖主控端是否发起请求。
+	if sid, err := currentSession(); err == nil && sid != 0 {
+		go applySysPrep()
+	}
 	lastDesktopName = inputDesktopName()
 	log.Printf("当前输入桌面: %s（Winlogon 表示锁屏）", lastDesktopName)
 

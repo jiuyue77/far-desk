@@ -20,6 +20,7 @@
   "status.policyFixed": "Target settings fixed automatically: {items}",
   "status.prepareRunning": "Unlocking remote logon on the target (blank password, remote UAC, admin shares)…",
   "status.prepared": "Target remote logon unlocked: {items}; account {user} saved, next connection can deploy automatically.",
+  "status.preparedPlain": "Target remote logon unlocked: {items}; the device already has usable credentials, next connection can deploy automatically.",
   "status.prepareNoAdmin": "Target settings applied, but {user} is not an administrator; automatic deployment may still fail.",
   "status.prepareFail": "Target remote logon policy not fully applied: {err}",
   "status.waitingAgent": "Waiting for agent on {ip} ({sec}s)…",
