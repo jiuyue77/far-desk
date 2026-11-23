@@ -11,6 +11,7 @@ import (
 
 	"github.com/lxn/walk"
 
+	"fardesk/internal/clipboard"
 	"fardesk/internal/devmgr"
 	"fardesk/internal/filectl"
 	"fardesk/internal/i18n"
@@ -497,3 +498,93 @@ func showDetails(owner walk.Form, get func() session.Details) {
 
 // humanBytes 人类可读字节数。
 func humanBytes(n int64) string { return filectl.HumanBytes(n) }
+
+// showManualDialog 自动推送失败时的兜底窗口：给出内网下载地址（agent 已内置
+// 本次会话参数，目标机双击即可连接）与手动运行命令。
+func showManualDialog(a *App, owner walk.Form, errText, url, cmd string) {
+	dlg, err := walk.NewDialog(owner)
+	if err != nil {
+		return
+	}
+	dlg.SetTitle(i18n.T("connect.manual.title"))
+	dlg.SetSize(walk.Size{Width: 700, Height: 560})
+	dlg.SetLayout(walk.NewVBoxLayout())
+
+	tip, _ := walk.NewLabel(dlg)
+	tip.SetText(i18n.T("connect.manual.tip"))
+
+	reason, _ := walk.NewTextEdit(dlg)
+	reason.SetReadOnly(true)
+	reason.SetText(errText)
+	_ = reason.SetMinMaxSize(walk.Size{Width: 620, Height: 150}, walk.Size{Width: 620, Height: 150})
+
+	if url != "" {
+		copyRow(dlg, i18n.T("connect.manual.url"), url)
+	}
+	copyRow(dlg, i18n.T("connect.manual.cmd"), cmd)
+
+	hint, _ := walk.NewLabel(dlg)
+	hint.SetText(i18n.T("connect.manual.hint"))
+	hint.SetTextColor(activePalette.Dim)
+
+	btnRow, _ := walk.NewComposite(dlg)
+	btnRow.SetLayout(walk.NewHBoxLayout())
+	_, _ = walk.NewHSpacer(btnRow)
+	closeBtn, _ := walk.NewPushButton(btnRow)
+	closeBtn.SetText(i18n.T("common.close"))
+	closeBtn.Clicked().Attach(func() { dlg.Accept() })
+	dlg.SetDefaultButton(closeBtn)
+	dlg.SetCancelButton(closeBtn)
+	dlg.Starting().Attach(func() {
+		// 让只读错误框不要一打开就全选高亮。
+		time.AfterFunc(120*time.Millisecond, func() {
+			if dlg.IsDisposed() {
+				return
+			}
+			dlg.Synchronize(func() { closeBtn.SetFocus() })
+		})
+	})
+	// 内容较长时布局会把对话框压扁，显式锁定尺寸。
+	dlg.SetMinMaxSize(walk.Size{Width: 700, Height: 560}, walk.Size{Width: 700, Height: 560})
+
+	themeAll(dlg, activePalette)
+	a.manualDlg = dlg
+	dlg.Run()
+	a.manualDlg = nil
+}
+
+// closeManualDialog 连接成功后自动关闭推送失败兜底对话框（UI 线程调用）。
+func (a *App) closeManualDialog() {
+	if a.manualDlg != nil {
+		a.manualDlg.Accept()
+		a.manualDlg = nil
+	}
+}
+
+// copyRow 创建「标签 + 只读文本 + 复制按钮」一行，返回文本输入框。
+func copyRow(parent walk.Container, label, value string) *walk.LineEdit {
+	row, _ := walk.NewComposite(parent)
+	row.SetLayout(walk.NewHBoxLayout())
+	lbl, _ := walk.NewLabel(row)
+	lbl.SetText(label)
+	_ = lbl.SetMinMaxSize(walk.Size{Width: 90}, walk.Size{Width: 90})
+	edit, _ := walk.NewLineEdit(row)
+	edit.SetText(value)
+	edit.SetReadOnly(true)
+	_ = edit.SetMinMaxSize(walk.Size{Width: 200}, walk.Size{Width: 460})
+	btn, _ := walk.NewPushButton(row)
+	btn.SetText(i18n.T("connect.manual.copy"))
+	btn.Clicked().Attach(func() {
+		if clipboard.WriteText(value) != nil {
+			return
+		}
+		btn.SetText(i18n.T("connect.manual.copied"))
+		time.AfterFunc(1500*time.Millisecond, func() {
+			if btn.IsDisposed() {
+				return
+			}
+			btn.Synchronize(func() { btn.SetText(i18n.T("connect.manual.copy")) })
+		})
+	})
+	return edit
+}

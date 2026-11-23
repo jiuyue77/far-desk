@@ -95,8 +95,10 @@ type App struct {
 	audio    *audio.Player
 	listener *transport.TCPListener
 	dataLn   *transport.TCPListener
+	share    *deploy.Share
 
-	// 会话工具条：画质循环、声音开关、文件、断开
+	// 远程会话独立窗口：仅在有会话时显示，主窗口只保留设备列表
+	sessWin              *walk.MainWindow
 	sessBar              *walk.Composite
 	btnQuality           *flatButton
 	btnAudio             *flatButton
@@ -114,8 +116,9 @@ type App struct {
 	connMarked bool
 	sessSynced bool
 
-	detailMu sync.Mutex
-	details  session.Details
+	detailMu  sync.Mutex
+	details   session.Details
+	manualDlg *walk.Dialog // 推送失败兜底对话框（连接成功后自动关闭）
 
 	// 画面保活与质量评估
 	lastFrame atomic.Int64 // UnixNano
@@ -152,6 +155,8 @@ func Run() error {
 	if err := app.initNetwork(); err != nil {
 		return err
 	}
+	// 内网下载服务：自动推送失败时，供目标机浏览器下载带参数的 agent.exe。
+	app.share = deploy.NewShare()
 	if err := app.buildWindow(); err != nil {
 		return err
 	}
@@ -307,47 +312,7 @@ func (a *App) buildWindow() error {
 	}
 	a.bar = bar
 
-	// 会话工具条：连接后可用，画质循环 / 声音开关 / 文件 / 断开。
-	sessBar, err := walk.NewComposite(content)
-	if err != nil {
-		return err
-	}
-	sessHBox := walk.NewHBoxLayout()
-	sessHBox.SetMargins(walk.Margins{HNear: 2, VNear: 2, HFar: 2, VFar: 2})
-	sessHBox.SetSpacing(6)
-	sessHBox.SetAlignment(walk.AlignHNearVNear)
-	sessBar.SetLayout(sessHBox)
-	if err := sessBar.SetMinMaxSize(walk.Size{Height: 34}, walk.Size{Height: 34}); err != nil {
-		return err
-	}
-	a.sessBar = sessBar
-	// 工具条靠右排列，贴近常见远控软件的悬浮控制区。
-	if _, err = walk.NewHSpacer(sessBar); err != nil {
-		return err
-	}
-
-	audioLabel := i18n.T("session.audio.off")
-	if a.audioOn {
-		audioLabel = i18n.T("session.audio.on")
-	}
-	if a.btnQuality, err = newFlatButtonSized(sessBar,
-		i18n.T("session.quality", "mode", i18n.T("settings.quality."+qualityModes[a.qualityIdx])),
-		false, 128, 30, a.cycleQuality); err != nil {
-		return err
-	}
-	if a.btnAudio, err = newFlatButtonSized(sessBar, audioLabel, false, 92, 30, a.toggleAudio); err != nil {
-		return err
-	}
-	if a.btnSessionFiles, err = newFlatButtonSized(sessBar, i18n.T("session.files"),
-		false, 68, 30, a.openFiles); err != nil {
-		return err
-	}
-	if a.btnSessionDisconnect, err = newFlatButtonSized(sessBar, i18n.T("session.disconnect"),
-		false, 68, 30, a.disconnect); err != nil {
-		return err
-	}
-
-	// 主体：可拖动的左右分隔（左侧设备树 + 右侧远程画面）
+	// 主体：设备列表（远程画面与会话工具条在独立的会话窗口里）。
 	body, err := walk.NewComposite(content)
 	if err != nil {
 		return err
@@ -399,46 +364,21 @@ func (a *App) buildWindow() error {
 	if err := grid.SetRange(bar, walk.Rectangle{X: 0, Y: 0, Width: 1, Height: 1}); err != nil {
 		return err
 	}
-	if err := grid.SetRange(sessBar, walk.Rectangle{X: 0, Y: 1, Width: 1, Height: 1}); err != nil {
+	if err := grid.SetRange(body, walk.Rectangle{X: 0, Y: 1, Width: 1, Height: 1}); err != nil {
 		return err
 	}
-	if err := grid.SetRange(body, walk.Rectangle{X: 0, Y: 2, Width: 1, Height: 1}); err != nil {
+	if err := grid.SetRange(footer, walk.Rectangle{X: 0, Y: 2, Width: 1, Height: 1}); err != nil {
 		return err
 	}
-	if err := grid.SetRange(footer, walk.Rectangle{X: 0, Y: 3, Width: 1, Height: 1}); err != nil {
-		return err
-	}
-	// 行 2 吃掉几乎全部富余高度。
-	for row, factor := range []int{1, 1, 1000, 1} {
+	// 行 1 吃掉几乎全部富余高度。
+	for row, factor := range []int{1, 1000, 1} {
 		if err := grid.SetRowStretchFactor(row, factor); err != nil {
 			return err
 		}
 	}
-	hbox := walk.NewHBoxLayout()
-	hbox.SetMargins(walk.Margins{})
-	hbox.SetSpacing(0)
-	body.SetLayout(hbox)
+	body.SetLayout(walk.NewVBoxLayout())
 
-	split, err := walk.NewHSplitter(body)
-	if err != nil {
-		return err
-	}
-	_ = split.SetHandleWidth(6)
-	if err := hbox.SetStretchFactor(split, 1); err != nil {
-		return err
-	}
-
-	// 左侧设备树（可拖动调整宽度，最小 200）
-	left, err := walk.NewComposite(split)
-	if err != nil {
-		return err
-	}
-	if err := left.SetMinMaxSize(walk.Size{Width: 200}, walk.Size{Width: 10000, Height: 10000}); err != nil {
-		return err
-	}
-	left.SetLayout(walk.NewVBoxLayout())
-
-	tv, err := walk.NewTreeView(left)
+	tv, err := walk.NewTreeView(body)
 	if err != nil {
 		return err
 	}
@@ -450,20 +390,6 @@ func (a *App) buildWindow() error {
 	tv.CurrentItemChanged().Attach(func() { a.updateActions() })
 	tv.ItemActivated().Attach(func() { a.connectSelected() })
 
-	// 右侧远程画面
-	rv, err := newRemoteView(split, a)
-	if err != nil {
-		return err
-	}
-	a.remote = rv
-	if sf, ok := split.Layout().(interface {
-		SetStretchFactor(walk.Widget, int) error
-	}); ok {
-		_ = sf.SetStretchFactor(left, 1)
-		_ = sf.SetStretchFactor(rv, 4)
-	}
-	rv.setPlaceholder(i18n.T("viewer.placeholder"))
-
 	a.buildTreeMenu()
 
 	mw.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
@@ -472,8 +398,138 @@ func (a *App) buildWindow() error {
 			a.sess.Disconnect()
 		}
 	})
+	if err := a.buildSessionWindow(); err != nil {
+		return err
+	}
 	content.RequestLayout()
 	return nil
+}
+
+// buildSessionWindow 创建远程会话窗口，启动时隐藏，连接后显示。
+// 主窗口只负责设备列表，画面与操作工具条独立成窗，贴近常见远控软件。
+func (a *App) buildSessionWindow() error {
+	sw, err := walk.NewMainWindow()
+	if err != nil {
+		return err
+	}
+	a.sessWin = sw
+	if a.icon != nil {
+		_ = sw.SetIcon(a.icon)
+	}
+	sw.SetTitle(i18n.T("session.window"))
+	sw.SetSize(walk.Size{Width: 1280, Height: 800})
+	// 两行网格：工具条固定高度 / 画面吃掉全部富余空间。
+	grid := walk.NewGridLayout()
+	grid.SetMargins(walk.Margins{})
+	grid.SetSpacing(0)
+	sw.SetLayout(grid)
+	sw.StatusBar().SetVisible(false)
+
+	// 会话工具条：画质循环 / 声音开关 / 文件 / 断开，靠右排列。
+	sessBar, err := walk.NewComposite(sw)
+	if err != nil {
+		return err
+	}
+	sessHBox := walk.NewHBoxLayout()
+	sessHBox.SetMargins(walk.Margins{HNear: 2, VNear: 2, HFar: 2, VFar: 2})
+	sessHBox.SetSpacing(6)
+	sessHBox.SetAlignment(walk.AlignHNearVNear)
+	sessBar.SetLayout(sessHBox)
+	if err := sessBar.SetMinMaxSize(walk.Size{Height: 34}, walk.Size{Height: 34}); err != nil {
+		return err
+	}
+	a.sessBar = sessBar
+	if _, err = walk.NewHSpacer(sessBar); err != nil {
+		return err
+	}
+
+	audioLabel := i18n.T("session.audio.off")
+	if a.audioOn {
+		audioLabel = i18n.T("session.audio.on")
+	}
+	if a.btnQuality, err = newFlatButtonSized(sessBar,
+		i18n.T("session.quality", "mode", i18n.T("settings.quality."+qualityModes[a.qualityIdx])),
+		false, 128, 30, a.cycleQuality); err != nil {
+		return err
+	}
+	if a.btnAudio, err = newFlatButtonSized(sessBar, audioLabel, false, 92, 30, a.toggleAudio); err != nil {
+		return err
+	}
+	if a.btnSessionFiles, err = newFlatButtonSized(sessBar, i18n.T("session.files"),
+		false, 68, 30, a.openFiles); err != nil {
+		return err
+	}
+	if a.btnSessionDisconnect, err = newFlatButtonSized(sessBar, i18n.T("session.disconnect"),
+		false, 68, 30, a.disconnect); err != nil {
+		return err
+	}
+
+	rv, err := newRemoteView(sw, a)
+	if err != nil {
+		return err
+	}
+	a.remote = rv
+	rv.setPlaceholder(i18n.T("viewer.placeholder"))
+	if err := grid.SetRange(sessBar, walk.Rectangle{X: 0, Y: 0, Width: 1, Height: 1}); err != nil {
+		return err
+	}
+	if err := grid.SetRange(rv, walk.Rectangle{X: 0, Y: 1, Width: 1, Height: 1}); err != nil {
+		return err
+	}
+	if err := grid.SetRowStretchFactor(0, 1); err != nil {
+		return err
+	}
+	if err := grid.SetRowStretchFactor(1, 1000); err != nil {
+		return err
+	}
+
+	// 关闭会话窗口即断开连接；阻止销毁窗口，下次连接复用。
+	sw.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
+		if a.closing.Load() {
+			return
+		}
+		*canceled = true
+		a.disconnect()
+	})
+	return nil
+}
+
+// sessionTitle 会话窗口标题：优先设备名，其次 IP。
+func (a *App) sessionTitle() string {
+	a.connMu.Lock()
+	dev := a.curDev
+	a.connMu.Unlock()
+	name := dev.Name
+	if name == "" {
+		name = dev.IP
+	}
+	if name == "" {
+		return i18n.T("session.window")
+	}
+	return i18n.T("session.windowTitle", "name", name)
+}
+
+// showSessionWindow 显示并前置会话窗口。
+func (a *App) showSessionWindow() {
+	if a.sessWin == nil {
+		return
+	}
+	a.sessWin.SetTitle(a.sessionTitle())
+	a.sessWin.SetVisible(true)
+	if win.IsIconic(a.sessWin.Handle()) {
+		win.ShowWindow(a.sessWin.Handle(), win.SW_RESTORE)
+	}
+	win.SetForegroundWindow(a.sessWin.Handle())
+	if a.remote != nil {
+		_ = a.remote.SetFocus()
+	}
+}
+
+// hideSessionWindow 隐藏会话窗口（断开后主窗口仍保留）。
+func (a *App) hideSessionWindow() {
+	if a.sessWin != nil {
+		a.sessWin.SetVisible(false)
+	}
 }
 
 // bindText 记录界面文字与 i18n key 的绑定，供 retranslate 使用。
@@ -588,11 +644,20 @@ func (a *App) retranslate() {
 	if a.mw != nil {
 		a.mw.SetTitle(i18n.T("app.title"))
 	}
+	if a.sessWin != nil {
+		a.sessWin.SetTitle(a.sessionTitle())
+	}
 	for _, b := range a.texts {
 		b.set(i18n.T(b.key))
 	}
 	for _, b := range a.tbButtons {
 		b.btn.SetText(i18n.T(b.key))
+	}
+	if a.btnSessionFiles != nil {
+		a.btnSessionFiles.SetText(i18n.T("session.files"))
+	}
+	if a.btnSessionDisconnect != nil {
+		a.btnSessionDisconnect.SetText(i18n.T("session.disconnect"))
 	}
 	if a.tree != nil {
 		a.tree.resetText()
@@ -823,6 +888,9 @@ func (a *App) shutdown() {
 	if a.dataLn != nil {
 		_ = a.dataLn.Close()
 	}
+	if a.share != nil {
+		a.share.Close()
+	}
 	devmgr.CloseICMP()
 }
 
@@ -1022,6 +1090,8 @@ func (a *App) markConnected() {
 	a.ui(func() {
 		a.refreshTree()
 		a.updateActions()
+		a.showSessionWindow()
+		a.closeManualDialog()
 	})
 }
 
@@ -1067,6 +1137,10 @@ func (a *App) onSessionEnd(d session.Details, err error) {
 	}
 	_ = history.Append(rec, 500)
 
+	// 异常断开且已保存密码时自动重连，最多两次；用户主动断开不重连。
+	retry := !userEnded && !a.closing.Load() && err != nil && pass != "" && dev.ID != "" &&
+		!a.sess.IsActive() && a.reconnect.Load() < 2
+
 	a.ui(func() {
 		a.setStatus(i18n.T("status.sessionEnd", "reason", reason))
 		a.info.SetText("")
@@ -1075,15 +1149,20 @@ func (a *App) onSessionEnd(d session.Details, err error) {
 		}
 		if a.remote != nil {
 			a.remote.reset()
-			a.remote.setPlaceholder(a.placeholderText())
+			if retry {
+				a.remote.setPlaceholder(i18n.T("status.connecting", "ip", dev.IP))
+			} else {
+				a.remote.setPlaceholder(a.placeholderText())
+			}
+		}
+		if !retry {
+			a.hideSessionWindow()
 		}
 		a.refreshTree()
 		a.updateActions()
 	})
 
-	// 异常断开且已保存密码时自动重连，最多两次；用户主动断开不重连。
-	if !userEnded && !a.closing.Load() && err != nil && pass != "" && dev.ID != "" &&
-		!a.sess.IsActive() && a.reconnect.Load() < 2 {
+	if retry {
 		attempt := a.reconnect.Add(1)
 		a.ui(func() {
 			a.setStatus(i18n.T("status.reconnecting", "sec", "3", "n", fmt.Sprint(attempt)))
@@ -1188,25 +1267,71 @@ func (a *App) startConnect(dev devmgr.Device, user, pass string) {
 	if a.remote != nil {
 		a.remote.setPlaceholder(a.placeholderText())
 	}
+	a.showSessionWindow()
 	a.updateActions()
 
+	localIP := deploy.LocalIPFor(dev.IP)
+	if localIP == "" {
+		localIP = deploy.LocalIPv4()
+	}
+	viewerAddr := net.JoinHostPort(localIP, fmt.Sprint(a.settings.ListenPort))
+	if a.share != nil {
+		a.share.SetSession(viewerAddr, sessPass, a.settings.FPS, a.settings.EffectiveQuality())
+	}
+
 	opts := deploy.Options{
+		LocalIP:  localIP,
 		Port:     a.settings.ListenPort,
 		Password: sessPass,
 		FPS:      a.settings.FPS,
 		Quality:  a.settings.EffectiveQuality(),
 		AgentDir: agentDir,
 	}
-	localIP := deploy.LocalIPFor(dev.IP)
-	viewerAddr := net.JoinHostPort(localIP, fmt.Sprint(a.settings.ListenPort))
 
 	go func() {
 		manual := false
-		res, err := deploy.Push(deploy.Target{IP: dev.IP, User: user, Password: pass}, opts)
-		if err != nil {
+		var res deploy.Result
+		var pushErr error
+		for attempt := 0; ; attempt++ {
+			res, pushErr = deploy.Push(deploy.Target{IP: dev.IP, User: user, Password: pass}, opts)
+			if pushErr == nil {
+				break
+			}
+			// 凭据/账户策略问题先让用户改凭据重试，不要直接掉到“手动运行 agent”。
+			var ae *deploy.AuthError
+			if !errors.As(pushErr, &ae) || (ae.Code != 1326 && ae.Code != 1327) ||
+				attempt >= 2 || a.closing.Load() {
+				break
+			}
+			var u, p string
+			var ok bool
+			a.mw.Synchronize(func() {
+				walk.MsgBox(a.mw, i18n.T("connect.credentials.title", "ip", dev.IP),
+					pushErr.Error(), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+				u, p, ok = showCredentials(a.mw, dev.IP, user)
+			})
+			if !ok {
+				break
+			}
+			user, pass = u, p
+			a.connMu.Lock()
+			a.curUser = user
+			a.curPass = pass
+			a.connMu.Unlock()
+			if dev.SaveCredential {
+				saved := dev
+				saved.AdminUser = user
+				if serr := a.devices.UpdateDevice(saved, pass, true); serr != nil {
+					log.Printf("保存目标机凭据失败: %v", serr)
+				} else {
+					a.ui(func() { a.refreshTree() })
+				}
+			}
+		}
+		if pushErr != nil {
 			manual = true
 			a.ui(func() {
-				a.showManual(dev, viewerAddr, sessPass, err)
+				a.showManual(dev, viewerAddr, sessPass, pushErr)
 			})
 		} else {
 			a.connMu.Lock()
@@ -1250,17 +1375,34 @@ func (a *App) startConnect(dev devmgr.Device, user, pass string) {
 	}()
 }
 
-// showManual 自动推送失败时给出人工运行 agent 的命令，并继续等待回连。
+// showManual 自动推送失败时的兜底：优先给出内网下载地址（agent.exe 已内置
+// 本次会话参数，目标机双击即自动连接），同时保留可复制的手动运行命令。
 func (a *App) showManual(dev devmgr.Device, viewerAddr, sessPass string, cause error) {
-	agentExe := "fardesk-agent-amd64.exe"
-	if list, err := deploy.FindAgents(""); err == nil && len(list) > 0 {
-		// 内嵌 agent 会释放到本地缓存，直接给出可拷贝的完整路径。
-		agentExe = `"` + list[0] + `"`
+	cmd := fmt.Sprintf("agent.exe -c %s -pass %s -fps %d -quality %d -mode tcp",
+		viewerAddr, sessPass, a.settings.FPS, a.settings.EffectiveQuality())
+
+	url := ""
+	if a.share != nil {
+		if _, err := a.share.Ensure(); err == nil {
+			ip := deploy.LocalIPFor(dev.IP)
+			if ip == "" {
+				ip = deploy.LocalIPv4()
+			}
+			if ip != "" {
+				url = a.share.URL(ip)
+			}
+		}
 	}
-	cmd := fmt.Sprintf("%s -install -c %s -pass %s -fps %d -quality %d -mode tcp",
-		agentExe, viewerAddr, sessPass, a.settings.FPS, a.settings.EffectiveQuality())
-	text := i18n.T("connect.manual.text", "err", cause.Error(), "cmd", cmd)
-	walk.MsgBox(a.mw, i18n.T("connect.manual.title"), text, walk.MsgBoxIconWarning|walk.MsgBoxOK)
+	if url == "" {
+		text := i18n.T("connect.manual.text", "err", cause.Error(), "cmd", cmd)
+		walk.MsgBox(a.mw, i18n.T("connect.manual.title"), text, walk.MsgBoxIconWarning|walk.MsgBoxOK)
+	} else {
+		var owner walk.Form = a.mw
+		if a.sessWin != nil && a.sessWin.Visible() {
+			owner = a.sessWin
+		}
+		showManualDialog(a, owner, cause.Error(), url, cmd)
+	}
 	a.setStatus(i18n.T("status.waitingAgentManual", "ip", dev.IP))
 }
 
@@ -1275,6 +1417,7 @@ func (a *App) disconnect() {
 		a.connMu.Unlock()
 	}
 	a.sess.Disconnect()
+	a.hideSessionWindow()
 	a.updateActions()
 }
 
@@ -1468,7 +1611,12 @@ func (a *App) openFiles() {
 			name = dev.Name
 		}
 	}
-	showFiles(a.mw, a.sess, a.files, name, a.settings.FPS)
+	// 文件面板挂在会话窗口上，避免被远程画面窗口遮挡。
+	var owner walk.Form = a.mw
+	if a.sessWin != nil && a.sessWin.Visible() {
+		owner = a.sessWin
+	}
+	showFiles(owner, a.sess, a.files, name, a.settings.FPS)
 }
 
 func (a *App) openDetails() {

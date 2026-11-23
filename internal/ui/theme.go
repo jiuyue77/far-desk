@@ -125,6 +125,9 @@ func (a *App) applyTheme(mode string) {
 		return
 	}
 	themeAll(a.mw, p)
+	if a.sessWin != nil {
+		themeAll(a.sessWin, p)
+	}
 	if a.remote != nil {
 		a.remote.Invalidate()
 	}

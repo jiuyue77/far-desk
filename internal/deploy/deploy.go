@@ -110,10 +110,10 @@ func Push(t Target, opt Options) (Result, error) {
 	res := Result{Agents: agents}
 
 	if err := connectSMB(ip, t.User, t.Password); err != nil {
-		// 认证/权限类失败多半是目标机策略未放开（远程 UAC 令牌过滤、空密码网络登录）。
-		// 这里自动修复后重试一次，避免用户「连一次手工处理一次」。
+		// 只有「认证已通过但无权限」才值得自动修策略：修策略本身也要走 SMB/SCM。
+		// 密码错误或空密码被策略禁止时，远程连修复命令都发不出去，直接给出可照做的提示。
 		ae, ok := err.(*AuthError)
-		if !ok || (ae.Code != 5 && ae.Code != 86 && ae.Code != 1326) {
+		if !ok || (ae.Code != 5 && ae.Code != 86) {
 			return Result{}, err
 		}
 		notes, perr := Prepare(ip, t.User, t.Password)
@@ -297,10 +297,21 @@ type AuthError struct {
 func (e *AuthError) Error() string {
 	base := fmt.Sprintf("SMB 连接失败（%s）: %s", e.IP, strings.TrimSuffix(errnoText(e.Code), "."))
 	switch e.Code {
-	case 86, 1326, 1327: // 密码错误 / 登录失败 / 密码过期
+	case 1327: // 账户限制：空密码禁止网络登录 / 账户禁用 / 登录时段限制
 		if e.EmptyPwd {
-			return base + "。目标机不允许空密码网络登录：请为账户设置密码，或在目标机把「账户: 限制本地账户的空密码仅允许控制台登录」设为已禁用并重启。"
+			return base + "。目标机禁止空密码账户进行网络登录（Windows 安全策略 LimitBlankPasswordUse=1），" +
+				"这个限制在目标机服务端，主控端无法远程绕过。\n" +
+				"如果坚持使用空密码，请把主控端的 far-desk\\tools\\enable-target-deploy.bat 拷贝到目标机，" +
+				"右键以管理员身份运行一次；也可手动执行：\n" +
+				`reg add "HKLM\SYSTEM\CurrentControlSet\Control\Lsa" /v LimitBlankPasswordUse /t REG_DWORD /d 0 /f` + "\n" +
+				`reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v LocalAccountTokenFilterPolicy /t REG_DWORD /d 1 /f` + "\n" +
+				"之后直接点「连接」即可全自动推送，不再需要任何目标机操作。"
 		}
+		return base + "。目标机账户被限制登录（密码过期 / 账户禁用 / 登录时段限制），请检查该账号或改用其他管理员账号。"
+	case 1326: // 账号或密码错误
+		return base + "。目标机账号或密码不正确：请在设备属性里改成目标机真实的管理员账号（例如内置 Administrator）。" +
+			"如果该账号是空密码，目标机还需要允许空密码网络登录（见 1327 的处理说明）。"
+	case 86: // 密码错误
 		return base + "。请确认账号密码；本地账户建议写成 计算机名\\用户名。"
 	case 5: // 认证通过但无权限：多为远程 UAC 过滤或账号不在管理员组
 		return base + "。账号已通过认证但无管理共享权限：请确认该账号属于管理员组，并在目标机执行 reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\" /v LocalAccountTokenFilterPolicy /t REG_DWORD /d 1 /f 以允许远程管理共享访问。"

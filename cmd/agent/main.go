@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"fardesk/internal/adapt"
+	"fardesk/internal/agentcfg"
 	"fardesk/internal/audio"
 	"fardesk/internal/capture"
 	"fardesk/internal/clipboard"
@@ -105,7 +107,12 @@ func (s *agentStats) sample() (fps, kbps, encodeMS, captureMS, tilesAvg float64)
 }
 
 func main() {
+	// 由受控端界面拉起的子进程会把日志同时写到 stderr（管道），界面实时显示。
+	origStderr := os.Stderr
 	initLog()
+	if os.Getenv("FARDESK_UI_STREAM") == "1" {
+		log.SetOutput(io.MultiWriter(origStderr, log.Writer()))
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("agent panic: %v\n%s", r, debug.Stack())
@@ -130,8 +137,22 @@ func main() {
 		keyFile   = flag.String("key", "", "连接密码文件（由主控端下发，读取后立即删除）")
 		install   = flag.Bool("install", false, "安装为登录自启动（复制到用户目录并写入启动项）")
 		uninstall = flag.Bool("uninstall", false, "移除登录自启动")
+		ui        = flag.Bool("ui", false, "显示受控端界面")
+		headless  = flag.Bool("headless", false, "无界面运行（由界面或主控端拉起）")
 	)
 	flag.Parse()
+
+	// 双击下载到的 agent.exe（无命令行参数）或显式 -ui 时显示受控端界面；
+	// 主控端推送/服务启动都带参数，仍按无界面模式运行。
+	if *ui || (len(os.Args) == 1 && !*headless) {
+		cfg, ok := agentcfg.FromSelf()
+		if *pass != "" && *server != "127.0.0.1:48731" {
+			cfg = agentcfg.Config{Server: *server, Password: *pass, FPS: *fps, Quality: *quality}
+			ok = true
+		}
+		runAgentUI(cfg, ok)
+		return
+	}
 
 	if *pass == "" {
 		*pass = os.Getenv("FARDESK_PASS")
