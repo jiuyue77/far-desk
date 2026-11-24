@@ -418,8 +418,14 @@ func (c *udpConn) readLoop() {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				continue
 			}
-			c.closeWithErr(err)
-			return
+			if errors.Is(err, net.ErrClosed) {
+				c.closeWithErr(err)
+				return
+			}
+			// Windows 会把上一次发送触发的 ICMP 不可达（如 WSAECONNRESET、
+			// WSAEADDRNOTAVAIL）报告到下一次读取，这类瞬时错误不应断开连接。
+			time.Sleep(20 * time.Millisecond)
+			continue
 		}
 		if !from.IP.Equal(c.remote.IP) || from.Port != c.remote.Port {
 			continue
@@ -643,7 +649,12 @@ func (l *UDPListener) readLoop() {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				continue
 			}
-			return
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			// 同上：ICMP 不可达等瞬时错误不能让监听循环退出，否则 UDP 将永久不可用。
+			time.Sleep(20 * time.Millisecond)
+			continue
 		}
 		p, ok := parseUDPPacket(buf[:n])
 		if !ok {
@@ -783,8 +794,13 @@ func DialUDP(addr, password string, timeout time.Duration) (proto.FrameConn, err
 			if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
 				continue
 			}
-			_ = socket.Close()
-			return nil, rerr
+			if errors.Is(rerr, net.ErrClosed) {
+				_ = socket.Close()
+				return nil, rerr
+			}
+			// 首包发出后可能收到 ICMP 不可达（主控端尚未监听），
+			// 这类瞬时读取错误不应中断拨号，继续重发 SYN 直到超时。
+			continue
 		}
 		if !from.IP.Equal(raddr.IP) || from.Port != raddr.Port {
 			continue

@@ -41,7 +41,7 @@ import (
 )
 
 // Version 主控端版本
-const Version = "0.8.2"
+const Version = "0.8.3"
 
 // tbButton 按钮条中的按钮与其对应菜单动作。
 type tbButton struct {
@@ -183,6 +183,7 @@ func Run() error {
 	app.buildChrome()
 	app.applyTheme(settings.Theme)
 	app.updateActions()
+
 	app.mw.Run()
 	app.shutdown()
 	return nil
@@ -467,6 +468,14 @@ func (a *App) buildSessionWindow() error {
 	// 视频容器：画面铺满，悬浮工具条作为其子控件手动定位（拖动/隐藏）。
 	video, err := walk.NewComposite(sw)
 	if err != nil {
+		return err
+	}
+	// 这里必须给 video 一个布局：Walk 在构建父级布局项时，会把「没有布局的
+	// Composite」当成 nil 布局项塞进 children，随后后台排版线程解引用 nil
+	// （layout.minSizeEffective）导致进程直接退出——点击连接、会话窗首次显示时必现。
+	// 空网格布局不含任何单元格，不会改动画面和悬浮工具条，二者仍由
+	// layoutSessionVideo 手动定位。
+	if err := video.SetLayout(walk.NewGridLayout()); err != nil {
 		return err
 	}
 	a.sessVideo = video

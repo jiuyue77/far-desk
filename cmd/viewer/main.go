@@ -11,6 +11,7 @@ import (
 	"runtime/debug"
 
 	"github.com/lxn/walk"
+	"golang.org/x/sys/windows"
 
 	"fardesk/internal/ui"
 )
@@ -40,6 +41,11 @@ func initLog() {
 	log.SetOutput(f)
 	log.SetFlags(log.LstdFlags)
 	os.Stderr = f
+	// 运行时 panic 直接写系统标准错误句柄，不经过 os.Stderr；
+	// GUI 子系统下该句柄通常无效，一并重定向后才能留下崩溃栈。
+	if err := windows.SetStdHandle(windows.STD_ERROR_HANDLE, windows.Handle(f.Fd())); err != nil {
+		log.Printf("重定向标准错误失败: %v", err)
+	}
 }
 
 func main() {
