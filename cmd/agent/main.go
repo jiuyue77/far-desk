@@ -34,7 +34,7 @@ import (
 	"fardesk/internal/transport"
 )
 
-const agentVersion = "0.8.4"
+const agentVersion = "0.8.5"
 
 // 当前推流画面尺寸（可能已按主控端要求缩放），输入与光标坐标都以此为基准。
 var (
@@ -341,6 +341,61 @@ func main() {
 		readCtrl(conn, done, clipW, dataAddr, fpsCh, qualityCh, audioCh, resizeCh)
 	}()
 
+	// 光标位置独立上报：16ms（约 60Hz）采样、变化即发，不经过采集/编码主循环。
+	// 之前放在主循环里，一次大帧的编码+写入会把光标更新整体推迟，
+	// 主控端看到的目标机指针就会明显滞后。
+	cursorDone := make(chan struct{})
+	defer close(cursorDone)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("光标上报 panic: %v\n%s", r, debug.Stack())
+			}
+		}()
+		tk := time.NewTicker(16 * time.Millisecond)
+		defer tk.Stop()
+		lx, ly, lv := -1, -1, false
+		for {
+			select {
+			case <-cursorDone:
+				return
+			case <-tk.C:
+			}
+			x, y, visible := capture.Cursor()
+			if x == lx && y == ly && visible == lv {
+				continue
+			}
+			lx, ly, lv = x, y, visible
+			// 推流画面被缩放时，把光标位置换算到缩放后的图像坐标。
+			if sw, sh := streamSize(); sw > 0 && sh > 0 {
+				if nw, nh := capture.ScreenSize(); nw > 0 && nh > 0 && (sw != nw || sh != nh) {
+					x = x * sw / nw
+					y = y * sh / nh
+				}
+			}
+			if x < 0 {
+				x = 0
+			}
+			if y < 0 {
+				y = 0
+			}
+			payload := make([]byte, 5)
+			binary.BigEndian.PutUint16(payload[0:2], uint16(x))
+			binary.BigEndian.PutUint16(payload[2:4], uint16(y))
+			if visible {
+				payload[4] = 1
+			}
+			if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanCursor, Type: proto.CursorPos, Payload: payload}); err != nil {
+				log.Printf("发送光标失败: %v", err)
+				select {
+				case done <- err:
+				default:
+				}
+				return
+			}
+		}
+	}()
+
 	// 声音环回采集只在主控端请求时开启，每次会话结束时释放设备。
 	var audioCap *audio.Capture
 	stopAudio := func() {
@@ -396,8 +451,6 @@ func main() {
 	defer statsTicker.Stop()
 	clipTicker := time.NewTicker(500 * time.Millisecond)
 	defer clipTicker.Stop()
-	cursorTicker := time.NewTicker(50 * time.Millisecond)
-	defer cursorTicker.Stop()
 	lockTicker := time.NewTicker(5 * time.Second)
 	defer lockTicker.Stop()
 
@@ -408,8 +461,6 @@ func main() {
 	var fpsLogged bool
 	log.Printf("开始采集推流（目标 %d fps，质量 %d）", curFPS, adaptCtl.Quality())
 	var tickCount int
-	var lastCX, lastCY = -1, -1
-	var lastCVisible bool
 	// 输出分辨率上限，0,0 表示原始分辨率；实际按原始比例等比缩放，不放大。
 	var targetW, targetH int
 	var scaled *image.RGBA
@@ -453,7 +504,6 @@ func main() {
 		case rs := <-resizeCh:
 			targetW, targetH = rs[0], rs[1]
 			forceFull = true
-			lastCX, lastCY = -1, -1
 			if targetW <= 0 || targetH <= 0 {
 				targetW, targetH = 0, 0
 				log.Printf("输出分辨率恢复为原始分辨率")
@@ -567,36 +617,6 @@ func main() {
 			// 锁屏/安全桌面下 DXGI 取不到画面，切 GDI 采集 Winlogon 桌面。
 			name := inputDesktopName()
 			cap.SetLocked(name != "" && name != "Default")
-
-		case <-cursorTicker.C:
-			x, y, visible := capture.Cursor()
-			if x == lastCX && y == lastCY && visible == lastCVisible {
-				continue
-			}
-			lastCX, lastCY, lastCVisible = x, y, visible
-			// 推流画面被缩放时，把光标位置换算到缩放后的图像坐标。
-			if sw, sh := streamSize(); sw > 0 && sh > 0 {
-				if nw, nh := capture.ScreenSize(); nw > 0 && nh > 0 && (sw != nw || sh != nh) {
-					x = x * sw / nw
-					y = y * sh / nh
-				}
-			}
-			if x < 0 {
-				x = 0
-			}
-			if y < 0 {
-				y = 0
-			}
-			payload := make([]byte, 5)
-			binary.BigEndian.PutUint16(payload[0:2], uint16(x))
-			binary.BigEndian.PutUint16(payload[2:4], uint16(y))
-			if visible {
-				payload[4] = 1
-			}
-			if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanCursor, Type: proto.CursorPos, Payload: payload}); err != nil {
-				log.Printf("发送光标失败: %v", err)
-				return
-			}
 		}
 	}
 }

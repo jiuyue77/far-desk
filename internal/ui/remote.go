@@ -27,7 +27,13 @@ type remoteView struct {
 	visible     bool
 	placeholder string
 
-	lastMove time.Time
+	lastMove    time.Time // 上次上报受控端的时间
+	lastPredict time.Time // 上次本地预测光标的时间
+	lastPaint   time.Time // 上次因预测触发重绘的时间
+	pendingX    int
+	pendingY    int
+	pending     bool
+	flushTimer  *time.Timer
 }
 
 func newRemoteView(parent walk.Container, app *App) (*remoteView, error) {
@@ -105,8 +111,14 @@ func (rv *remoteView) setImage(img *image.RGBA) {
 }
 
 // setCursor 更新远程光标位置与可见性（会话协程调用）。
+// 本地刚移动过鼠标时忽略远端回传：那条消息携带的是 RTT 之前的位置，
+// 以本地预测为准，否则箭头会被旧位置拉回去，产生「慢半拍」的观感。
 func (rv *remoteView) setCursor(x, y int, visible bool) {
 	rv.mu.Lock()
+	if time.Since(rv.lastPredict) < 500*time.Millisecond {
+		rv.mu.Unlock()
+		return
+	}
 	if rv.cx == x && rv.cy == y && rv.visible == visible {
 		rv.mu.Unlock()
 		return
@@ -132,6 +144,7 @@ func (rv *remoteView) reset() {
 	rv.mu.Lock()
 	rv.img = nil
 	rv.visible = false
+	rv.lastPredict = time.Time{}
 	rv.mu.Unlock()
 	rv.Invalidate()
 }
@@ -143,18 +156,57 @@ func (rv *remoteView) toImage(x, y int) (int, int, bool) {
 	return g.ClientToImage(x, y)
 }
 
+// onMove 处理鼠标移动：本地先按当前位置预测绘制光标（不等受控端回传），
+// 再以 4ms 节流上报。节流窗口内的最后一个位置会定时补发，
+// 否则快速甩动后受控端指针会停在旧位置，点击前的画面显得「跟不上」。
 func (rv *remoteView) onMove(x, y int) {
 	if !rv.app.sess.IsActive() {
 		return
 	}
-	now := time.Now()
-	if now.Sub(rv.lastMove) < 8*time.Millisecond {
+	mx, my, ok := rv.toImage(x, y)
+	if !ok {
 		return
 	}
-	rv.lastMove = now
-	if mx, my, ok := rv.toImage(x, y); ok {
+	now := time.Now()
+	rv.mu.Lock()
+	rv.cx, rv.cy, rv.visible = mx, my, true
+	rv.lastPredict = now
+	paint := now.Sub(rv.lastPaint) >= 10*time.Millisecond
+	if paint {
+		rv.lastPaint = now
+	}
+	send := now.Sub(rv.lastMove) >= 4*time.Millisecond
+	if send {
+		rv.lastMove = now
+		rv.pending = false
+	} else {
+		rv.pendingX, rv.pendingY, rv.pending = mx, my, true
+		if rv.flushTimer == nil {
+			rv.flushTimer = time.AfterFunc(4*time.Millisecond, rv.flushPending)
+		}
+	}
+	rv.mu.Unlock()
+	if paint {
+		rv.Invalidate()
+	}
+	if send {
 		rv.app.sendMouseMove(mx, my)
 	}
+}
+
+// flushPending 补发节流窗口内最后一个鼠标位置。
+func (rv *remoteView) flushPending() {
+	rv.mu.Lock()
+	rv.flushTimer = nil
+	if !rv.pending {
+		rv.mu.Unlock()
+		return
+	}
+	x, y := rv.pendingX, rv.pendingY
+	rv.pending = false
+	rv.lastMove = time.Now()
+	rv.mu.Unlock()
+	rv.app.sendMouseMove(x, y)
 }
 
 func (rv *remoteView) onButton(x, y int, button walk.MouseButton, down bool) {

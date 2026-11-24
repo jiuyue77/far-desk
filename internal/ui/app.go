@@ -41,7 +41,7 @@ import (
 )
 
 // Version 主控端版本
-const Version = "0.8.4"
+const Version = "0.8.5"
 
 // tbButton 按钮条中的按钮与其对应菜单动作。
 type tbButton struct {
