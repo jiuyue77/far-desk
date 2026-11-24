@@ -50,15 +50,13 @@ func (m *historyModel) set(rows []history.Record) {
 
 // showHistory 显示本机连接历史。
 func showHistory(owner walk.Form) {
-	dlg, err := walk.NewDialog(owner)
-	if err != nil {
+	dlg, vb := newDialogScaffoldResizable(owner, i18n.T("history.title"), 900, 520)
+	if dlg == nil {
 		return
 	}
-	dlg.SetTitle(i18n.T("history.title"))
-	dlg.SetSize(walk.Size{Width: 900, Height: 520})
-	dlg.SetLayout(walk.NewVBoxLayout())
+	card := sectionCard(dlg, i18n.T("history.title"))
 
-	tv, err := walk.NewTableView(dlg)
+	tv, err := walk.NewTableView(card)
 	if err != nil {
 		dlg.Dispose()
 		return
@@ -85,8 +83,14 @@ func showHistory(owner walk.Form) {
 	model := &historyModel{}
 	tv.SetModel(model)
 	tv.SetCellStyler(&themeStyler{tv: tv})
+	// 卡片独占多余高度，让表格随窗口拉伸（底栏已固定高度）。
+	_ = vb.SetStretchFactor(card, 1000)
+	if cvb, ok := card.Layout().(*walk.BoxLayout); ok {
+		_ = cvb.SetStretchFactor(tv, 1)
+	}
 
 	status, _ := walk.NewLabel(dlg)
+	status.SetName("dim")
 
 	load := func() {
 		records, err := history.Load(500)
@@ -104,16 +108,13 @@ func showHistory(owner walk.Form) {
 	load()
 
 	btnRow, _ := walk.NewComposite(dlg)
-	btnRow.SetLayout(walk.NewHBoxLayout())
-	clearBtn, _ := walk.NewPushButton(btnRow)
-	clearBtn.SetText(i18n.T("history.clear"))
-	_, _ = walk.NewHSpacer(btnRow)
-	closeBtn, _ := walk.NewPushButton(btnRow)
-	closeBtn.SetText(i18n.T("common.close"))
-	dlg.SetDefaultButton(closeBtn)
-	dlg.SetCancelButton(closeBtn)
-
-	clearBtn.Clicked().Attach(func() {
+	hb := walk.NewHBoxLayout()
+	hb.SetMargins(walk.Margins{})
+	hb.SetSpacing(10)
+	btnRow.SetLayout(hb)
+	// 底栏高度固定，避免窗口拉高时自绘按钮被拉伸。
+	_ = btnRow.SetMinMaxSize(walk.Size{}, walk.Size{Height: 36})
+	_, _ = newFlatButtonSized(btnRow, i18n.T("history.clear"), false, 96, 32, func() {
 		if walk.MsgBox(dlg, i18n.T("history.clear"),
 			i18n.T("history.clear.confirm"),
 			walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) != walk.DlgCmdYes {
@@ -125,7 +126,9 @@ func showHistory(owner walk.Form) {
 		}
 		load()
 	})
-	closeBtn.Clicked().Attach(func() { dlg.Cancel() })
+	_, _ = walk.NewHSpacer(btnRow)
+	_, _ = newFlatButtonSized(btnRow, i18n.T("common.close"), false, 96, 36, func() { dlg.Cancel() })
+	bindDialogKeys(dlg, func() { dlg.Cancel() }, func() { dlg.Cancel() })
 
 	themeAll(dlg, activePalette)
 	dlg.Run()

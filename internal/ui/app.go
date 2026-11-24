@@ -41,7 +41,7 @@ import (
 )
 
 // Version 主控端版本
-const Version = "0.8.5"
+const Version = "0.8.6"
 
 // tbButton 按钮条中的按钮与其对应菜单动作。
 type tbButton struct {
@@ -62,14 +62,15 @@ type App struct {
 	bar  *walk.Composite
 	icon *walk.Icon
 
-	settings store.Settings
-	devices  *devmgr.Manager
-	tree     *deviceTree
-	treeView *walk.TreeView
-	remote   *remoteView
-	status   *walk.Label
-	info     *walk.LinkLabel
-	quality  *walk.Label
+	settings  store.Settings
+	devices   *devmgr.Manager
+	tree      *deviceTree
+	treeView  *walk.TreeView
+	emptyHint *walk.Label
+	remote    *remoteView
+	status    *walk.Label
+	info      *walk.LinkLabel
+	quality   *walk.Label
 
 	actAddDevice   *walk.Action
 	actAddGroup    *walk.Action
@@ -428,6 +429,15 @@ func (a *App) buildWindow() error {
 	}
 	tv.CurrentItemChanged().Attach(func() { a.updateActions() })
 	tv.ItemActivated().Attach(func() { a.connectSelected() })
+
+	if hint, err := walk.NewLabel(body); err == nil {
+		a.emptyHint = hint
+		hint.SetName("dim")
+		_ = hint.SetText(i18n.T("device.empty"))
+		_ = hint.SetTextAlignment(walk.AlignCenter)
+		hint.SetVisible(false)
+		a.bindText("device.empty", func(s string) { _ = hint.SetText(s) })
+	}
 
 	a.buildTreeMenu()
 
@@ -1260,7 +1270,11 @@ func (a *App) refreshTree() {
 			selGroup = n.group.ID
 		}
 	}
-	a.tree.Refresh(a.devices.Snapshot())
+	lib := a.devices.Snapshot()
+	a.tree.Refresh(lib)
+	if a.emptyHint != nil {
+		a.emptyHint.SetVisible(len(lib.Devices) == 0)
+	}
 	if a.treeView != nil {
 		_ = a.treeView.SetExpanded(a.tree.root, true)
 		if selID != "" {

@@ -98,6 +98,7 @@
   "device.field.note": "备注",
   "device.field.saveCredential": "保存密码",
   "device.name.auto": "留空则使用 IP",
+  "device.empty": "暂无设备 · 点击「添加设备」创建第一个连接",
   "device.err.ip": "IP 地址不能为空",
   "device.delete.title": "删除设备",
   "device.delete.confirm": "确定删除设备「{name}」？",

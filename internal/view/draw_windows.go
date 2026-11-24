@@ -62,10 +62,12 @@ func (g Geom) DrawCursor(hdc windows.Handle, x, y int, visible bool) {
 }
 
 const (
-	dtCenter     = 0x0001
-	dtVCenter    = 0x0004
-	dtSingleLine = 0x0020
-	dtNoPrefix   = 0x0800
+	dtLeft        = 0x0000
+	dtCenter      = 0x0001
+	dtVCenter     = 0x0004
+	dtSingleLine  = 0x0020
+	dtNoPrefix    = 0x0800
+	dtEndEllipsis = 0x8000
 
 	defaultCharset    = 1
 	cleartypeQuality  = 5
@@ -82,6 +84,15 @@ var (
 // DrawTextCentered 在指定矩形内居中绘制单行文本。
 // size 为字号（像素），color 为 COLORREF（0x00BBGGRR）。
 func DrawTextCentered(hdc windows.Handle, x, y, w, h, size int, text string, color uint32) {
+	drawText(hdc, x, y, w, h, size, text, color, dtCenter|dtVCenter|dtSingleLine|dtNoPrefix)
+}
+
+// DrawTextLeft 在指定矩形内左对齐绘制单行文本，超出宽度以省略号截断。
+func DrawTextLeft(hdc windows.Handle, x, y, w, h, size int, text string, color uint32) {
+	drawText(hdc, x, y, w, h, size, text, color, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis|dtNoPrefix)
+}
+
+func drawText(hdc windows.Handle, x, y, w, h, size int, text string, color uint32, flags uintptr) {
 	if text == "" || w <= 0 || h <= 0 {
 		return
 	}
@@ -112,7 +123,7 @@ func DrawTextCentered(hdc windows.Handle, x, y, w, h, size int, text string, col
 			uintptr(unsafe.Pointer(str)),
 			^uintptr(0), // -1：以 NUL 结尾
 			uintptr(unsafe.Pointer(&r)),
-			dtCenter|dtVCenter|dtSingleLine|dtNoPrefix,
+			flags,
 		)
 		runtime.KeepAlive(str)
 	}

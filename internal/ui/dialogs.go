@@ -20,20 +20,167 @@ import (
 	"fardesk/internal/store"
 )
 
-// fieldRow 创建「标签 + 输入框」一行，返回输入框。
-func fieldRow(parent walk.Container, label string) *walk.LineEdit {
-	row, err := walk.NewComposite(parent)
+// newDialogScaffold 创建带统一留白与间距的固定尺寸对话框。
+func newDialogScaffold(owner walk.Form, title string, width, height int) (*walk.Dialog, *walk.BoxLayout) {
+	return newDialogScaffoldForm(owner, title, width, height, false)
+}
+
+// newDialogScaffoldResizable 创建可调整大小的对话框，供文件面板与历史列表使用。
+func newDialogScaffoldResizable(owner walk.Form, title string, width, height int) (*walk.Dialog, *walk.BoxLayout) {
+	return newDialogScaffoldForm(owner, title, width, height, true)
+}
+
+func newDialogScaffoldForm(owner walk.Form, title string, width, height int, resizable bool) (*walk.Dialog, *walk.BoxLayout) {
+	var dlg *walk.Dialog
+	var err error
+	if resizable {
+		dlg, err = walk.NewDialog(owner)
+	} else {
+		dlg, err = walk.NewDialogWithFixedSize(owner)
+	}
+	if err != nil {
+		return nil, nil
+	}
+	dlg.SetTitle(title)
+	// Walk 的 Dialog.Show 会用内容最小尺寸覆盖 SetSize，因此通过最小尺寸约束对话框大小。
+	_ = dlg.SetMinMaxSize(walk.Size{Width: width, Height: height}, walk.Size{})
+	vb := walk.NewVBoxLayout()
+	vb.SetMargins(walk.Margins{HNear: 20, VNear: 14, HFar: 20, VFar: 14})
+	vb.SetSpacing(10)
+	dlg.SetLayout(vb)
+	return dlg, vb
+}
+
+// sectionCard 创建现代化卡片分区：强调竖条 + 标题 + 分隔线 + 内容区。
+// 返回的容器可直接添加字段行。
+func sectionCard(parent walk.Container, title string) *walk.Composite {
+	card, err := walk.NewComposite(parent)
 	if err != nil {
 		return nil
 	}
-	row.SetLayout(walk.NewHBoxLayout())
-	lbl, err := walk.NewLabel(row)
-	if err == nil {
-		lbl.SetText(label)
-		_ = lbl.SetMinMaxSize(walk.Size{Width: 100}, walk.Size{Width: 100})
+	card.SetName("card")
+	vb := walk.NewVBoxLayout()
+	vb.SetMargins(walk.Margins{HNear: 14, VNear: 8, HFar: 14, VFar: 10})
+	vb.SetSpacing(6)
+	card.SetLayout(vb)
+
+	head, err := walk.NewComposite(card)
+	if err != nil {
+		return card
 	}
-	edit, _ := walk.NewLineEdit(row)
-	return edit
+	hb := walk.NewHBoxLayout()
+	hb.SetMargins(walk.Margins{})
+	hb.SetSpacing(8)
+	head.SetLayout(hb)
+	if bar, err := walk.NewComposite(head); err == nil {
+		bar.SetName("accent")
+		bar.SetLayout(walk.NewHBoxLayout())
+		_ = bar.SetMinMaxSize(walk.Size{Width: 3, Height: 16}, walk.Size{Width: 3, Height: 16})
+	}
+	if lbl, err := walk.NewLabel(head); err == nil {
+		lbl.SetName("section")
+		lbl.SetText(title)
+		// 头部加入弹性空白后才会填满整行，蓝色竖条与标题才能贴左显示。
+		if sp, err := walk.NewHSpacer(head); err == nil {
+			_ = sp
+		}
+	}
+	if line, err := walk.NewComposite(card); err == nil {
+		line.SetName("divider")
+		line.SetLayout(walk.NewHBoxLayout())
+		_ = line.SetMinMaxSize(walk.Size{Height: 1}, walk.Size{Height: 1})
+	}
+	return card
+}
+
+// fieldStack 创建「标题在上、控件在下」的字段单元，控件由调用方创建在返回容器内。
+func fieldStack(parent walk.Container, caption string) *walk.Composite {
+	cell, err := walk.NewComposite(parent)
+	if err != nil {
+		return nil
+	}
+	vb := walk.NewVBoxLayout()
+	vb.SetMargins(walk.Margins{})
+	vb.SetSpacing(2)
+	cell.SetLayout(vb)
+	if lbl, err := walk.NewLabel(cell); err == nil {
+		lbl.SetName("dim")
+		lbl.SetText(caption)
+		// 标签不参与列宽计算，避免两列因标题文字长短不同而错位。
+		_ = lbl.SetMinMaxSize(walk.Size{Width: 1}, walk.Size{})
+	}
+	return cell
+}
+
+// fieldPair 创建一行两列的字段区，两列等宽。
+func fieldPair(parent walk.Container, cap1, cap2 string) (*walk.Composite, *walk.Composite) {
+	row, err := walk.NewComposite(parent)
+	if err != nil {
+		return nil, nil
+	}
+	hb := walk.NewHBoxLayout()
+	hb.SetMargins(walk.Margins{})
+	hb.SetSpacing(16)
+	row.SetLayout(hb)
+	left := fieldStack(row, cap1)
+	right := fieldStack(row, cap2)
+	_ = hb.SetStretchFactor(left, 1)
+	_ = hb.SetStretchFactor(right, 1)
+	return left, right
+}
+
+// bindDialogKeys 让自绘按钮支持回车确认与 ESC 取消。
+// Walk 在 IsDialogMessage 之前处理 ShortcutActions，因此不依赖原生默认按钮。
+func bindDialogKeys(dlg *walk.Dialog, onOK, onCancel func()) {
+	add := func(key walk.Key, fn func()) {
+		if fn == nil {
+			return
+		}
+		act := walk.NewAction()
+		if err := act.SetShortcut(walk.Shortcut{Key: key}); err != nil {
+			return
+		}
+		act.Triggered().Attach(fn)
+		_ = dlg.ShortcutActions().Add(act)
+	}
+	add(walk.KeyReturn, onOK)
+	add(walk.KeyEscape, onCancel)
+}
+
+// dialogButtons 添加底部「取消 + 确定」按钮行。
+func dialogButtons(dlg *walk.Dialog, okText, cancelText string, onOK func()) {
+	row, err := walk.NewComposite(dlg)
+	if err != nil {
+		return
+	}
+	hb := walk.NewHBoxLayout()
+	hb.SetMargins(walk.Margins{})
+	hb.SetSpacing(10)
+	row.SetLayout(hb)
+	_, _ = walk.NewHSpacer(row)
+	if cancelText != "" {
+		_, _ = newFlatButtonSized(row, cancelText, false, 96, 36, func() { dlg.Cancel() })
+	}
+	if okText != "" {
+		_, _ = newFlatButtonSized(row, okText, true, 96, 36, onOK)
+	}
+	bindDialogKeys(dlg, onOK, func() { dlg.Cancel() })
+}
+
+// dialogCloseRow 添加只有关闭按钮的底栏，返回按钮以便设置初始焦点。
+func dialogCloseRow(dlg *walk.Dialog, text string, onClose func()) *flatButton {
+	row, err := walk.NewComposite(dlg)
+	if err != nil {
+		return nil
+	}
+	hb := walk.NewHBoxLayout()
+	hb.SetMargins(walk.Margins{})
+	hb.SetSpacing(10)
+	row.SetLayout(hb)
+	_, _ = walk.NewHSpacer(row)
+	btn, _ := newFlatButtonSized(row, text, false, 96, 36, onClose)
+	bindDialogKeys(dlg, onClose, onClose)
+	return btn
 }
 
 func groupNames(lib devmgr.Library) ([]string, []string) {
@@ -53,42 +200,36 @@ func groupNames(lib devmgr.Library) ([]string, []string) {
 
 // showDeviceDialog 添加/编辑设备。返回设备、密码、密码是否变更、是否确认。
 func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, isNew bool) (devmgr.Device, string, bool, bool) {
-	dlg, err := walk.NewDialog(owner)
-	if err != nil {
-		return dev, "", false, false
-	}
 	titleKey := "device.add.title"
 	if !isNew {
 		titleKey = "device.edit.title"
 	}
-	dlg.SetTitle(i18n.T(titleKey))
-	dlg.SetSize(walk.Size{Width: 420, Height: 360})
-	dlg.SetLayout(walk.NewVBoxLayout())
+	dlg, _ := newDialogScaffold(owner, i18n.T(titleKey), 460, 360)
+	if dlg == nil {
+		return dev, "", false, false
+	}
+	card := sectionCard(dlg, i18n.T(titleKey))
 
-	nameEdit := fieldRow(dlg, i18n.T("device.field.name"))
+	nameCell, ipCell := fieldPair(card, i18n.T("device.field.name"), i18n.T("device.field.ip"))
+	nameEdit, _ := newFieldEdit(nameCell)
 	nameEdit.SetText(dev.Name)
 	nameEdit.SetToolTipText(i18n.T("device.name.auto"))
-
-	ipEdit := fieldRow(dlg, i18n.T("device.field.ip"))
+	ipEdit, _ := newFieldEdit(ipCell)
 	ipEdit.SetText(dev.IP)
 
-	userEdit := fieldRow(dlg, i18n.T("device.field.user"))
+	userCell, passCell := fieldPair(card, i18n.T("device.field.user"), i18n.T("device.field.password"))
+	userEdit, _ := newFieldEdit(userCell)
 	userEdit.SetText(dev.AdminUser)
 	if userEdit.Text() == "" {
 		userEdit.SetText("Administrator")
 	}
-
-	passEdit := fieldRow(dlg, i18n.T("device.field.password"))
+	passEdit, _ := newFieldEdit(passCell)
 	passEdit.SetPasswordMode(true)
 
-	groupRow, _ := walk.NewComposite(dlg)
-	groupRow.SetLayout(walk.NewHBoxLayout())
-	groupLabel, _ := walk.NewLabel(groupRow)
-	groupLabel.SetText(i18n.T("device.field.group"))
-	_ = groupLabel.SetMinMaxSize(walk.Size{Width: 100}, walk.Size{Width: 100})
-	groupCombo, _ := walk.NewComboBox(groupRow)
+	groupCell, noteCell := fieldPair(card, i18n.T("device.field.group"), i18n.T("device.field.note"))
+	groupCombo, _ := newFlatSelect(groupCell, nil, 0, nil)
 	names, ids := groupNames(lib)
-	groupCombo.SetModel(names)
+	groupCombo.SetItems(names)
 	groupIdx := 0
 	for i, id := range ids {
 		if id == dev.GroupID {
@@ -96,31 +237,17 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 		}
 	}
 	groupCombo.SetCurrentIndex(groupIdx)
-
-	noteEdit := fieldRow(dlg, i18n.T("device.field.note"))
+	noteEdit, _ := newFieldEdit(noteCell)
 	noteEdit.SetText(dev.Note)
 
-	saveChk, _ := walk.NewCheckBox(dlg)
-	saveChk.SetText(i18n.T("device.field.saveCredential"))
-	saveChk.SetChecked(dev.SaveCredential)
-
-	btnRow, _ := walk.NewComposite(dlg)
-	btnRow.SetLayout(walk.NewHBoxLayout())
-	_, _ = walk.NewHSpacer(btnRow)
-	okBtn, _ := walk.NewPushButton(btnRow)
-	okBtn.SetText(i18n.T("common.ok"))
-	cancelBtn, _ := walk.NewPushButton(btnRow)
-	cancelBtn.SetText(i18n.T("common.cancel"))
-	dlg.SetDefaultButton(okBtn)
-	dlg.SetCancelButton(cancelBtn)
+	saveChk, _ := newFlatCheck(card, i18n.T("device.field.saveCredential"), dev.SaveCredential, 300, nil)
 
 	result := dev
 	password := ""
 	passwordChanged := false
 	confirmed := false
 
-	cancelBtn.Clicked().Attach(func() { dlg.Cancel() })
-	okBtn.Clicked().Attach(func() {
+	dialogButtons(dlg, i18n.T("common.ok"), i18n.T("common.cancel"), func() {
 		ip := strings.TrimSpace(ipEdit.Text())
 		if ip == "" {
 			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("device.err.ip"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
@@ -150,26 +277,19 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 
 // showGroupDialog 添加/重命名分组。
 func showGroupDialog(owner walk.Form, title, name string, lib devmgr.Library, parentID string) (string, string, bool) {
-	dlg, err := walk.NewDialog(owner)
-	if err != nil {
+	dlg, _ := newDialogScaffold(owner, title, 400, 230)
+	if dlg == nil {
 		return "", "", false
 	}
-	dlg.SetTitle(title)
-	dlg.SetSize(walk.Size{Width: 380, Height: 220})
-	dlg.SetLayout(walk.NewVBoxLayout())
+	card := sectionCard(dlg, title)
 
-	nameEdit := fieldRow(dlg, i18n.T("group.field.name"))
+	nameEdit, _ := newFieldEdit(fieldStack(card, i18n.T("group.field.name")))
 	nameEdit.SetText(name)
 
-	parentRow, _ := walk.NewComposite(dlg)
-	parentRow.SetLayout(walk.NewHBoxLayout())
-	parentLabel, _ := walk.NewLabel(parentRow)
-	parentLabel.SetText(i18n.T("group.field.parent"))
-	_ = parentLabel.SetMinMaxSize(walk.Size{Width: 100}, walk.Size{Width: 100})
-	combo, _ := walk.NewComboBox(parentRow)
+	combo, _ := newFlatSelect(fieldStack(card, i18n.T("group.field.parent")), nil, 0, nil)
 	names, ids := groupNames(lib)
 	names[0] = i18n.T("group.root")
-	combo.SetModel(names)
+	combo.SetItems(names)
 	idx := 0
 	for i, id := range ids {
 		if id == parentID {
@@ -178,20 +298,9 @@ func showGroupDialog(owner walk.Form, title, name string, lib devmgr.Library, pa
 	}
 	combo.SetCurrentIndex(idx)
 
-	btnRow, _ := walk.NewComposite(dlg)
-	btnRow.SetLayout(walk.NewHBoxLayout())
-	_, _ = walk.NewHSpacer(btnRow)
-	okBtn, _ := walk.NewPushButton(btnRow)
-	okBtn.SetText(i18n.T("common.ok"))
-	cancelBtn, _ := walk.NewPushButton(btnRow)
-	cancelBtn.SetText(i18n.T("common.cancel"))
-	dlg.SetDefaultButton(okBtn)
-	dlg.SetCancelButton(cancelBtn)
-
 	outName, outParent := "", ""
 	confirmed := false
-	cancelBtn.Clicked().Attach(func() { dlg.Cancel() })
-	okBtn.Clicked().Attach(func() {
+	dialogButtons(dlg, i18n.T("common.ok"), i18n.T("common.cancel"), func() {
 		outName = strings.TrimSpace(nameEdit.Text())
 		if outName == "" {
 			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("group.err.name"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
@@ -210,40 +319,30 @@ func showGroupDialog(owner walk.Form, title, name string, lib devmgr.Library, pa
 
 // showCredentials 管理员凭据输入。
 func showCredentials(owner walk.Form, ip, user string) (string, string, bool) {
-	dlg, err := walk.NewDialog(owner)
-	if err != nil {
+	dlg, _ := newDialogScaffold(owner, i18n.T("connect.credentials.title"), 460, 260)
+	if dlg == nil {
 		return "", "", false
 	}
-	dlg.SetTitle(i18n.T("connect.credentials.title"))
-	dlg.SetSize(walk.Size{Width: 440, Height: 240})
-	dlg.SetLayout(walk.NewVBoxLayout())
+	card := sectionCard(dlg, i18n.T("connect.credentials.title"))
 
-	hint, _ := walk.NewLabel(dlg)
-	hint.SetText(i18n.T("connect.credentials.text", "ip", ip))
+	if hint, err := walk.NewLabel(card); err == nil {
+		hint.SetName("dim")
+		hint.SetText(i18n.T("connect.credentials.text", "ip", ip))
+	}
 
-	userEdit := fieldRow(dlg, i18n.T("device.field.user"))
+	userCell, passCell := fieldPair(card, i18n.T("device.field.user"), i18n.T("device.field.password"))
+	userEdit, _ := newFieldEdit(userCell)
 	if user == "" {
 		user = "Administrator"
 	}
 	userEdit.SetText(user)
-	passEdit := fieldRow(dlg, i18n.T("device.field.password"))
+	passEdit, _ := newFieldEdit(passCell)
 	passEdit.SetPasswordMode(true)
 	_ = passEdit.SetToolTipText(i18n.T("connect.emptyPasswordHint"))
 
-	btnRow, _ := walk.NewComposite(dlg)
-	btnRow.SetLayout(walk.NewHBoxLayout())
-	_, _ = walk.NewHSpacer(btnRow)
-	okBtn, _ := walk.NewPushButton(btnRow)
-	okBtn.SetText(i18n.T("common.ok"))
-	cancelBtn, _ := walk.NewPushButton(btnRow)
-	cancelBtn.SetText(i18n.T("common.cancel"))
-	dlg.SetDefaultButton(okBtn)
-	dlg.SetCancelButton(cancelBtn)
-
 	outUser, outPass := "", ""
 	confirmed := false
-	cancelBtn.Clicked().Attach(func() { dlg.Cancel() })
-	okBtn.Clicked().Attach(func() {
+	dialogButtons(dlg, i18n.T("common.ok"), i18n.T("common.cancel"), func() {
 		outUser = strings.TrimSpace(userEdit.Text())
 		outPass = passEdit.Text()
 		if outUser == "" {
@@ -260,25 +359,15 @@ func showCredentials(owner walk.Form, ip, user string) (string, string, bool) {
 
 // showSettings 设置对话框。
 func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
-	dlg, err := walk.NewDialog(owner)
-	if err != nil {
+	dlg, _ := newDialogScaffold(owner, i18n.T("settings.title"), 460, 580)
+	if dlg == nil {
 		return in, false
 	}
-	dlg.SetTitle(i18n.T("settings.title"))
-	dlg.SetSize(walk.Size{Width: 460, Height: 620})
-	dlg.SetLayout(walk.NewVBoxLayout())
 
 	// 通用
-	general, _ := walk.NewGroupBox(dlg)
-	general.SetTitle(i18n.T("settings.general"))
-	general.SetLayout(walk.NewVBoxLayout())
-
-	langRow, _ := walk.NewComposite(general)
-	langRow.SetLayout(walk.NewHBoxLayout())
-	langLabel, _ := walk.NewLabel(langRow)
-	langLabel.SetText(i18n.T("settings.language"))
-	_ = langLabel.SetMinMaxSize(walk.Size{Width: 100}, walk.Size{Width: 100})
-	langCombo, _ := walk.NewComboBox(langRow)
+	general := sectionCard(dlg, i18n.T("settings.general"))
+	langCell, themeCell := fieldPair(general, i18n.T("settings.language"), i18n.T("settings.theme"))
+	langCombo, _ := newFlatSelect(langCell, nil, 0, nil)
 	langs := i18n.Languages()
 	display := make([]string, len(langs))
 	langIdx := 0
@@ -288,44 +377,30 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 			langIdx = i
 		}
 	}
-	langCombo.SetModel(display)
+	langCombo.SetItems(display)
 	langCombo.SetCurrentIndex(langIdx)
 
-	saveChk, _ := walk.NewCheckBox(general)
-	saveChk.SetText(i18n.T("settings.saveCredential"))
-	saveChk.SetChecked(in.SaveCredential)
-	cleanChk, _ := walk.NewCheckBox(general)
-	cleanChk.SetText(i18n.T("settings.autoCleanup"))
-	cleanChk.SetChecked(in.AutoCleanup)
-
-	themeRow, _ := walk.NewComposite(general)
-	themeRow.SetLayout(walk.NewHBoxLayout())
-	themeLabel, _ := walk.NewLabel(themeRow)
-	themeLabel.SetText(i18n.T("settings.theme"))
-	_ = themeLabel.SetMinMaxSize(walk.Size{Width: 100}, walk.Size{Width: 100})
-	themeCombo, _ := walk.NewComboBox(themeRow)
-	themeCombo.SetModel(settingsThemeNames())
+	themeCombo, _ := newFlatSelect(themeCell, nil, 0, nil)
+	themeCombo.SetItems(settingsThemeNames())
 	themeCombo.SetCurrentIndex(themeModeIndex(in.Theme))
 
-	// 连接
-	conn, _ := walk.NewGroupBox(dlg)
-	conn.SetTitle(i18n.T("settings.connection"))
-	conn.SetLayout(walk.NewVBoxLayout())
-	listenEdit := fieldRow(conn, i18n.T("settings.listenPort"))
-	listenEdit.SetText(strconv.Itoa(in.ListenPort))
-	dataEdit := fieldRow(conn, i18n.T("settings.dataPort"))
-	dataEdit.SetText(strconv.Itoa(in.DataPort))
-	probeEdit := fieldRow(conn, i18n.T("settings.probeInterval"))
-	probeEdit.SetText(strconv.Itoa(in.ProbeIntervalSec))
+	saveChk, _ := newFlatCheck(general, i18n.T("settings.saveCredential"), in.SaveCredential, 380, nil)
+	cleanChk, _ := newFlatCheck(general, i18n.T("settings.autoCleanup"), in.AutoCleanup, 380, nil)
 
-	transportRow, _ := walk.NewComposite(conn)
-	transportRow.SetLayout(walk.NewHBoxLayout())
-	transportLabel, _ := walk.NewLabel(transportRow)
-	transportLabel.SetText(i18n.T("settings.transport"))
-	_ = transportLabel.SetMinMaxSize(walk.Size{Width: 100}, walk.Size{Width: 100})
-	transportCombo, _ := walk.NewComboBox(transportRow)
+	// 连接
+	conn := sectionCard(dlg, i18n.T("settings.connection"))
+	listenCell, dataCell := fieldPair(conn, i18n.T("settings.listenPort"), i18n.T("settings.dataPort"))
+	listenEdit, _ := newFieldEdit(listenCell)
+	listenEdit.SetText(strconv.Itoa(in.ListenPort))
+	dataEdit, _ := newFieldEdit(dataCell)
+	dataEdit.SetText(strconv.Itoa(in.DataPort))
+
+	probeCell, transportCell := fieldPair(conn, i18n.T("settings.probeInterval"), i18n.T("settings.transport"))
+	probeEdit, _ := newFieldEdit(probeCell)
+	probeEdit.SetText(strconv.Itoa(in.ProbeIntervalSec))
+	transportCombo, _ := newFlatSelect(transportCell, nil, 0, nil)
 	transports := []string{"tcp", "udp", "quic", "auto"}
-	transportCombo.SetModel([]string{
+	transportCombo.SetItems([]string{
 		i18n.T("settings.transport.tcp"),
 		i18n.T("settings.transport.udp"),
 		i18n.T("settings.transport.quic"),
@@ -341,36 +416,24 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	transportCombo.SetToolTipText(i18n.T("settings.transport.tip"))
 
 	// 显示
-	disp, _ := walk.NewGroupBox(dlg)
-	disp.SetTitle(i18n.T("settings.display"))
-	disp.SetLayout(walk.NewVBoxLayout())
-
-	fpsRow, _ := walk.NewComposite(disp)
-	fpsRow.SetLayout(walk.NewHBoxLayout())
-	fpsLabel, _ := walk.NewLabel(fpsRow)
-	fpsLabel.SetText(i18n.T("settings.fps"))
-	_ = fpsLabel.SetMinMaxSize(walk.Size{Width: 100}, walk.Size{Width: 100})
-	fpsCombo, _ := walk.NewComboBox(fpsRow)
-	fpsCombo.SetModel([]string{"30", "60"})
+	disp := sectionCard(dlg, i18n.T("settings.display"))
+	fpsCell, modeCell := fieldPair(disp, i18n.T("settings.fps"), i18n.T("settings.qualityMode"))
+	fpsCombo, _ := newFlatSelect(fpsCell, nil, 0, nil)
+	fpsCombo.SetItems([]string{"30", "60"})
 	if in.FPS == 60 {
 		fpsCombo.SetCurrentIndex(1)
 	} else {
 		fpsCombo.SetCurrentIndex(0)
 	}
 
-	modeRow, _ := walk.NewComposite(disp)
-	modeRow.SetLayout(walk.NewHBoxLayout())
-	modeLabel, _ := walk.NewLabel(modeRow)
-	modeLabel.SetText(i18n.T("settings.qualityMode"))
-	_ = modeLabel.SetMinMaxSize(walk.Size{Width: 100}, walk.Size{Width: 100})
-	modeCombo, _ := walk.NewComboBox(modeRow)
+	modeCombo, _ := newFlatSelect(modeCell, nil, 0, nil)
 	modes := []string{"clear", "balanced", "smooth"}
 	modeNames := []string{
 		i18n.T("settings.quality.clear"),
 		i18n.T("settings.quality.balanced"),
 		i18n.T("settings.quality.smooth"),
 	}
-	modeCombo.SetModel(modeNames)
+	modeCombo.SetItems(modeNames)
 	modeIdx := 1
 	for i, m := range modes {
 		if m == in.QualityMode {
@@ -379,27 +442,14 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	}
 	modeCombo.SetCurrentIndex(modeIdx)
 
-	qualityEdit := fieldRow(disp, i18n.T("settings.quality"))
+	qualityEdit, _ := newFieldEdit(fieldStack(disp, i18n.T("settings.quality")))
 	qualityEdit.SetText(strconv.Itoa(in.Quality))
 
-	audioChk, _ := walk.NewCheckBox(disp)
-	audioChk.SetText(i18n.T("settings.audio"))
-	audioChk.SetChecked(in.AudioEnabled)
-
-	btnRow, _ := walk.NewComposite(dlg)
-	btnRow.SetLayout(walk.NewHBoxLayout())
-	_, _ = walk.NewHSpacer(btnRow)
-	okBtn, _ := walk.NewPushButton(btnRow)
-	okBtn.SetText(i18n.T("common.ok"))
-	cancelBtn, _ := walk.NewPushButton(btnRow)
-	cancelBtn.SetText(i18n.T("common.cancel"))
-	dlg.SetDefaultButton(okBtn)
-	dlg.SetCancelButton(cancelBtn)
+	audioChk, _ := newFlatCheck(disp, i18n.T("settings.audio"), in.AudioEnabled, 380, nil)
 
 	out := in
 	confirmed := false
-	cancelBtn.Clicked().Attach(func() { dlg.Cancel() })
-	okBtn.Clicked().Attach(func() {
+	dialogButtons(dlg, i18n.T("common.ok"), i18n.T("common.cancel"), func() {
 		listenPort, e1 := strconv.Atoi(strings.TrimSpace(listenEdit.Text()))
 		dataPort, e2 := strconv.Atoi(strings.TrimSpace(dataEdit.Text()))
 		probe, e3 := strconv.Atoi(strings.TrimSpace(probeEdit.Text()))
@@ -449,32 +499,17 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 
 // showSessionSettings 远程会话内的视频设置：分辨率 / 视频质量 / 采集帧率 / 视频偏好。
 func showSessionSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
-	dlg, err := walk.NewDialog(owner)
-	if err != nil {
+	dlg, _ := newDialogScaffold(owner, i18n.T("session.settings.title"), 420, 280)
+	if dlg == nil {
 		return in, false
 	}
-	dlg.SetTitle(i18n.T("session.settings.title"))
-	dlg.SetSize(walk.Size{Width: 420, Height: 300})
-	dlg.SetLayout(walk.NewVBoxLayout())
+	video := sectionCard(dlg, i18n.T("session.settings.video"))
 
-	video, _ := walk.NewGroupBox(dlg)
-	video.SetTitle(i18n.T("session.settings.video"))
-	video.SetLayout(walk.NewVBoxLayout())
-
-	comboRow := func(label string) *walk.ComboBox {
-		row, _ := walk.NewComposite(video)
-		row.SetLayout(walk.NewHBoxLayout())
-		lbl, _ := walk.NewLabel(row)
-		lbl.SetText(label)
-		_ = lbl.SetMinMaxSize(walk.Size{Width: 100}, walk.Size{Width: 100})
-		combo, _ := walk.NewComboBox(row)
-		return combo
-	}
-
+	resCell, qualityCell := fieldPair(video, i18n.T("session.settings.resolution"), i18n.T("session.settings.quality"))
 	// 分辨率：受控端按等比缩放到不超过所选尺寸，不会放大。
 	resValues := []string{"native", "1920x1080", "1280x720", "1024x768"}
-	resCombo := comboRow(i18n.T("session.settings.resolution"))
-	resCombo.SetModel([]string{
+	resCombo, _ := newFlatSelect(resCell, nil, 0, nil)
+	resCombo.SetItems([]string{
 		i18n.T("session.settings.res.native"),
 		"1920×1080",
 		"1280×720",
@@ -490,8 +525,8 @@ func showSessionSettings(owner walk.Form, in store.Settings) (store.Settings, bo
 
 	// 视频质量：映射到基础 JPEG 质量，视频偏好会在此基础上限幅。
 	qualities := []int{70, 85, 92}
-	qualityCombo := comboRow(i18n.T("session.settings.quality"))
-	qualityCombo.SetModel([]string{
+	qualityCombo, _ := newFlatSelect(qualityCell, nil, 0, nil)
+	qualityCombo.SetItems([]string{
 		i18n.T("session.settings.quality.low"),
 		i18n.T("session.settings.quality.medium"),
 		i18n.T("session.settings.quality.high"),
@@ -505,8 +540,9 @@ func showSessionSettings(owner walk.Form, in store.Settings) (store.Settings, bo
 	}
 	qualityCombo.SetCurrentIndex(qualityIdx)
 
-	fpsCombo := comboRow(i18n.T("session.settings.fps"))
-	fpsCombo.SetModel([]string{"30 fps", "60 fps"})
+	fpsCell, prefCell := fieldPair(video, i18n.T("session.settings.fps"), i18n.T("session.settings.preference"))
+	fpsCombo, _ := newFlatSelect(fpsCell, nil, 0, nil)
+	fpsCombo.SetItems([]string{"30 fps", "60 fps"})
 	if in.FPS == 60 {
 		fpsCombo.SetCurrentIndex(1)
 	} else {
@@ -514,8 +550,8 @@ func showSessionSettings(owner walk.Form, in store.Settings) (store.Settings, bo
 	}
 
 	prefs := []string{"smooth", "balanced", "clear"}
-	prefCombo := comboRow(i18n.T("session.settings.preference"))
-	prefCombo.SetModel([]string{
+	prefCombo, _ := newFlatSelect(prefCell, nil, 0, nil)
+	prefCombo.SetItems([]string{
 		i18n.T("session.settings.pref.smooth"),
 		i18n.T("session.settings.pref.balanced"),
 		i18n.T("session.settings.pref.clear"),
@@ -531,20 +567,9 @@ func showSessionSettings(owner walk.Form, in store.Settings) (store.Settings, bo
 	// 说明放在分辨率下拉框的提示里，避免长文本在窄对话框中截断。
 	resCombo.SetToolTipText(i18n.T("session.settings.tip"))
 
-	btnRow, _ := walk.NewComposite(dlg)
-	btnRow.SetLayout(walk.NewHBoxLayout())
-	_, _ = walk.NewHSpacer(btnRow)
-	okBtn, _ := walk.NewPushButton(btnRow)
-	okBtn.SetText(i18n.T("common.ok"))
-	cancelBtn, _ := walk.NewPushButton(btnRow)
-	cancelBtn.SetText(i18n.T("common.cancel"))
-	dlg.SetDefaultButton(okBtn)
-	dlg.SetCancelButton(cancelBtn)
-
 	out := in
 	confirmed := false
-	cancelBtn.Clicked().Attach(func() { dlg.Cancel() })
-	okBtn.Clicked().Attach(func() {
+	dialogButtons(dlg, i18n.T("common.ok"), i18n.T("common.cancel"), func() {
 		if i := resCombo.CurrentIndex(); i >= 0 && i < len(resValues) {
 			out.Resolution = resValues[i]
 		}
@@ -596,17 +621,18 @@ func formatDetails(d session.Details) string {
 
 // showDetails 连接详情，每秒自动刷新一次；关闭对话框后停止刷新。
 func showDetails(owner walk.Form, get func() session.Details) {
-	dlg, err := walk.NewDialog(owner)
-	if err != nil {
+	dlg, vb := newDialogScaffold(owner, i18n.T("details.title"), 460, 420)
+	if dlg == nil {
 		return
 	}
-	dlg.SetTitle(i18n.T("details.title"))
-	dlg.SetSize(walk.Size{Width: 460, Height: 420})
-	dlg.SetLayout(walk.NewVBoxLayout())
-
-	text, _ := walk.NewTextEdit(dlg)
+	card := sectionCard(dlg, i18n.T("details.title"))
+	text, _ := walk.NewTextEdit(card)
 	text.SetReadOnly(true)
 	text.SetText(formatDetails(get()))
+	_ = vb.SetStretchFactor(card, 1)
+	if cvb, ok := card.Layout().(*walk.BoxLayout); ok {
+		_ = cvb.SetStretchFactor(text, 1)
+	}
 
 	done := make(chan struct{})
 	var closed atomic.Bool
@@ -633,14 +659,7 @@ func showDetails(owner walk.Form, get func() session.Details) {
 		}
 	}()
 
-	btnRow, _ := walk.NewComposite(dlg)
-	btnRow.SetLayout(walk.NewHBoxLayout())
-	_, _ = walk.NewHSpacer(btnRow)
-	closeBtn, _ := walk.NewPushButton(btnRow)
-	closeBtn.SetText(i18n.T("common.close"))
-	closeBtn.Clicked().Attach(func() { dlg.Accept() })
-	dlg.SetDefaultButton(closeBtn)
-	dlg.SetCancelButton(closeBtn)
+	dialogCloseRow(dlg, i18n.T("common.close"), func() { dlg.Accept() })
 	themeAll(dlg, activePalette)
 	dlg.Run()
 }
@@ -651,18 +670,16 @@ func humanBytes(n int64) string { return filectl.HumanBytes(n) }
 // showManualDialog 自动推送失败时的兜底窗口：只给出内网下载地址（agent 已
 // 内置本次会话参数，目标机下载后双击即可连接）。
 func showManualDialog(a *App, owner walk.Form, errText, url string) {
-	dlg, err := walk.NewDialog(owner)
-	if err != nil {
+	dlg, _ := newDialogScaffold(owner, i18n.T("connect.manual.title"), 700, 480)
+	if dlg == nil {
 		return
 	}
-	dlg.SetTitle(i18n.T("connect.manual.title"))
-	dlg.SetSize(walk.Size{Width: 700, Height: 470})
-	dlg.SetLayout(walk.NewVBoxLayout())
 
 	tip, _ := walk.NewLabel(dlg)
 	tip.SetText(i18n.T("connect.manual.tip"))
 
-	reason, _ := walk.NewTextEdit(dlg)
+	card := sectionCard(dlg, i18n.T("connect.manual.title"))
+	reason, _ := walk.NewTextEdit(card)
 	reason.SetReadOnly(true)
 	reason.SetText(errText)
 	_ = reason.SetMinMaxSize(walk.Size{Width: 620, Height: 150}, walk.Size{Width: 620, Height: 150})
@@ -672,28 +689,22 @@ func showManualDialog(a *App, owner walk.Form, errText, url string) {
 	}
 
 	hint, _ := walk.NewLabel(dlg)
+	hint.SetName("dim")
 	hint.SetText(i18n.T("connect.manual.hint"))
-	hint.SetTextColor(activePalette.Dim)
 
-	btnRow, _ := walk.NewComposite(dlg)
-	btnRow.SetLayout(walk.NewHBoxLayout())
-	_, _ = walk.NewHSpacer(btnRow)
-	closeBtn, _ := walk.NewPushButton(btnRow)
-	closeBtn.SetText(i18n.T("common.close"))
-	closeBtn.Clicked().Attach(func() { dlg.Accept() })
-	dlg.SetDefaultButton(closeBtn)
-	dlg.SetCancelButton(closeBtn)
+	var closeBtn *flatButton
+	closeBtn = dialogCloseRow(dlg, i18n.T("common.close"), func() { dlg.Accept() })
 	dlg.Starting().Attach(func() {
 		// 让只读错误框不要一打开就全选高亮。
 		time.AfterFunc(120*time.Millisecond, func() {
-			if dlg.IsDisposed() {
+			if dlg.IsDisposed() || closeBtn == nil {
 				return
 			}
 			dlg.Synchronize(func() { closeBtn.SetFocus() })
 		})
 	})
 	// 内容较长时布局会把对话框压扁，显式锁定尺寸。
-	dlg.SetMinMaxSize(walk.Size{Width: 700, Height: 470}, walk.Size{Width: 700, Height: 470})
+	dlg.SetMinMaxSize(walk.Size{Width: 700, Height: 480}, walk.Size{Width: 700, Height: 480})
 
 	themeAll(dlg, activePalette)
 	a.manualDlg = dlg
@@ -712,17 +723,20 @@ func (a *App) closeManualDialog() {
 // copyRow 创建「标签 + 只读文本 + 复制按钮」一行，返回文本输入框。
 func copyRow(parent walk.Container, label, value string) *walk.LineEdit {
 	row, _ := walk.NewComposite(parent)
-	row.SetLayout(walk.NewHBoxLayout())
+	hb := walk.NewHBoxLayout()
+	hb.SetMargins(walk.Margins{})
+	hb.SetSpacing(10)
+	row.SetLayout(hb)
 	lbl, _ := walk.NewLabel(row)
+	lbl.SetName("dim")
 	lbl.SetText(label)
 	_ = lbl.SetMinMaxSize(walk.Size{Width: 90}, walk.Size{Width: 90})
-	edit, _ := walk.NewLineEdit(row)
+	edit, _ := newFieldEdit(row)
 	edit.SetText(value)
 	edit.SetReadOnly(true)
 	_ = edit.SetMinMaxSize(walk.Size{Width: 200}, walk.Size{Width: 460})
-	btn, _ := walk.NewPushButton(row)
-	btn.SetText(i18n.T("connect.manual.copy"))
-	btn.Clicked().Attach(func() {
+	var btn *flatButton
+	btn, _ = newFlatButtonSized(row, i18n.T("connect.manual.copy"), false, 84, 30, func() {
 		if clipboard.WriteText(value) != nil {
 			return
 		}

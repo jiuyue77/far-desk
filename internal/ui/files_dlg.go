@@ -99,9 +99,9 @@ type fileDialog struct {
 	localPathEdit  *walk.LineEdit
 	status         *walk.Label
 	progress       *walk.ProgressBar
-	closeBtn       *walk.PushButton
-	retryBtn       *walk.PushButton
-	buttons        []*walk.PushButton
+	closeBtn       *flatButton
+	retryBtn       *flatButton
+	buttons        []*flatButton
 
 	// 传输队列：串行执行，失败项保留供重试。
 	queueMu sync.Mutex
@@ -134,22 +134,15 @@ func showFiles(owner walk.Form, sess *session.Viewer, files *filectl.Client, tit
 }
 
 func (d *fileDialog) build(owner walk.Form, title string) error {
-	dlg, err := walk.NewDialog(owner)
-	if err != nil {
-		return err
+	dlg, vb := newDialogScaffoldResizable(owner, i18n.T("files.title", "name", title), 900, 620)
+	if dlg == nil {
+		return fmt.Errorf("创建文件面板失败")
 	}
 	d.dlg = dlg
-	dlg.SetTitle(i18n.T("files.title", "name", title))
-	dlg.SetSize(walk.Size{Width: 980, Height: 760})
-	dlg.SetLayout(walk.NewVBoxLayout())
 
 	// 受控端
-	remoteGroup, _ := walk.NewGroupBox(dlg)
-	if remoteGroup != nil {
-		_ = remoteGroup.SetTitle(i18n.T("files.remote"))
-		remoteGroup.SetLayout(walk.NewVBoxLayout())
-	}
-	var remoteBtns []*walk.PushButton
+	remoteGroup := sectionCard(dlg, i18n.T("files.remote"))
+	var remoteBtns []*flatButton
 	d.remotePathEdit, remoteBtns = pathRow(remoteGroup, i18n.T("files.path"), []rowButton{
 		{i18n.T("files.up"), d.remoteUp},
 		{i18n.T("files.refresh"), func() { d.reloadRemote(d.remotePath) }},
@@ -175,6 +168,9 @@ func (d *fileDialog) build(owner walk.Form, title string) error {
 	_ = tv.SetModel(d.remoteModel)
 	_ = tv.SetMultiSelection(true)
 	tv.SetCellStyler(&themeStyler{tv: tv})
+	if cvb, ok := remoteGroup.Layout().(*walk.BoxLayout); ok {
+		_ = cvb.SetStretchFactor(tv, 1)
+	}
 	tv.ItemActivated().Attach(func() {
 		if e, ok := d.pick(d.remoteTV, d.remoteModel); ok {
 			if e.Dir {
@@ -187,13 +183,9 @@ func (d *fileDialog) build(owner walk.Form, title string) error {
 	d.buildRemoteMenu()
 
 	// 本机
-	localGroup, _ := walk.NewGroupBox(dlg)
-	if localGroup != nil {
-		_ = localGroup.SetTitle(i18n.T("files.local"))
-		localGroup.SetLayout(walk.NewVBoxLayout())
-	}
+	localGroup := sectionCard(dlg, i18n.T("files.local"))
 	d.localDir = defaultLocalDir()
-	var localBtns []*walk.PushButton
+	var localBtns []*flatButton
 	d.localPathEdit, localBtns = pathRow(localGroup, i18n.T("files.path"), []rowButton{
 		{i18n.T("files.up"), d.localUp},
 		{i18n.T("files.refresh"), func() { d.reloadLocal(d.localDir) }},
@@ -216,6 +208,9 @@ func (d *fileDialog) build(owner walk.Form, title string) error {
 	_ = ltv.SetModel(d.localModel)
 	_ = ltv.SetMultiSelection(true)
 	ltv.SetCellStyler(&themeStyler{tv: ltv})
+	if cvb, ok := localGroup.Layout().(*walk.BoxLayout); ok {
+		_ = cvb.SetStretchFactor(ltv, 1)
+	}
 	ltv.ItemActivated().Attach(func() {
 		if e, ok := d.pick(d.localTV, d.localModel); ok {
 			if e.Dir {
@@ -226,29 +221,36 @@ func (d *fileDialog) build(owner walk.Form, title string) error {
 		}
 	})
 	d.buildLocalMenu()
+	// 两张卡片均分多余高度，底栏高度固定。
+	_ = vb.SetStretchFactor(remoteGroup, 500)
+	_ = vb.SetStretchFactor(localGroup, 500)
 
 	// 底部状态 + 进度条 + 关闭
 	bottom, _ := walk.NewComposite(dlg)
-	bottom.SetLayout(walk.NewHBoxLayout())
+	hb := walk.NewHBoxLayout()
+	hb.SetMargins(walk.Margins{})
+	hb.SetSpacing(10)
+	bottom.SetLayout(hb)
+	// 底栏高度固定，避免窗口拉高时自绘按钮被拉伸。
+	_ = bottom.SetMinMaxSize(walk.Size{}, walk.Size{Height: 36})
 	d.status, _ = walk.NewLabel(bottom)
+	d.status.SetName("dim")
 	if pbar, err := walk.NewProgressBar(bottom); err == nil {
 		d.progress = pbar
 		pbar.SetRange(0, 100)
 		pbar.SetValue(0)
 		_ = pbar.SetMinMaxSize(walk.Size{Width: 220, Height: 18}, walk.Size{Width: 220, Height: 18})
 	}
-	retryBtn, _ := walk.NewPushButton(bottom)
+	retryBtn, _ := newFlatButtonSized(bottom, i18n.T("files.retry"), false, 84, 30, func() { d.retryFailed() })
 	d.retryBtn = retryBtn
-	retryBtn.SetText(i18n.T("files.retry"))
-	retryBtn.SetVisible(false)
-	retryBtn.Clicked().Attach(func() { d.retryFailed() })
+	if retryBtn != nil {
+		retryBtn.SetVisible(false)
+	}
 	d.buttons = append(d.buttons, retryBtn)
 	_, _ = walk.NewHSpacer(bottom)
-	closeBtn, _ := walk.NewPushButton(bottom)
+	closeBtn, _ := newFlatButtonSized(bottom, i18n.T("common.close"), false, 96, 36, func() { dlg.Cancel() })
 	d.closeBtn = closeBtn
-	closeBtn.SetText(i18n.T("common.close"))
-	dlg.SetCancelButton(closeBtn)
-	closeBtn.Clicked().Attach(func() { dlg.Cancel() })
+	bindDialogKeys(dlg, nil, func() { dlg.Cancel() })
 	// 传输/远端操作期间禁止关闭，避免协程回调落到已销毁的对话框上。
 	dlg.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
 		if d.busy.Load() {
@@ -268,24 +270,28 @@ type rowButton struct {
 }
 
 // pathRow 创建「标签 + 路径输入框 + 按钮组」一行，返回输入框与按钮以便统一启停。
-func pathRow(parent walk.Container, label string, buttons []rowButton) (*walk.LineEdit, []*walk.PushButton) {
+func pathRow(parent walk.Container, label string, buttons []rowButton) (*walk.LineEdit, []*flatButton) {
 	row, _ := walk.NewComposite(parent)
-	row.SetLayout(walk.NewHBoxLayout())
+	hb := walk.NewHBoxLayout()
+	hb.SetMargins(walk.Margins{})
+	hb.SetSpacing(8)
+	row.SetLayout(hb)
+	// 路径行保持紧凑高度，窗口拉高时只让表格占用多余空间。
+	_ = row.SetMinMaxSize(walk.Size{}, walk.Size{Height: 30})
 	lbl, _ := walk.NewLabel(row)
 	if lbl != nil {
+		lbl.SetName("dim")
 		_ = lbl.SetText(label)
-		_ = lbl.SetMinMaxSize(walk.Size{Width: 50}, walk.Size{Width: 50})
+		_ = lbl.SetMinMaxSize(walk.Size{Width: 40}, walk.Size{Width: 40})
 	}
-	edit, _ := walk.NewLineEdit(row)
-	made := make([]*walk.PushButton, 0, len(buttons))
+	edit, _ := newFieldEdit(row)
+	made := make([]*flatButton, 0, len(buttons))
 	for _, b := range buttons {
-		btn, _ := walk.NewPushButton(row)
+		fn := b.fn
+		btn, _ := newFlatButtonSized(row, b.text, false, 84, 30, fn)
 		if btn == nil {
 			continue
 		}
-		btn.SetText(b.text)
-		fn := b.fn
-		btn.Clicked().Attach(fn)
 		made = append(made, btn)
 	}
 	return edit, made
@@ -403,11 +409,11 @@ func (d *fileDialog) setBusy(b bool) {
 	d.busy.Store(b)
 	for _, btn := range d.buttons {
 		if btn != nil {
-			btn.SetEnabled(!b)
+			btn.SetActive(!b)
 		}
 	}
 	if d.closeBtn != nil {
-		d.closeBtn.SetEnabled(!b)
+		d.closeBtn.SetActive(!b)
 	}
 }
 
@@ -886,44 +892,34 @@ func (d *fileDialog) ui(fn func()) {
 
 // showInput 单行文本输入对话框。
 func showInput(owner walk.Form, title, prompt, value string) (string, bool) {
-	dlg, err := walk.NewDialog(owner)
-	if err != nil {
+	dlg, _ := newDialogScaffold(owner, title, 400, 190)
+	if dlg == nil {
 		return "", false
 	}
-	dlg.SetTitle(title)
-	dlg.SetSize(walk.Size{Width: 380, Height: 180})
-	dlg.SetLayout(walk.NewVBoxLayout())
 
 	label, _ := walk.NewLabel(dlg)
 	if label != nil {
 		_ = label.SetText(prompt)
 	}
-	edit, _ := walk.NewLineEdit(dlg)
+	edit, _ := newFieldEdit(dlg)
 	if edit != nil {
 		edit.SetText(value)
-		_ = edit.SetFocus()
 	}
-
-	btnRow, _ := walk.NewComposite(dlg)
-	btnRow.SetLayout(walk.NewHBoxLayout())
-	_, _ = walk.NewHSpacer(btnRow)
-	okBtn, _ := walk.NewPushButton(btnRow)
-	okBtn.SetText(i18n.T("common.ok"))
-	cancelBtn, _ := walk.NewPushButton(btnRow)
-	cancelBtn.SetText(i18n.T("common.cancel"))
-	dlg.SetDefaultButton(okBtn)
-	dlg.SetCancelButton(cancelBtn)
 
 	out := ""
 	confirmed := false
-	cancelBtn.Clicked().Attach(func() { dlg.Cancel() })
-	okBtn.Clicked().Attach(func() {
+	dialogButtons(dlg, i18n.T("common.ok"), i18n.T("common.cancel"), func() {
 		out = strings.TrimSpace(edit.Text())
 		if out == "" {
 			return
 		}
 		confirmed = true
 		dlg.Accept()
+	})
+	dlg.Starting().Attach(func() {
+		if edit != nil {
+			_ = edit.SetFocus()
+		}
 	})
 	themeAll(dlg, activePalette)
 	dlg.Run()

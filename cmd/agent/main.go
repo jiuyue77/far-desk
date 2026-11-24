@@ -34,7 +34,7 @@ import (
 	"fardesk/internal/transport"
 )
 
-const agentVersion = "0.8.5"
+const agentVersion = "0.8.6"
 
 // 当前推流画面尺寸（可能已按主控端要求缩放），输入与光标坐标都以此为基准。
 var (
