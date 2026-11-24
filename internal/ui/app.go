@@ -41,7 +41,7 @@ import (
 )
 
 // Version 主控端版本
-const Version = "0.8.3"
+const Version = "0.8.4"
 
 // tbButton 按钮条中的按钮与其对应菜单动作。
 type tbButton struct {
@@ -102,6 +102,7 @@ type App struct {
 	sessWin              *walk.MainWindow
 	sessVideo            *walk.Composite
 	sessBar              *walk.Composite
+	sessGrip             *walk.Label
 	sessInfo             *walk.LinkLabel
 	sessQuality          *walk.Label
 	btnQuality           *flatButton
@@ -329,8 +330,8 @@ func (a *App) buildWindow() error {
 	}
 	// 三行网格：按钮条 / 主体 / 信息栏，只有主体吃掉富余高度。
 	grid := walk.NewGridLayout()
-	grid.SetMargins(walk.Margins{HNear: 6, VNear: 6, HFar: 6, VFar: 6})
-	grid.SetSpacing(6)
+	grid.SetMargins(walk.Margins{HNear: 10, VNear: 10, HFar: 10, VFar: 10})
+	grid.SetSpacing(8)
 	content.SetLayout(grid)
 
 	// 顶部工具按钮条
@@ -340,9 +341,9 @@ func (a *App) buildWindow() error {
 	}
 	barHBox := walk.NewHBoxLayout()
 	barHBox.SetMargins(walk.Margins{})
-	barHBox.SetSpacing(6)
+	barHBox.SetSpacing(8)
 	bar.SetLayout(barHBox)
-	if err := bar.SetMinMaxSize(walk.Size{Height: 32}, walk.Size{Height: 32}); err != nil {
+	if err := bar.SetMinMaxSize(walk.Size{Height: 40}, walk.Size{Height: 40}); err != nil {
 		return err
 	}
 	a.bar = bar
@@ -491,8 +492,9 @@ func (a *App) buildSessionWindow() error {
 	sessHBox.SetAlignment(walk.AlignHNearVNear)
 	sessBar.SetLayout(sessHBox)
 	a.sessBar = sessBar
-	_ = sessBar.SetBoundsPixels(walk.Rectangle{X: 8, Y: 8, Width: 528, Height: 34})
-	sessBar.SetBackground(themeBrush(activePalette.Surface))
+	// 尺寸与位置由 layoutSessionVideo 按 DPI 和按钮内容计算。
+	_ = sessBar.SetBoundsPixels(walk.Rectangle{X: 8, Y: 8, Width: 528, Height: 40})
+	sessBar.SetBackground(themeBrush(activePalette.BarBg))
 
 	grip, gerr := walk.NewLabel(sessBar)
 	if gerr == nil {
@@ -500,6 +502,9 @@ func (a *App) buildSessionWindow() error {
 		grip.SetTextAlignment(walk.AlignCenter)
 		grip.SetToolTipText(i18n.T("session.toolbar.drag"))
 		_ = grip.SetMinMaxSize(walk.Size{Width: 20}, walk.Size{Width: 20})
+		grip.SetBackground(themeBrush(activePalette.BarBg))
+		grip.SetTextColor(activePalette.BarText)
+		a.sessGrip = grip
 		a.attachBarDrag(grip)
 	}
 	a.attachBarDrag(sessBar)
@@ -508,27 +513,27 @@ func (a *App) buildSessionWindow() error {
 	if a.audioOn {
 		audioLabel = i18n.T("session.audio.on")
 	}
-	if a.btnQuality, err = newFlatButtonSized(sessBar,
+	if a.btnQuality, err = newOverlayButtonSized(sessBar,
 		i18n.T("session.quality", "mode", i18n.T("settings.quality."+qualityModes[a.qualityIdx])),
-		false, 128, 30, a.cycleQuality); err != nil {
+		128, 32, a.cycleQuality); err != nil {
 		return err
 	}
-	if a.btnAudio, err = newFlatButtonSized(sessBar, audioLabel, false, 92, 30, a.toggleAudio); err != nil {
+	if a.btnAudio, err = newOverlayButtonSized(sessBar, audioLabel, 92, 32, a.toggleAudio); err != nil {
 		return err
 	}
-	if a.btnSessionSettings, err = newFlatButtonSized(sessBar, i18n.T("session.settings"),
-		false, 68, 30, a.openSessionSettings); err != nil {
+	if a.btnSessionSettings, err = newOverlayButtonSized(sessBar, i18n.T("session.settings"),
+		68, 32, a.openSessionSettings); err != nil {
 		return err
 	}
-	if a.btnSessionFiles, err = newFlatButtonSized(sessBar, i18n.T("session.files"),
-		false, 68, 30, a.openFiles); err != nil {
+	if a.btnSessionFiles, err = newOverlayButtonSized(sessBar, i18n.T("session.files"),
+		68, 32, a.openFiles); err != nil {
 		return err
 	}
-	if a.btnSessionDisconnect, err = newFlatButtonSized(sessBar, i18n.T("session.disconnect"),
-		false, 68, 30, a.disconnect); err != nil {
+	if a.btnSessionDisconnect, err = newOverlayButtonSized(sessBar, i18n.T("session.disconnect"),
+		68, 32, a.disconnect); err != nil {
 		return err
 	}
-	if a.btnBarHide, err = newFlatButtonSized(sessBar, "×", false, 30, 30, func() {
+	if a.btnBarHide, err = newOverlayButtonSized(sessBar, "×", 30, 32, func() {
 		a.setSessionBarVisible(false)
 	}); err != nil {
 		return err
@@ -551,7 +556,7 @@ func (a *App) buildSessionWindow() error {
 		return err
 	}
 	footHBox := walk.NewHBoxLayout()
-	footHBox.SetMargins(walk.Margins{HNear: 8, VNear: 4, HFar: 8, VFar: 4})
+	footHBox.SetMargins(walk.Margins{HNear: 12, VNear: 5, HFar: 12, VFar: 5})
 	footHBox.SetSpacing(12)
 	foot.SetLayout(footHBox)
 	if a.sessInfo, err = walk.NewLinkLabel(foot); err != nil {
@@ -575,7 +580,7 @@ func (a *App) buildSessionWindow() error {
 		return err
 	}
 	if a.btnToolbarShow, err = newFlatButtonSized(foot, i18n.T("session.toolbar.show"),
-		false, 68, 24, a.toggleSessionBar); err != nil {
+		false, 76, 28, a.toggleSessionBar); err != nil {
 		return err
 	}
 	_ = a.btnToolbarShow.SetToolTipText(i18n.T("session.toolbar.show"))
@@ -656,13 +661,9 @@ func (a *App) layoutSessionVideo() {
 	if a.sessBar == nil {
 		return
 	}
-	bb := a.sessBar.BoundsPixels()
-	bw, bh := bb.Width, bb.Height
-	if bw <= 0 {
-		bw = 528
-	}
-	if bh <= 0 {
-		bh = 34
+	bw, bh := a.sessionBarSize()
+	if bw <= 0 || bh <= 0 {
+		return
 	}
 	if !a.barPlaced {
 		a.barX = (cb.Width - bw) / 2
@@ -691,6 +692,61 @@ func (a *App) layoutSessionVideo() {
 		a.barY = 0
 	}
 	_ = a.sessBar.SetBoundsPixels(walk.Rectangle{X: a.barX, Y: a.barY, Width: bw, Height: bh})
+	a.layoutSessionBarChildren(bh)
+}
+
+// sessionBarSize 计算悬浮工具条的像素尺寸：高度固定，宽度按按钮内容自适应。
+func (a *App) sessionBarSize() (bw, bh int) {
+	if a.sessBar == nil {
+		return 0, 0
+	}
+	dpi := a.sessBar.DPI()
+	padX := walk.IntFrom96DPI(6, dpi)
+	gap := walk.IntFrom96DPI(6, dpi)
+	children := a.sessBar.Children()
+	count := 0
+	for i := 0; i < children.Len(); i++ {
+		w := children.At(i)
+		if w == nil || !w.Visible() {
+			continue
+		}
+		bw += w.MinSizePixels().Width
+		count++
+	}
+	if count > 1 {
+		bw += gap * (count - 1)
+	}
+	bw += padX * 2
+	bh = walk.IntFrom96DPI(40, dpi)
+	return
+}
+
+// layoutSessionBarChildren 手动横向排列工具条内的按钮。
+// 悬浮工具条不在表单的布局树里（视频容器不参与栅格排版），它自己的 HBox
+// 布局永远不会执行，子控件会停在 0×0，表现为一块空白工具条。
+func (a *App) layoutSessionBarChildren(barHeight int) {
+	if a.sessBar == nil {
+		return
+	}
+	dpi := a.sessBar.DPI()
+	padX := walk.IntFrom96DPI(6, dpi)
+	padY := walk.IntFrom96DPI(4, dpi)
+	gap := walk.IntFrom96DPI(6, dpi)
+	h := barHeight - padY*2
+	if h <= 0 {
+		return
+	}
+	x := padX
+	children := a.sessBar.Children()
+	for i := 0; i < children.Len(); i++ {
+		w := children.At(i)
+		if w == nil || !w.Visible() {
+			continue
+		}
+		ms := w.MinSizePixels()
+		_ = w.SetBoundsPixels(walk.Rectangle{X: x, Y: padY, Width: ms.Width, Height: h})
+		x += ms.Width + gap
+	}
 }
 
 // moveSessionBar 把工具条移动到视频容器内指定像素位置。
