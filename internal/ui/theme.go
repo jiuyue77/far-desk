@@ -3,6 +3,8 @@
 package ui
 
 import (
+	"fmt"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -29,6 +31,7 @@ type themePalette struct {
 	AccentHover walk.Color
 	AccentText  walk.Color
 	Hover       walk.Color
+	Success     walk.Color // 在线/成功状态
 	VideoBg     walk.Color // 远程画面留边底色
 	Placeholder walk.Color // 无画面提示文字
 	// 悬浮工具条覆盖在画面上，保持深色以与任何窗口主题形成层次。
@@ -40,18 +43,19 @@ type themePalette struct {
 
 func lightPalette() themePalette {
 	return themePalette{
-		Bg:          walk.RGB(0xF4, 0xF6, 0xFB),
+		Bg:          walk.RGB(0xF4, 0xF5, 0xF7),
 		Surface:     walk.RGB(0xFF, 0xFF, 0xFF),
 		Field:       walk.RGB(0xFF, 0xFF, 0xFF),
-		Border:      walk.RGB(0xE1, 0xE7, 0xF0),
-		Text:        walk.RGB(0x13, 0x1A, 0x26),
-		Dim:         walk.RGB(0x6A, 0x77, 0x8C),
-		Accent:      walk.RGB(0x25, 0x63, 0xEB),
-		AccentHover: walk.RGB(0x1D, 0x4E, 0xD8),
+		Border:      walk.RGB(0xE3, 0xE6, 0xEA),
+		Text:        walk.RGB(0x1F, 0x23, 0x29),
+		Dim:         walk.RGB(0x6B, 0x72, 0x80),
+		Accent:      walk.RGB(0x00, 0x71, 0xFF),
+		AccentHover: walk.RGB(0x00, 0x62, 0xE0),
 		AccentText:  walk.RGB(0xFF, 0xFF, 0xFF),
-		Hover:       walk.RGB(0xE8, 0xF0, 0xFE),
+		Hover:       walk.RGB(0xEA, 0xF2, 0xFF),
+		Success:     walk.RGB(0x16, 0xA3, 0x4A),
 		VideoBg:     walk.RGB(0x0B, 0x0F, 0x16),
-		Placeholder: walk.RGB(0x94, 0xA3, 0xB8),
+		Placeholder: walk.RGB(0x9C, 0xA3, 0xAF),
 		BarBg:       walk.RGB(0x1B, 0x23, 0x32),
 		BarBorder:   walk.RGB(0x2E, 0x3A, 0x4E),
 		BarText:     walk.RGB(0xE8, 0xEE, 0xF8),
@@ -62,18 +66,19 @@ func lightPalette() themePalette {
 func darkPalette() themePalette {
 	return themePalette{
 		Dark:        true,
-		Bg:          walk.RGB(0x0D, 0x13, 0x1D),
-		Surface:     walk.RGB(0x14, 0x1C, 0x29),
-		Field:       walk.RGB(0x0F, 0x17, 0x24),
-		Border:      walk.RGB(0x22, 0x30, 0x47),
-		Text:        walk.RGB(0xE9, 0xEF, 0xF9),
-		Dim:         walk.RGB(0x85, 0x95, 0xAD),
-		Accent:      walk.RGB(0x3B, 0x82, 0xF6),
-		AccentHover: walk.RGB(0x60, 0xA5, 0xFA),
+		Bg:          walk.RGB(0x1B, 0x1D, 0x21),
+		Surface:     walk.RGB(0x24, 0x26, 0x2B),
+		Field:       walk.RGB(0x1F, 0x21, 0x26),
+		Border:      walk.RGB(0x34, 0x37, 0x3D),
+		Text:        walk.RGB(0xE6, 0xE8, 0xEB),
+		Dim:         walk.RGB(0x9C, 0xA3, 0xAF),
+		Accent:      walk.RGB(0x4C, 0x9A, 0xFF),
+		AccentHover: walk.RGB(0x6F, 0xB0, 0xFF),
 		AccentText:  walk.RGB(0xFF, 0xFF, 0xFF),
-		Hover:       walk.RGB(0x1A, 0x25, 0x36),
-		VideoBg:     walk.RGB(0x07, 0x0A, 0x10),
-		Placeholder: walk.RGB(0x83, 0x93, 0xAB),
+		Hover:       walk.RGB(0x2B, 0x2F, 0x36),
+		Success:     walk.RGB(0x22, 0xC5, 0x5E),
+		VideoBg:     walk.RGB(0x0B, 0x0D, 0x10),
+		Placeholder: walk.RGB(0x7C, 0x84, 0x90),
 		BarBg:       walk.RGB(0x1A, 0x23, 0x32),
 		BarBorder:   walk.RGB(0x31, 0x40, 0x5A),
 		BarText:     walk.RGB(0xEA, 0xF1, 0xFB),
@@ -113,6 +118,101 @@ func systemPrefersDark() bool {
 		return false
 	}
 	return v == 0
+}
+
+var (
+	treeNotifyMu    sync.Mutex
+	treeNotifyPrev  = map[win.HWND]uintptr{}
+	treeNotifyChild = map[win.HWND]win.HWND{}
+
+	treeSelBg   = walk.RGB(0x00, 0x71, 0xFF)
+	treeSelText = walk.RGB(0xFF, 0xFF, 0xFF)
+)
+
+var treeWndProcPtr = syscall.NewCallback(treeNotifyProc)
+
+// nmTreeCustomDraw 对应 NMTVCUSTOMDRAW（lxn/win 未提供该结构）。
+type nmTreeCustomDraw struct {
+	win.NMCUSTOMDRAW
+	ClrText   win.COLORREF
+	ClrTextBk win.COLORREF
+	ILevel    int32
+}
+
+// installTreeFullRowSelect 用 custom draw 实现 TreeView 整行选中。
+// SysTreeView32 没有 ListView 那样的 FULLROWSELECT 原生样式。
+// WM_NOTIFY 由父窗口接收，因此子类化父容器而不是树本身。
+func installTreeFullRowSelect(tv *walk.TreeView) {
+	parent := tv.Parent()
+	if parent == nil {
+		return
+	}
+	h := parent.Handle()
+	treeNotifyMu.Lock()
+	_, ok := treeNotifyPrev[h]
+	treeNotifyChild[h] = tv.Handle()
+	treeNotifyMu.Unlock()
+	if ok {
+		return
+	}
+	prev := win.SetWindowLongPtr(h, win.GWLP_WNDPROC, treeWndProcPtr)
+	treeNotifyMu.Lock()
+	treeNotifyPrev[h] = prev
+	treeNotifyMu.Unlock()
+}
+
+func treeNotifyProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
+	if msg == win.WM_NOTIFY && lParam != 0 {
+		nm := (*win.NMHDR)(unsafe.Pointer(lParam))
+		treeNotifyMu.Lock()
+		child := treeNotifyChild[hwnd]
+		prev := treeNotifyPrev[hwnd]
+		treeNotifyMu.Unlock()
+		if child != 0 && nm.HwndFrom == child && nm.Code == win.NM_CUSTOMDRAW {
+			cd := (*nmTreeCustomDraw)(unsafe.Pointer(lParam))
+			switch cd.DwDrawStage {
+			case win.CDDS_PREPAINT:
+				return win.CDRF_NOTIFYITEMDRAW
+			case win.CDDS_ITEMPREPAINT:
+				if cd.UItemState&win.CDIS_SELECTED != 0 {
+					var rc win.RECT
+					win.GetClientRect(nm.HwndFrom, &rc)
+					view.FillRect(windows.Handle(cd.Hdc), 0, int(cd.Rc.Top),
+						int(rc.Right), int(cd.Rc.Bottom-cd.Rc.Top), uint32(treeSelBg))
+					// 清掉选中标志，避免系统再画一层宽度只覆盖文字的底色。
+					cd.UItemState &^= win.CDIS_SELECTED
+					cd.ClrText = win.COLORREF(treeSelText)
+					cd.ClrTextBk = win.COLORREF(treeSelBg)
+					return win.CDRF_NEWFONT
+				}
+			}
+		}
+		if prev == 0 {
+			return win.DefWindowProc(hwnd, msg, wParam, lParam)
+		}
+		return win.CallWindowProc(prev, hwnd, msg, wParam, lParam)
+	}
+	treeNotifyMu.Lock()
+	prev := treeNotifyPrev[hwnd]
+	treeNotifyMu.Unlock()
+	if prev == 0 {
+		return win.DefWindowProc(hwnd, msg, wParam, lParam)
+	}
+	return win.CallWindowProc(prev, hwnd, msg, wParam, lParam)
+}
+
+// setTreeSelectionColors 在切换主题时同步整行选中的配色。
+func setTreeSelectionColors(bg, fg walk.Color) {
+	treeSelBg, treeSelText = bg, fg
+}
+
+// setCueBanner 设置输入框占位文字；与 Walk 默认实现不同，获得焦点时也保持显示。
+func setCueBanner(le *walk.LineEdit, text string) {
+	p, err := syscall.UTF16PtrFromString(text)
+	if err != nil {
+		return
+	}
+	le.SendMessage(win.EM_SETCUEBANNER, 1, uintptr(unsafe.Pointer(p)))
 }
 
 // themeBrush 为指定颜色创建实心画刷。
@@ -174,11 +274,12 @@ func effectiveBg(w walk.Window, p themePalette) walk.Color {
 		return p.Bg
 	case *walk.Composite:
 		switch c.Name() {
-		case "card":
+		case "card", "topbar":
 			return p.Surface
 		case "accent":
 			return p.Accent
-		case "divider":
+		case "divider", "outline":
+			// outline 作为 1px 描边容器，内部再放 card。
 			return p.Border
 		case "field":
 			// 输入框外框 Composite 填充边框色，内嵌 LineEdit 四周留出 1px 描边。
@@ -229,8 +330,14 @@ func themeWidget(w walk.Window, p themePalette) {
 	switch c := w.(type) {
 	case *walk.TreeView:
 		c.SetBackground(themeBrush(p.Surface))
+		removeEditEdges(c.Handle())
 		win.SendMessage(c.Handle(), win.TVM_SETBKCOLOR, 0, uintptr(p.Surface))
 		win.SendMessage(c.Handle(), win.TVM_SETTEXTCOLOR, 0, uintptr(p.Text))
+		// 行高 30、缩进 16、整行选中：贴近现代列表的呼吸感。
+		c.SetItemHeight(walk.IntFrom96DPI(30, c.DPI()))
+		win.SendMessage(c.Handle(), win.TVM_SETINDENT, uintptr(walk.IntFrom96DPI(16, c.DPI())), 0)
+		setTreeSelectionColors(p.Accent, p.AccentText)
+		installTreeFullRowSelect(c)
 	case *walk.TableView:
 		c.SetBackground(themeBrush(p.Surface))
 	case *walk.LineEdit:
@@ -297,13 +404,15 @@ func (s *themeStyler) StyleCell(style *walk.CellStyle) {
 type flatButton struct {
 	*walk.CustomWidget
 
-	text    string
-	primary bool
-	overlay bool // 深色悬浮工具条上的浅色按钮
-	enabled bool
-	hover   bool
-	pressed bool
-	onClick func()
+	text     string
+	icon     string
+	iconSize int // 逻辑像素，0 表示默认 16
+	primary  bool
+	overlay  bool // 深色悬浮工具条上的浅色按钮
+	enabled  bool
+	hover    bool
+	pressed  bool
+	onClick  func()
 }
 
 func newFlatButton(parent walk.Container, text string, primary bool, onClick func()) (*flatButton, error) {
@@ -318,6 +427,27 @@ func newFlatButtonSized(parent walk.Container, text string, primary bool, width,
 // newOverlayButtonSized 创建悬浮工具条上的深色按钮。
 func newOverlayButtonSized(parent walk.Container, text string, width, height int, onClick func()) (*flatButton, error) {
 	return newFlatButtonStyle(parent, text, false, true, width, height, onClick)
+}
+
+// newFlatButtonIconSized 创建带左侧矢量图标的扁平按钮。
+func newFlatButtonIconSized(parent walk.Container, text, icon string, primary bool, width, height int, onClick func()) (*flatButton, error) {
+	b, err := newFlatButtonStyle(parent, text, primary, false, width, height, onClick)
+	if err != nil {
+		return nil, err
+	}
+	b.icon = icon
+	return b, nil
+}
+
+// newFlatIconButton 创建纯图标按钮（悬停显示提示）。
+func newFlatIconButton(parent walk.Container, icon string, width, height int, tooltip string, onClick func()) (*flatButton, error) {
+	b, err := newFlatButtonStyle(parent, "", false, false, width, height, onClick)
+	if err != nil {
+		return nil, err
+	}
+	b.icon = icon
+	_ = b.SetToolTipText(tooltip)
+	return b, nil
 }
 
 func newFlatButtonStyle(parent walk.Container, text string, primary, overlay bool, width, height int, onClick func()) (*flatButton, error) {
@@ -357,6 +487,229 @@ func newFlatButtonStyle(parent walk.Container, text string, primary, overlay boo
 		}
 	})
 	return b, nil
+}
+
+// drawIcon 在 size×size 区域内按 24×24 网格绘制矢量图标。
+func drawIcon(hdc windows.Handle, name string, x, y, size int, color uint32) {
+	if size <= 0 {
+		return
+	}
+	px := func(v int) int { return x + v*size/24 }
+	py := func(v int) int { return y + v*size/24 }
+	stroke := size / 11
+	if stroke < 1 {
+		stroke = 1
+	}
+	switch name {
+	case "plus":
+		view.DrawLine(hdc, px(12), py(5), px(12), py(19), stroke, color)
+		view.DrawLine(hdc, px(5), py(12), px(19), py(12), stroke, color)
+	case "folder":
+		view.DrawPolyline(hdc, []view.Point{
+			{px(3), py(19)}, {px(3), py(6)}, {px(9), py(6)}, {px(11), py(9)},
+			{px(21), py(9)}, {px(21), py(19)}, {px(3), py(19)},
+		}, stroke, color)
+		view.DrawLine(hdc, px(15), py(11), px(15), py(17), stroke, color)
+		view.DrawLine(hdc, px(12), py(14), px(18), py(14), stroke, color)
+	case "settings":
+		for _, ly := range []int{7, 12, 17} {
+			view.DrawLine(hdc, px(4), py(ly), px(20), py(ly), stroke, color)
+		}
+		r := size / 10
+		if r < 1 {
+			r = 1
+		}
+		view.FillCircle(hdc, px(9), py(7), r, color)
+		view.FillCircle(hdc, px(15), py(12), r, color)
+		view.FillCircle(hdc, px(7), py(17), r, color)
+	case "search":
+		view.StrokeCircle(hdc, px(10), py(10), size*6/24, stroke, color)
+		view.DrawLine(hdc, px(15), py(15), px(20), py(20), stroke, color)
+	case "chevron":
+		view.DrawPolyline(hdc, []view.Point{{px(7), py(10)}, {px(12), py(15)}, {px(17), py(10)}}, stroke, color)
+	case "monitor":
+		view.StrokeRoundRect(hdc, px(3), py(4), px(21)-px(3), py(17)-py(4), size*2/24, stroke, color)
+		view.DrawLine(hdc, px(12), py(17), px(12), py(20), stroke, color)
+		view.DrawLine(hdc, px(8), py(20), px(16), py(20), stroke, color)
+	}
+}
+
+// brandWidget 顶部工作台的品牌区：集成 Logo、产品名与副标题。
+type brandWidget struct {
+	*walk.CustomWidget
+}
+
+func newBrandWidget(parent walk.Container) (*brandWidget, error) {
+	b := &brandWidget{}
+	cw, err := walk.NewCustomWidgetPixels(parent, 0, b.paint)
+	if err != nil {
+		return nil, err
+	}
+	b.CustomWidget = cw
+	cw.SetPaintMode(walk.PaintNoErase)
+	cw.SetInvalidatesOnResize(true)
+	return b, nil
+}
+
+func (b *brandWidget) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
+	p := activePalette
+	cb := b.ClientBoundsPixels()
+	w, h := int(cb.Width), int(cb.Height)
+	hdc := windows.Handle(canvas.HDC())
+	dpi := canvas.DPI()
+	view.FillRect(hdc, 0, 0, w, h, uint32(effectiveBg(b.Parent(), p)))
+
+	logo := 26 * dpi / 96
+	ly := (h - logo) / 2
+	view.FillRoundRect(hdc, 0, ly, logo, logo, 7*dpi/96, uint32(p.Accent), uint32(p.Accent))
+	drawIcon(hdc, "monitor", 4*dpi/96, ly+4*dpi/96, logo-8*dpi/96, uint32(p.AccentText))
+
+	tx := logo + 8*dpi/96
+	titleH := h * 9 / 16
+	view.DrawTextLeftWeight(hdc, tx, -1, w-tx, titleH+1, 17*dpi/96, "FarDesk", uint32(p.Text), 600)
+	view.DrawTextLeft(hdc, tx, titleH-2*dpi/96, w-tx, h-titleH+2*dpi/96, 10*dpi/96, i18n.T("app.subtitle"), uint32(p.Dim))
+	return nil
+}
+
+// statusPill 顶部工作台的在线状态胶囊。
+type statusPill struct {
+	*walk.CustomWidget
+
+	online int
+	total  int
+}
+
+func newStatusPill(parent walk.Container) (*statusPill, error) {
+	s := &statusPill{}
+	cw, err := walk.NewCustomWidgetPixels(parent, 0, s.paint)
+	if err != nil {
+		return nil, err
+	}
+	s.CustomWidget = cw
+	cw.SetPaintMode(walk.PaintNoErase)
+	cw.SetInvalidatesOnResize(true)
+	return s, nil
+}
+
+// SetStats 更新在线/总数并重绘。
+func (s *statusPill) SetStats(online, total int) {
+	if s.online == online && s.total == total {
+		return
+	}
+	s.online, s.total = online, total
+	s.Invalidate()
+}
+
+func (s *statusPill) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
+	p := activePalette
+	cb := s.ClientBoundsPixels()
+	w, h := int(cb.Width), int(cb.Height)
+	hdc := windows.Handle(canvas.HDC())
+	dpi := canvas.DPI()
+	view.FillRect(hdc, 0, 0, w, h, uint32(effectiveBg(s.Parent(), p)))
+
+	pillH := 24 * dpi / 96
+	y := (h - pillH) / 2
+	view.FillRoundRect(hdc, 0, y, w, pillH, pillH/2, uint32(p.Hover), uint32(p.Border))
+
+	dot := 8 * dpi / 96
+	cx := 12 * dpi / 96
+	dotColor := p.Dim
+	if s.online > 0 {
+		dotColor = p.Success
+	}
+	view.FillCircle(hdc, cx, h/2, dot/2, uint32(dotColor))
+
+	textX := cx + dot/2 + 6*dpi/96
+	text := i18n.T("home.stats", "online", fmt.Sprint(s.online), "total", fmt.Sprint(s.total))
+	view.DrawTextLeft(hdc, textX, 0, w-textX-8*dpi/96, h, 12*dpi/96, text, uint32(p.Text))
+	return nil
+}
+
+// searchIconWidget 搜索框左侧的放大镜图标。
+type searchIconWidget struct {
+	*walk.CustomWidget
+}
+
+func newSearchIconWidget(parent walk.Container) (*searchIconWidget, error) {
+	s := &searchIconWidget{}
+	cw, err := walk.NewCustomWidgetPixels(parent, 0, s.paint)
+	if err != nil {
+		return nil, err
+	}
+	s.CustomWidget = cw
+	cw.SetPaintMode(walk.PaintNoErase)
+	cw.SetInvalidatesOnResize(true)
+	_ = cw.SetMinMaxSize(walk.Size{Width: 30, Height: 30}, walk.Size{Width: 30, Height: 30})
+	return s, nil
+}
+
+func (s *searchIconWidget) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
+	p := activePalette
+	cb := s.ClientBoundsPixels()
+	w, h := int(cb.Width), int(cb.Height)
+	hdc := windows.Handle(canvas.HDC())
+	dpi := canvas.DPI()
+	view.FillRect(hdc, 0, 0, w, h, uint32(effectiveBg(s.Parent(), p)))
+	icon := 16 * dpi / 96
+	drawIcon(hdc, "search", (w-icon)/2, (h-icon)/2, icon, uint32(p.Dim))
+	return nil
+}
+
+// emptyStateView 设备卡片的空状态：居中图标 + 提示文字。
+type emptyStateView struct {
+	*walk.CustomWidget
+
+	text string
+}
+
+func newEmptyStateView(parent walk.Container) (*emptyStateView, error) {
+	e := &emptyStateView{}
+	cw, err := walk.NewCustomWidgetPixels(parent, 0, e.paint)
+	if err != nil {
+		return nil, err
+	}
+	e.CustomWidget = cw
+	cw.SetPaintMode(walk.PaintNoErase)
+	cw.SetInvalidatesOnResize(true)
+	return e, nil
+}
+
+// SetText 更新空状态提示。
+func (e *emptyStateView) SetText(s string) {
+	if e.text == s {
+		return
+	}
+	e.text = s
+	e.Invalidate()
+}
+
+func (e *emptyStateView) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
+	p := activePalette
+	cb := e.ClientBoundsPixels()
+	w, h := int(cb.Width), int(cb.Height)
+	hdc := windows.Handle(canvas.HDC())
+	dpi := canvas.DPI()
+	view.FillRect(hdc, 0, 0, w, h, uint32(p.Surface))
+
+	iconSize := 64 * dpi / 96
+	gap := 14 * dpi / 96
+	textH := 24 * dpi / 96
+	iy := (h - iconSize - gap - textH) / 2
+	if iy < 8 {
+		iy = 8
+	}
+	ix := (w - iconSize) / 2
+	drawIcon(hdc, "monitor", ix, iy, iconSize, uint32(p.Dim))
+
+	badge := 24 * dpi / 96
+	bx := ix + iconSize - badge + 2*dpi/96
+	by := iy + iconSize - badge + 2*dpi/96
+	view.FillCircle(hdc, bx+badge/2, by+badge/2, badge/2, uint32(p.Accent))
+	drawIcon(hdc, "plus", bx+badge/4, by+badge/4, badge/2, uint32(p.AccentText))
+
+	view.DrawTextCentered(hdc, 0, iy+iconSize+gap, w, textH, 13*dpi/96, e.text, uint32(p.Dim))
+	return nil
 }
 
 // trackHoverAfterMove 光标离开控件后清除悬停态（Walk 未暴露 MouseLeave 事件）。
@@ -428,13 +781,40 @@ func (b *flatButton) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 	}
 
 	view.FillRect(hdc, 0, 0, w, h, uint32(back))
-	radius := 8 * canvas.DPI() / 96
+	radius := 6 * canvas.DPI() / 96
 	view.FillRoundRect(hdc, 0, 0, w, h, radius, uint32(fill), uint32(border))
 	size := 14 * canvas.DPI() / 96
 	if size < 12 {
 		size = 12
 	}
-	view.DrawTextCentered(hdc, 0, 0, w, h, size, b.text, uint32(text))
+	textW := view.TextWidth(hdc, size, b.text)
+	iconSize := b.iconSize
+	if iconSize <= 0 {
+		iconSize = 16
+	}
+	iconSize = iconSize * canvas.DPI() / 96
+	gap := 6 * canvas.DPI() / 96
+	total := textW
+	if b.icon != "" {
+		total += iconSize
+		if b.text != "" {
+			total += gap
+		}
+	}
+	x := (w - total) / 2
+	if x < 2 {
+		x = 2
+	}
+	if b.icon != "" {
+		drawIcon(hdc, b.icon, x, (h-iconSize)/2, iconSize, uint32(text))
+		x += iconSize
+		if b.text != "" {
+			x += gap
+		}
+	}
+	if b.text != "" {
+		view.DrawTextLeft(hdc, x, 0, textW+4, h, size, b.text, uint32(text))
+	}
 	return nil
 }
 

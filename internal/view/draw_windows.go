@@ -75,39 +75,92 @@ const (
 )
 
 var (
-	procCreateFontW  = gdi32.NewProc("CreateFontW")
-	procSetTextColor = gdi32.NewProc("SetTextColor")
-	procSetBkMode    = gdi32.NewProc("SetBkMode")
-	procDrawTextW    = user32.NewProc("DrawTextW")
+	procCreateFontW         = gdi32.NewProc("CreateFontW")
+	procSetTextColor        = gdi32.NewProc("SetTextColor")
+	procSetBkMode           = gdi32.NewProc("SetBkMode")
+	procDrawTextW           = user32.NewProc("DrawTextW")
+	procGetTextExtentPointW = gdi32.NewProc("GetTextExtentPoint32W")
 )
 
 // DrawTextCentered 在指定矩形内居中绘制单行文本。
 // size 为字号（像素），color 为 COLORREF（0x00BBGGRR）。
 func DrawTextCentered(hdc windows.Handle, x, y, w, h, size int, text string, color uint32) {
-	drawText(hdc, x, y, w, h, size, text, color, dtCenter|dtVCenter|dtSingleLine|dtNoPrefix)
+	drawText(hdc, x, y, w, h, size, text, color, 400, dtCenter|dtVCenter|dtSingleLine|dtNoPrefix)
 }
 
 // DrawTextLeft 在指定矩形内左对齐绘制单行文本，超出宽度以省略号截断。
 func DrawTextLeft(hdc windows.Handle, x, y, w, h, size int, text string, color uint32) {
-	drawText(hdc, x, y, w, h, size, text, color, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis|dtNoPrefix)
+	drawText(hdc, x, y, w, h, size, text, color, 400, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis|dtNoPrefix)
 }
 
-func drawText(hdc windows.Handle, x, y, w, h, size int, text string, color uint32, flags uintptr) {
+// DrawTextCenteredWeight 同 DrawTextCentered，可指定字重（400 常规、600 半粗）。
+func DrawTextCenteredWeight(hdc windows.Handle, x, y, w, h, size int, text string, color uint32, weight int) {
+	drawText(hdc, x, y, w, h, size, text, color, weight, dtCenter|dtVCenter|dtSingleLine|dtNoPrefix)
+}
+
+// DrawTextLeftWeight 同 DrawTextLeft，可指定字重（400 常规、600 半粗）。
+func DrawTextLeftWeight(hdc windows.Handle, x, y, w, h, size int, text string, color uint32, weight int) {
+	drawText(hdc, x, y, w, h, size, text, color, weight, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis|dtNoPrefix)
+}
+
+// TextWidth 返回指定字号下单行文本的像素宽度，用于图标+文字组合居中。
+func TextWidth(hdc windows.Handle, size int, text string) int {
+	if text == "" {
+		return 0
+	}
+	if size < 9 {
+		size = 9
+	}
+	font := createUIFont(size, 400)
+	if font == 0 {
+		return 0
+	}
+	oldFont, _, _ := procSelectObject.Call(uintptr(hdc), font)
+	str, err := windows.UTF16FromString(text)
+	var sz struct{ cx, cy int32 }
+	if err == nil && len(str) > 1 {
+		_, _, _ = procGetTextExtentPointW.Call(
+			uintptr(hdc),
+			uintptr(unsafe.Pointer(&str[0])),
+			uintptr(len(str)-1),
+			uintptr(unsafe.Pointer(&sz)),
+		)
+		runtime.KeepAlive(str)
+	}
+	_, _, _ = procSelectObject.Call(uintptr(hdc), oldFont)
+	_, _, _ = procDeleteObject.Call(font)
+	return int(sz.cx)
+}
+
+// createUIFont 创建与界面文字一致的字体，调用方负责 DeleteObject。
+func createUIFont(size, weight int) uintptr {
+	if size < 9 {
+		size = 9
+	}
+	if weight <= 0 {
+		weight = 400
+	}
+	face, err := windows.UTF16PtrFromString("Microsoft YaHei UI")
+	if err != nil {
+		return 0
+	}
+	font, _, _ := procCreateFontW.Call(
+		uintptr(int32(-size)), 0, 0, 0, uintptr(weight),
+		0, 0, 0, defaultCharset, 0, 0, cleartypeQuality, 0,
+		uintptr(unsafe.Pointer(face)),
+	)
+	runtime.KeepAlive(face)
+	return font
+}
+
+func drawText(hdc windows.Handle, x, y, w, h, size int, text string, color uint32, weight int, flags uintptr) {
 	if text == "" || w <= 0 || h <= 0 {
 		return
 	}
 	if size < 9 {
 		size = 9
 	}
-	face, err := windows.UTF16PtrFromString("Microsoft YaHei UI")
-	if err != nil {
-		return
-	}
-	font, _, _ := procCreateFontW.Call(
-		uintptr(int32(-size)), 0, 0, 0, 400,
-		0, 0, 0, defaultCharset, 0, 0, cleartypeQuality, 0,
-		uintptr(unsafe.Pointer(face)),
-	)
+	font := createUIFont(size, weight)
 	if font == 0 {
 		return
 	}
@@ -132,7 +185,6 @@ func drawText(hdc windows.Handle, x, y, w, h, size int, text string, color uint3
 	_, _, _ = procSetTextColor.Call(uintptr(hdc), oldColor)
 	_, _, _ = procSelectObject.Call(uintptr(hdc), oldFont)
 	_, _, _ = procDeleteObject.Call(font)
-	runtime.KeepAlive(face)
 }
 
 // FillRect 用 COLORREF（0x00BBGGRR）填充矩形。

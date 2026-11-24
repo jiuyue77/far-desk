@@ -41,7 +41,7 @@ import (
 )
 
 // Version 主控端版本
-const Version = "0.8.6"
+const Version = "0.8.7"
 
 // tbButton 按钮条中的按钮与其对应菜单动作。
 type tbButton struct {
@@ -58,19 +58,27 @@ type textBinding struct {
 
 // App 应用状态
 type App struct {
-	mw   *walk.MainWindow
-	bar  *walk.Composite
-	icon *walk.Icon
+	mw        *walk.MainWindow
+	topbar    *walk.Composite
+	bar       *walk.Composite
+	icon      *walk.Icon
+	brand     *brandWidget
+	pill      *statusPill
+	search    *walk.LineEdit
+	emptyView *emptyStateView
+	card      *walk.Composite
+	cardGrid  *walk.GridLayout
+	filter    string
 
-	settings  store.Settings
-	devices   *devmgr.Manager
-	tree      *deviceTree
-	treeView  *walk.TreeView
-	emptyHint *walk.Label
-	remote    *remoteView
-	status    *walk.Label
-	info      *walk.LinkLabel
-	quality   *walk.Label
+	settings    store.Settings
+	devices     *devmgr.Manager
+	tree        *deviceTree
+	treeView    *walk.TreeView
+	remote      *remoteView
+	status      *walk.Label
+	info        *walk.LinkLabel
+	quality     *walk.Label
+	settingsBtn *flatButton
 
 	actAddDevice   *walk.Action
 	actAddGroup    *walk.Action
@@ -329,29 +337,145 @@ func (a *App) buildWindow() error {
 	if err != nil {
 		return err
 	}
-	// 三行网格：按钮条 / 主体 / 信息栏，只有主体吃掉富余高度。
+	// 三行网格：顶部工作台 / 设备卡片 / 信息栏，只有卡片吃掉富余高度。
 	grid := walk.NewGridLayout()
-	grid.SetMargins(walk.Margins{HNear: 10, VNear: 10, HFar: 10, VFar: 10})
-	grid.SetSpacing(8)
+	grid.SetMargins(walk.Margins{})
+	grid.SetSpacing(0)
 	content.SetLayout(grid)
 
-	// 顶部工具按钮条
-	bar, err := walk.NewComposite(content)
+	// 顶部工作台：品牌、在线胶囊、搜索、添加与设置。
+	top, err := walk.NewComposite(content)
 	if err != nil {
 		return err
 	}
-	barHBox := walk.NewHBoxLayout()
-	barHBox.SetMargins(walk.Margins{})
-	barHBox.SetSpacing(8)
-	bar.SetLayout(barHBox)
-	if err := bar.SetMinMaxSize(walk.Size{Height: 40}, walk.Size{Height: 40}); err != nil {
+	top.SetName("topbar")
+	topHBox := walk.NewHBoxLayout()
+	topHBox.SetMargins(walk.Margins{HNear: 16, VNear: 10, HFar: 12, VFar: 10})
+	topHBox.SetSpacing(10)
+	top.SetLayout(topHBox)
+	if err := top.SetMinMaxSize(walk.Size{Height: 52}, walk.Size{Height: 52}); err != nil {
 		return err
 	}
-	a.bar = bar
+	a.topbar = top
 
-	// 主体：设备列表（远程画面与会话工具条在独立的会话窗口里）。
+	if a.brand, err = newBrandWidget(top); err != nil {
+		return err
+	}
+	_ = a.brand.SetMinMaxSize(walk.Size{Width: 140, Height: 32}, walk.Size{Width: 140, Height: 32})
+
+	if a.pill, err = newStatusPill(top); err != nil {
+		return err
+	}
+	_ = a.pill.SetMinMaxSize(walk.Size{Width: 128, Height: 32}, walk.Size{Width: 128, Height: 32})
+	_ = a.pill.SetToolTipText(i18n.T("app.listening", "port", fmt.Sprint(a.settings.ListenPort), "dataPort", fmt.Sprint(a.settings.DataPort)))
+
+	if _, err = walk.NewHSpacer(top); err != nil {
+		return err
+	}
+
+	// 搜索框：外层 1px 描边，左侧放大镜，内嵌 LineEdit。
+	searchFrame, err := walk.NewComposite(top)
+	if err != nil {
+		return err
+	}
+	searchFrame.SetName("field")
+	searchBox := walk.NewHBoxLayout()
+	searchBox.SetMargins(walk.Margins{HNear: 1, VNear: 1, HFar: 1, VFar: 1})
+	searchBox.SetSpacing(0)
+	searchFrame.SetLayout(searchBox)
+	if err := searchFrame.SetMinMaxSize(walk.Size{Width: 240, Height: 32}, walk.Size{Width: 240, Height: 32}); err != nil {
+		return err
+	}
+	if _, err = newSearchIconWidget(searchFrame); err != nil {
+		return err
+	}
+	edit, err := walk.NewLineEdit(searchFrame)
+	if err != nil {
+		return err
+	}
+	removeEditEdges(edit.Handle())
+	_ = edit.SetMinMaxSize(walk.Size{Width: 206, Height: 22}, walk.Size{Width: 206, Height: 22})
+	setCueBanner(edit, i18n.T("home.search"))
+	edit.TextChanged().Attach(func() { a.setFilter(edit.Text()) })
+	edit.KeyDown().Attach(func(key walk.Key) {
+		if key == walk.KeyEscape {
+			_ = edit.SetText("")
+		}
+	})
+	a.search = edit
+
+	// 操作区在窗口显示后由 buildChrome 填充。
+	actions, err := walk.NewComposite(top)
+	if err != nil {
+		return err
+	}
+	actionBox := walk.NewHBoxLayout()
+	actionBox.SetMargins(walk.Margins{})
+	actionBox.SetSpacing(8)
+	actions.SetLayout(actionBox)
+	if err := actions.SetMinMaxSize(walk.Size{Height: 32}, walk.Size{Height: 32}); err != nil {
+		return err
+	}
+	a.bar = actions
+
+	// 设备卡片：Bg 上 1px 描边的白色面板。
 	body, err := walk.NewComposite(content)
 	if err != nil {
+		return err
+	}
+	bodyBox := walk.NewGridLayout()
+	bodyBox.SetMargins(walk.Margins{HNear: 12, VNear: 10, HFar: 12, VFar: 4})
+	bodyBox.SetSpacing(0)
+	body.SetLayout(bodyBox)
+	outline, err := walk.NewComposite(body)
+	if err != nil {
+		return err
+	}
+	outline.SetName("outline")
+	outlineBox := walk.NewGridLayout()
+	outlineBox.SetMargins(walk.Margins{HNear: 1, VNear: 1, HFar: 1, VFar: 1})
+	outlineBox.SetSpacing(0)
+	outline.SetLayout(outlineBox)
+	card, err := walk.NewComposite(outline)
+	if err != nil {
+		return err
+	}
+	card.SetName("card")
+	cardGrid := walk.NewGridLayout()
+	cardGrid.SetMargins(walk.Margins{})
+	cardGrid.SetSpacing(0)
+	card.SetLayout(cardGrid)
+	a.card = card
+	a.cardGrid = cardGrid
+
+	tv, err := walk.NewTreeView(card)
+	if err != nil {
+		return err
+	}
+	a.treeView = tv
+	a.tree = newDeviceTree()
+	if err := tv.SetModel(a.tree); err != nil {
+		return err
+	}
+	tv.CurrentItemChanged().Attach(func() { a.updateActions() })
+	tv.ItemActivated().Attach(func() { a.connectSelected() })
+
+	if a.emptyView, err = newEmptyStateView(card); err != nil {
+		return err
+	}
+	a.emptyView.SetVisible(false)
+
+	// 网格统一拉伸单元格内容，避免 BoxLayout 的交叉轴对齐导致卡片不占满。
+	if err := bodyBox.SetRange(outline, walk.Rectangle{X: 0, Y: 0, Width: 1, Height: 1}); err != nil {
+		return err
+	}
+	if err := outlineBox.SetRange(card, walk.Rectangle{X: 0, Y: 0, Width: 1, Height: 1}); err != nil {
+		return err
+	}
+	if err := cardGrid.SetRange(tv, walk.Rectangle{X: 0, Y: 0, Width: 1, Height: 1}); err != nil {
+		return err
+	}
+	if err := cardGrid.SetRange(a.emptyView, walk.Rectangle{X: 0, Y: 0, Width: 1, Height: 1}); err != nil {
 		return err
 	}
 
@@ -362,9 +486,12 @@ func (a *App) buildWindow() error {
 	}
 	footHBox := walk.NewHBoxLayout()
 	// 上下留白撑出与现代界面相符的状态栏高度（Label 自身高度不可控）。
-	footHBox.SetMargins(walk.Margins{VNear: 5, VFar: 5})
+	footHBox.SetMargins(walk.Margins{HNear: 16, VNear: 5, HFar: 16, VFar: 5})
 	footHBox.SetSpacing(12)
 	footer.SetLayout(footHBox)
+	if err := footer.SetMinMaxSize(walk.Size{Height: 30}, walk.Size{Height: 30}); err != nil {
+		return err
+	}
 	if a.status, err = walk.NewLabel(footer); err != nil {
 		return err
 	}
@@ -401,7 +528,7 @@ func (a *App) buildWindow() error {
 	}
 	a.setStatus(i18n.T("app.listening", "port", fmt.Sprint(a.settings.ListenPort), "dataPort", fmt.Sprint(a.settings.DataPort)))
 
-	if err := grid.SetRange(bar, walk.Rectangle{X: 0, Y: 0, Width: 1, Height: 1}); err != nil {
+	if err := grid.SetRange(top, walk.Rectangle{X: 0, Y: 0, Width: 1, Height: 1}); err != nil {
 		return err
 	}
 	if err := grid.SetRange(body, walk.Rectangle{X: 0, Y: 1, Width: 1, Height: 1}); err != nil {
@@ -410,33 +537,10 @@ func (a *App) buildWindow() error {
 	if err := grid.SetRange(footer, walk.Rectangle{X: 0, Y: 2, Width: 1, Height: 1}); err != nil {
 		return err
 	}
-	// 行 1 吃掉几乎全部富余高度。
 	for row, factor := range []int{1, 1000, 1} {
 		if err := grid.SetRowStretchFactor(row, factor); err != nil {
 			return err
 		}
-	}
-	body.SetLayout(walk.NewVBoxLayout())
-
-	tv, err := walk.NewTreeView(body)
-	if err != nil {
-		return err
-	}
-	a.treeView = tv
-	a.tree = newDeviceTree()
-	if err := tv.SetModel(a.tree); err != nil {
-		return err
-	}
-	tv.CurrentItemChanged().Attach(func() { a.updateActions() })
-	tv.ItemActivated().Attach(func() { a.connectSelected() })
-
-	if hint, err := walk.NewLabel(body); err == nil {
-		a.emptyHint = hint
-		hint.SetName("dim")
-		_ = hint.SetText(i18n.T("device.empty"))
-		_ = hint.SetTextAlignment(walk.AlignCenter)
-		hint.SetVisible(false)
-		a.bindText("device.empty", func(s string) { _ = hint.SetText(s) })
 	}
 
 	a.buildTreeMenu()
@@ -919,6 +1023,9 @@ func (a *App) buildMenu() {
 	add(devMenu, a.actProbe)
 
 	viewMenu := sub(menu, "menu.view")
+	actSearch := newAction("menu.view.search", a.focusSearch)
+	add(viewMenu, actSearch)
+	add(viewMenu, walk.NewSeparatorAction())
 	a.actDetails = newAction("menu.view.details", a.openDetails)
 	add(viewMenu, a.actDetails)
 	add(viewMenu, newAction("menu.view.history", a.openHistory))
@@ -926,7 +1033,8 @@ func (a *App) buildMenu() {
 	helpMenu := sub(menu, "menu.help")
 	add(helpMenu, newAction("menu.help.about", a.about))
 
-	// 快捷键：Ctrl+N 添加设备、Ctrl+Shift+N 添加分组、F5 刷新探测
+	// 快捷键：Ctrl+F 搜索设备、Ctrl+N 添加设备、Ctrl+Shift+N 添加分组、F5 刷新探测
+	_ = actSearch.SetShortcut(walk.Shortcut{Modifiers: walk.ModControl, Key: walk.KeyF})
 	_ = a.actAddDevice.SetShortcut(walk.Shortcut{Modifiers: walk.ModControl, Key: walk.KeyN})
 	_ = a.actAddGroup.SetShortcut(walk.Shortcut{Modifiers: walk.ModControl | walk.ModShift, Key: walk.KeyN})
 	_ = a.actProbe.SetShortcut(walk.Shortcut{Key: walk.KeyF5})
@@ -972,6 +1080,21 @@ func (a *App) retranslate() {
 	}
 	for _, b := range a.tbButtons {
 		b.btn.SetText(i18n.T(b.key))
+	}
+	if a.search != nil {
+		setCueBanner(a.search, i18n.T("home.search"))
+	}
+	if a.brand != nil {
+		a.brand.Invalidate()
+	}
+	if a.pill != nil {
+		_ = a.pill.SetToolTipText(i18n.T("app.listening",
+			"port", fmt.Sprint(a.settings.ListenPort),
+			"dataPort", fmt.Sprint(a.settings.DataPort)))
+		a.pill.Invalidate()
+	}
+	if a.settingsBtn != nil {
+		_ = a.settingsBtn.SetToolTipText(i18n.T("tb.settings"))
 	}
 	if a.btnSessionSettings != nil {
 		a.btnSessionSettings.SetText(i18n.T("session.settings"))
@@ -1022,30 +1145,28 @@ func (a *App) buildChrome() {
 	a.buildButtonBar()
 }
 
-// buildButtonBar 自绘按钮条。Walk 的原生工具栏在本环境下无法可靠绘制纯文字按钮，
-// 因此改用普通按钮，并与菜单动作共享启用状态。
+// buildButtonBar 顶部工作台操作区：添加分组、添加设备与设置。
+// 连接/断开保留在菜单、右键与双击操作中，避免主界面堆叠动作。
 func (a *App) buildButtonBar() {
 	ops := []struct {
-		key string
-		fn  func()
-		act *walk.Action
+		key     string
+		icon    string
+		primary bool
+		fn      func()
+		act     *walk.Action
 	}{
-		{"tb.addDevice", a.addDevice, a.actAddDevice},
-		{"tb.addGroup", a.addGroup, a.actAddGroup},
-		{"tb.connect", a.connectSelected, a.actConnect},
-		{"tb.disconnect", a.disconnect, a.actDisconnect},
-		{"tb.settings", a.openSettings, a.actSettings},
+		{"tb.addGroup", "folder", false, a.addGroup, a.actAddGroup},
+		{"tb.addDevice", "plus", true, a.addDevice, a.actAddDevice},
 	}
 	for _, op := range ops {
-		primary := op.key == "tb.connect"
-		btn, err := newFlatButton(a.bar, i18n.T(op.key), primary, op.fn)
+		btn, err := newFlatButtonIconSized(a.bar, i18n.T(op.key), op.icon, op.primary, 108, 32, op.fn)
 		if err != nil {
 			continue
 		}
 		a.tbButtons = append(a.tbButtons, tbButton{btn: btn, act: op.act, key: op.key})
 	}
-	if _, err := walk.NewHSpacer(a.bar); err != nil {
-		return
+	if btn, err := newFlatIconButton(a.bar, "settings", 32, 32, i18n.T("tb.settings"), a.openSettings); err == nil {
+		a.settingsBtn = btn
 	}
 }
 
@@ -1271,12 +1392,27 @@ func (a *App) refreshTree() {
 		}
 	}
 	lib := a.devices.Snapshot()
-	a.tree.Refresh(lib)
-	if a.emptyHint != nil {
-		a.emptyHint.SetVisible(len(lib.Devices) == 0)
+	// 记录当前展开的分组，过滤切换重建树后恢复，避免清空搜索时全部折叠。
+	expanded := make(map[string]bool, len(a.tree.groups))
+	if a.treeView != nil {
+		for id, n := range a.tree.groups {
+			if a.treeView.Expanded(n) {
+				expanded[id] = true
+			}
+		}
 	}
+	a.tree.SetFilter(a.filter)
+	a.tree.Refresh(lib)
+	a.updateEmptyState(lib)
+	a.updateStatusPill(lib)
 	if a.treeView != nil {
 		_ = a.treeView.SetExpanded(a.tree.root, true)
+		// 搜索结果全部展开，避免命中设备藏在折叠分组里；清空后恢复原展开状态。
+		for id, n := range a.tree.groups {
+			if a.filter != "" || expanded[id] {
+				_ = a.treeView.SetExpanded(n, true)
+			}
+		}
 		if selID != "" {
 			if n := a.tree.devices[selID]; n != nil {
 				_ = a.treeView.SetCurrentItem(n)
@@ -1287,6 +1423,64 @@ func (a *App) refreshTree() {
 			}
 		}
 	}
+}
+
+// setFilter 更新设备搜索关键字并刷新树。
+func (a *App) setFilter(s string) {
+	f := strings.TrimSpace(s)
+	if f == a.filter {
+		return
+	}
+	a.filter = f
+	a.refreshTree()
+}
+
+// focusSearch 将焦点移到搜索框（Ctrl+F）。
+func (a *App) focusSearch() {
+	if a.search != nil {
+		_ = a.search.SetFocus()
+	}
+}
+
+// updateEmptyState 在「无设备」与「搜索无结果」之间切换空状态。
+func (a *App) updateEmptyState(lib devmgr.Library) {
+	if a.emptyView == nil || a.treeView == nil {
+		return
+	}
+	showEmpty := len(lib.Devices) == 0 || (a.filter != "" && a.tree.VisibleDeviceCount() == 0)
+	switch {
+	case len(lib.Devices) == 0:
+		a.emptyView.SetText(i18n.T("device.empty"))
+	case showEmpty:
+		a.emptyView.SetText(i18n.T("home.noMatch"))
+	}
+	// 树与空状态共用一个单元格，而 Walk 的网格单元格只能记住一个控件：
+	// 把单元格指向当前可见的那个，否则不可见控件会让整块区域塌缩成 0 尺寸。
+	var target walk.Widget = a.treeView
+	if showEmpty {
+		target = a.emptyView
+	}
+	a.emptyView.SetVisible(showEmpty)
+	a.treeView.SetVisible(!showEmpty)
+	if a.cardGrid != nil {
+		if err := a.cardGrid.SetRange(target, walk.Rectangle{Width: 1, Height: 1}); err == nil && a.card != nil {
+			a.card.RequestLayout()
+		}
+	}
+}
+
+// updateStatusPill 汇总在线设备数并更新顶部胶囊。
+func (a *App) updateStatusPill(lib devmgr.Library) {
+	if a.pill == nil {
+		return
+	}
+	online := 0
+	for _, d := range lib.Devices {
+		if d.Status == devmgr.StatusOnline || d.Status == devmgr.StatusConnected {
+			online++
+		}
+	}
+	a.pill.SetStats(online, len(lib.Devices))
 }
 
 func (a *App) currentDevice() *devmgr.Device {

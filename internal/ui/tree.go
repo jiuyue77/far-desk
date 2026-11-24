@@ -44,6 +44,8 @@ type deviceTree struct {
 	groups  map[string]*treeNode
 	devices map[string]*treeNode
 	sig     string
+	filter  string
+	visible int // 当前过滤条件下可见的设备数
 }
 
 func newDeviceTree() *deviceTree {
@@ -70,20 +72,74 @@ func (t *deviceTree) RootAt(index int) walk.TreeItem {
 	return nil
 }
 
+// SetFilter 设置搜索关键字（设备名称或 IP），条件变化时强制重建树。
+func (t *deviceTree) SetFilter(s string) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == t.filter {
+		return
+	}
+	t.filter = s
+	t.sig = ""
+}
+
+// VisibleDeviceCount 返回当前过滤条件下命中的设备数。
+func (t *deviceTree) VisibleDeviceCount() int { return t.visible }
+
 // Refresh 用设备库快照刷新树；结构未变时只更新文字，避免丢失展开状态。
 func (t *deviceTree) Refresh(lib devmgr.Library) {
-	var b strings.Builder
+	// 过滤为空时保留全部分组；否则只保留命中设备的所属分组及其上级链。
+	keepGroup := make(map[string]bool, len(lib.Groups))
+	if t.filter == "" {
+		for _, g := range lib.Groups {
+			keepGroup[g.ID] = true
+		}
+	} else {
+		byID := make(map[string]devmgr.Group, len(lib.Groups))
+		for _, g := range lib.Groups {
+			byID[g.ID] = g
+		}
+		for _, d := range lib.Devices {
+			if !deviceMatches(d, t.filter) || d.GroupID == "" {
+				continue
+			}
+			id := d.GroupID
+			for depth := 0; depth < 100 && id != "" && !keepGroup[id]; depth++ {
+				g, ok := byID[id]
+				if !ok {
+					break
+				}
+				keepGroup[id] = true
+				id = g.ParentID
+			}
+		}
+	}
+	groups := make([]devmgr.Group, 0, len(lib.Groups))
 	for _, g := range lib.Groups {
+		if keepGroup[g.ID] {
+			groups = append(groups, g)
+		}
+	}
+	devices := make([]devmgr.Device, 0, len(lib.Devices))
+	for _, d := range lib.Devices {
+		if t.filter == "" || deviceMatches(d, t.filter) {
+			devices = append(devices, d)
+		}
+	}
+	t.visible = len(devices)
+
+	var b strings.Builder
+	b.WriteString("f:" + t.filter + "\n")
+	for _, g := range groups {
 		b.WriteString(g.ID + "|" + g.ParentID + "\n")
 	}
-	for _, d := range lib.Devices {
+	for _, d := range devices {
 		b.WriteString(d.ID + "|" + d.GroupID + "\n")
 	}
 	sig := b.String()
 
 	if sig == t.sig {
 		var changed []walk.TreeItem
-		for _, d := range lib.Devices {
+		for _, d := range devices {
 			n := t.devices[d.ID]
 			if n == nil {
 				continue
@@ -95,7 +151,7 @@ func (t *deviceTree) Refresh(lib devmgr.Library) {
 				changed = append(changed, n)
 			}
 		}
-		for _, g := range lib.Groups {
+		for _, g := range groups {
 			n := t.groups[g.ID]
 			if n == nil {
 				continue
@@ -114,8 +170,8 @@ func (t *deviceTree) Refresh(lib devmgr.Library) {
 	}
 
 	t.sig = sig
-	groups := make(map[string]*treeNode, len(lib.Groups))
-	for _, g := range lib.Groups {
+	nodes := make(map[string]*treeNode, len(groups))
+	for _, g := range groups {
 		n := t.groups[g.ID]
 		if n == nil {
 			n = &treeNode{tree: t}
@@ -126,10 +182,10 @@ func (t *deviceTree) Refresh(lib devmgr.Library) {
 		n.text = g.Name
 		n.parent = nil
 		n.children = n.children[:0]
-		groups[g.ID] = n
+		nodes[g.ID] = n
 	}
-	devices := make(map[string]*treeNode, len(lib.Devices))
-	for _, d := range lib.Devices {
+	devNodes := make(map[string]*treeNode, len(devices))
+	for _, d := range devices {
 		n := t.devices[d.ID]
 		if n == nil {
 			n = &treeNode{tree: t}
@@ -140,35 +196,41 @@ func (t *deviceTree) Refresh(lib devmgr.Library) {
 		n.text = deviceText(d)
 		n.parent = nil
 		n.children = nil
-		devices[d.ID] = n
+		devNodes[d.ID] = n
 	}
 
 	t.root.children = t.root.children[:0]
-	for _, g := range lib.Groups {
+	for _, g := range groups {
 		parent := t.root
 		if g.ParentID != "" {
-			if pn := groups[g.ParentID]; pn != nil {
+			if pn := nodes[g.ParentID]; pn != nil {
 				parent = pn
 			}
 		}
-		n := groups[g.ID]
+		n := nodes[g.ID]
 		n.parent = parent
 		parent.children = append(parent.children, n)
 	}
-	for _, d := range lib.Devices {
+	for _, d := range devices {
 		parent := t.root
 		if d.GroupID != "" {
-			if pn := groups[d.GroupID]; pn != nil {
+			if pn := nodes[d.GroupID]; pn != nil {
 				parent = pn
 			}
 		}
-		n := devices[d.ID]
+		n := devNodes[d.ID]
 		n.parent = parent
 		parent.children = append(parent.children, n)
 	}
 
-	t.groups, t.devices = groups, devices
+	t.groups, t.devices = nodes, devNodes
 	t.PublishItemsReset(nil)
+}
+
+// deviceMatches 判断设备名称或 IP 是否包含过滤关键字（均已转小写）。
+func deviceMatches(d devmgr.Device, filter string) bool {
+	return strings.Contains(strings.ToLower(d.Name), filter) ||
+		strings.Contains(strings.ToLower(d.IP), filter)
 }
 
 func deviceText(d devmgr.Device) string {

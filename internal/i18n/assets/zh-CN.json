@@ -8,6 +8,7 @@
   "common.warning": "警告",
 
   "app.title": "FarDesk 远程桌面",
+  "app.subtitle": "远程桌面",
   "app.listening": "监听端口 {port}（文件传输 {dataPort}）",
   "viewer.placeholder": "未连接 · 请在左侧选择设备并点击「连接」",
 
@@ -51,6 +52,7 @@
   "menu.device.deleteGroup": "删除分组",
   "menu.device.probe": "刷新在线状态",
   "menu.view": "视图",
+  "menu.view.search": "搜索设备",
   "menu.view.details": "连接详情",
   "menu.view.history": "连接历史",
   "menu.help": "帮助",
@@ -61,6 +63,10 @@
   "tb.connect": "连接",
   "tb.disconnect": "断开",
   "tb.settings": "设置",
+
+  "home.search": "搜索设备名称 / IP",
+  "home.stats": "在线 {online} / {total}",
+  "home.noMatch": "没有匹配的设备",
 
   "session.quality": "画质：{mode}",
   "session.audio.on": "声音：开",

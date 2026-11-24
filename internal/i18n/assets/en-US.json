@@ -8,6 +8,7 @@
   "common.warning": "Warning",
 
   "app.title": "FarDesk Remote Desktop",
+  "app.subtitle": "Remote Desktop",
   "app.listening": "Listening on {port} (file transfer {dataPort})",
   "viewer.placeholder": "Not connected · Select a device on the left and click Connect",
 
@@ -51,6 +52,7 @@
   "menu.device.deleteGroup": "Delete Group",
   "menu.device.probe": "Refresh Status",
   "menu.view": "View",
+  "menu.view.search": "Search Devices",
   "menu.view.details": "Connection Details",
   "menu.view.history": "Connection History",
   "menu.help": "Help",
@@ -61,6 +63,10 @@
   "tb.connect": "Connect",
   "tb.disconnect": "Disconnect",
   "tb.settings": "Settings",
+
+  "home.search": "Search name or IP",
+  "home.stats": "Online {online} / {total}",
+  "home.noMatch": "No matching devices",
 
   "session.quality": "Quality: {mode}",
   "session.audio.on": "Sound: On",
