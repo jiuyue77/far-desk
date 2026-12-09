@@ -47,6 +47,12 @@ type Viewer struct {
 	OnCursor func(x, y int, visible bool)
 	// OnClipboard 收到远端剪贴板文本
 	OnClipboard func(string)
+	// OnClipImage 收到远端剪贴板图片（PNG）
+	OnClipImage func([]byte)
+	// OnClipFiles 收到远端剪贴板文件清单
+	OnClipFiles func(proto.ClipFiles)
+	// OnClipEmpty 远端剪贴板已清空
+	OnClipEmpty func()
 	// OnDetails 每秒回调一次实时连接详情
 	OnDetails func(Details)
 	// OnEnd 会话结束回调（可写连接历史）
@@ -233,8 +239,26 @@ func (v *Viewer) readLoop(c proto.FrameConn, st *connStats) error {
 				v.OnCursor(x, y, f.Payload[4] != 0)
 			}
 		case proto.ChanClip:
-			if f.Type == proto.ClipText && v.OnClipboard != nil {
-				v.OnClipboard(string(f.Payload))
+			switch f.Type {
+			case proto.ClipText:
+				if v.OnClipboard != nil {
+					v.OnClipboard(string(f.Payload))
+				}
+			case proto.ClipImage:
+				if v.OnClipImage != nil {
+					v.OnClipImage(f.Payload)
+				}
+			case proto.ClipFilesOffer:
+				if v.OnClipFiles != nil {
+					var offer proto.ClipFiles
+					if json.Unmarshal(f.Payload, &offer) == nil {
+						v.OnClipFiles(offer)
+					}
+				}
+			case proto.ClipEmpty:
+				if v.OnClipEmpty != nil {
+					v.OnClipEmpty()
+				}
 			}
 		case proto.ChanFile:
 			if v.OnFile != nil {

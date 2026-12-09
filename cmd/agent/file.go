@@ -4,9 +4,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
+	"fardesk/internal/clipboard"
 	"fardesk/internal/filemgr"
 	"fardesk/internal/proto"
 	"fardesk/internal/transport"
@@ -40,7 +45,7 @@ func setXferStarts(id uint32, starts []int64) {
 }
 
 // handleFileFrame 处理主控端下发的文件通道请求
-func handleFileFrame(conn proto.FrameConn, f *proto.Frame, dataAddr string) {
+func handleFileFrame(conn proto.FrameConn, f *proto.Frame, dataAddr string, clipW *clipboard.Watcher) {
 	switch f.Type {
 	case proto.FileMsgDrivesReq:
 		writeFileJSON(conn, proto.FileMsgDrivesResp, filemgr.Drives())
@@ -84,12 +89,16 @@ func handleFileFrame(conn proto.FrameConn, f *proto.Frame, dataAddr string) {
 		}
 		writeFileJSON(conn, proto.FileMsgOpResp, resp)
 	case proto.FileMsgXferBegin:
-		var b proto.FileXferBegin
-		if err := json.Unmarshal(f.Payload, &b); err != nil {
-			log.Printf("传输协商解析失败: %v", err)
-			return
-		}
-		go runTransfer(conn, b, dataAddr)
+		// 传输协商只做解析，耗时操作放独立协程，避免阻塞输入/心跳。
+		payload := f.Payload
+		go func() {
+			var b proto.FileXferBegin
+			if err := json.Unmarshal(payload, &b); err != nil {
+				log.Printf("传输协商解析失败: %v", err)
+				return
+			}
+			runTransfer(conn, b, dataAddr, clipW)
+		}()
 	case proto.FileMsgXferResume:
 		var r proto.FileXferResume
 		if err := json.Unmarshal(f.Payload, &r); err == nil {
@@ -98,23 +107,41 @@ func handleFileFrame(conn proto.FrameConn, f *proto.Frame, dataAddr string) {
 	}
 }
 
-// runTransfer 协商后由 agent 反向拨号建立旁路连接并执行收发
-func runTransfer(conn proto.FrameConn, b proto.FileXferBegin, dataAddr string) {
+// runTransfer 协商后由 agent 反向拨号建立旁路连接并执行收发。
+// clipup 结束后把暂存文件写入本机剪贴板；drop 落到目标机桌面。
+func runTransfer(conn proto.FrameConn, b proto.FileXferBegin, dataAddr string, clipW *clipboard.Watcher) {
 	streams := b.Streams
 	if streams < 1 {
 		streams = 1
 	}
 	var role xfer.Role
 	var files []proto.XferFile
+	var root string
 	var err error
-	if b.Direction == "download" {
+	switch b.Direction {
+	case "download":
 		role = xfer.RoleSend
 		files, err = xfer.Expand(b.Sources, b.TargetDir)
-	} else {
+	case "clipup":
+		role = xfer.RoleReceive
+		root, err = clipboardStaging(b.ID)
+		if err == nil {
+			files, err = resolveTargets(b.Files, root)
+		}
+	case "drop":
+		role = xfer.RoleReceive
+		root, err = desktopDir()
+		if err == nil {
+			files, err = resolveTargets(b.Files, root)
+		}
+	default:
 		role = xfer.RoleReceive
 		files = b.Files
 	}
 	if err != nil {
+		if root != "" && b.Direction == "clipup" {
+			_ = os.RemoveAll(root)
+		}
 		writeFileJSON(conn, proto.FileMsgXferReady, proto.FileXferReady{ID: b.ID, Err: err.Error()})
 		return
 	}
@@ -143,6 +170,9 @@ func runTransfer(conn proto.FrameConn, b proto.FileXferBegin, dataAddr string) {
 			for _, cc := range attached {
 				_ = cc.Close()
 			}
+			if b.Direction == "clipup" {
+				_ = os.RemoveAll(root)
+			}
 			writeFileJSON(conn, proto.FileMsgXferEnd, proto.FileXferEnd{ID: b.ID, Err: "数据连接失败: " + derr.Error()})
 			return
 		}
@@ -150,6 +180,18 @@ func runTransfer(conn proto.FrameConn, b proto.FileXferBegin, dataAddr string) {
 		t.Attach(c)
 	}
 	err = t.Wait()
+
+	// 校验通过后才能写入剪贴板，避免用户粘贴到半成品。
+	if err == nil && b.Direction == "clipup" {
+		if werr := clipboard.WriteFiles(xfer.TopLevelPaths(files, root)); werr != nil {
+			err = fmt.Errorf("写入目标机剪贴板失败: %w", werr)
+		} else {
+			clipW.Mark()
+		}
+	}
+	if err != nil && b.Direction == "clipup" {
+		_ = os.RemoveAll(root)
+	}
 
 	end := proto.FileXferEnd{
 		ID:        b.ID,
@@ -163,6 +205,72 @@ func runTransfer(conn proto.FrameConn, b proto.FileXferBegin, dataAddr string) {
 	writeFileJSON(conn, proto.FileMsgXferEnd, end)
 	log.Printf("文件传输 #%d 结束: 文件 %d 个, %.1f MB, %s",
 		b.ID, len(files), float64(end.Bytes)/(1<<20), t.Elapsed().Truncate(time.Millisecond))
+}
+
+// clipboardStaging 创建本次剪贴板任务的暂存目录，同名旧任务目录先清空。
+func clipboardStaging(id uint32) (string, error) {
+	root := filepath.Join(xfer.ClipboardStagingBase(), strconv.FormatUint(uint64(id), 10))
+	if err := os.RemoveAll(root); err != nil {
+		return "", fmt.Errorf("清理暂存目录失败: %w", err)
+	}
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return "", fmt.Errorf("创建暂存目录失败: %w", err)
+	}
+	return root, nil
+}
+
+// desktopDir 返回当前用户桌面目录，不存在时返回错误（不做目录回退）。
+func desktopDir() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("读取用户目录失败: %w", err)
+	}
+	dir := filepath.Join(home, "Desktop")
+	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+		return "", fmt.Errorf("目标机桌面目录不存在: %s", dir)
+	}
+	return dir, nil
+}
+
+// resolveTargets 把相对目标路径拼到接收根目录下，并拒绝越界路径。
+// 顶层项与目标目录已有内容同名时追加序号，避免拖拽/粘贴覆盖用户原文件。
+func resolveTargets(files []proto.XferFile, root string) ([]proto.XferFile, error) {
+	assigned := make(map[string]string, 4)
+	out := make([]proto.XferFile, len(files))
+	for i, f := range files {
+		rel := filepath.Clean(f.Target)
+		if rel == "." || filepath.IsAbs(rel) ||
+			rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil, fmt.Errorf("非法的相对路径: %s", f.Target)
+		}
+		top, rest := rel, ""
+		if j := strings.IndexRune(rel, filepath.Separator); j >= 0 {
+			top, rest = rel[:j], rel[j+1:]
+		}
+		name, ok := assigned[top]
+		if !ok {
+			name = availableName(root, top)
+			assigned[top] = name
+		}
+		out[i] = f
+		if rest == "" {
+			out[i].Target = filepath.Join(root, name)
+		} else {
+			out[i].Target = filepath.Join(root, name, rest)
+		}
+	}
+	return out, nil
+}
+
+// availableName 返回 root 下未被占用的名称，重复时追加序号。
+func availableName(root, name string) string {
+	candidate := name
+	for n := 1; ; n++ {
+		if _, err := os.Stat(filepath.Join(root, candidate)); err != nil {
+			return candidate
+		}
+		candidate = fmt.Sprintf("%s (%d)", name, n)
+	}
 }
 
 // dialData 建立一条旁路数据连接：MAGIC(4) + token(32)

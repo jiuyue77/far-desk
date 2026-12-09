@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -54,6 +55,10 @@ type Client struct {
 	mu        sync.Mutex
 	pending   map[uint8]chan []byte
 	onXferEnd func(proto.FileXferEnd)
+	active    *xfer.Transfer
+
+	// xferMu 串行化所有传输：同一时刻只跑一个任务，避免响应通道互相挤占。
+	xferMu sync.Mutex
 
 	id      atomic.Uint32
 	closed  chan struct{}
@@ -247,6 +252,42 @@ func (c *Client) Download(remote, localDir string, fn ProgressFunc) (Progress, e
 	if err != nil {
 		return Progress{}, fmt.Errorf("本地目录非法: %w", err)
 	}
+	progress, _, err := c.pull([]string{remote}, abs, fn)
+	return progress, err
+}
+
+// PullClipboard 把远端剪贴板文件下载到本地暂存目录，返回可写入剪贴板的顶层路径。
+func (c *Client) PullClipboard(offer proto.ClipFiles, fn ProgressFunc) ([]string, error) {
+	if len(offer.Files) == 0 {
+		return nil, errors.New("远端剪贴板没有文件")
+	}
+	base := xfer.ClipboardStagingBase()
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		return nil, fmt.Errorf("创建暂存目录失败: %w", err)
+	}
+	root, err := os.MkdirTemp(base, "job-")
+	if err != nil {
+		return nil, fmt.Errorf("创建暂存目录失败: %w", err)
+	}
+	sources := make([]string, 0, len(offer.Files))
+	for _, f := range offer.Files {
+		sources = append(sources, f.Path)
+	}
+	_, files, err := c.pull(sources, root, fn)
+	if err != nil {
+		_ = os.RemoveAll(root)
+		return nil, err
+	}
+	return xfer.TopLevelPaths(files, root), nil
+}
+
+// pull 协商并接收远端文件到 targetDir。
+func (c *Client) pull(sources []string, targetDir string, fn ProgressFunc) (Progress, []proto.XferFile, error) {
+	c.xferMu.Lock()
+	defer c.xferMu.Unlock()
+	if !c.sess.IsActive() {
+		return Progress{}, nil, ErrNoSession
+	}
 
 	id := c.nextID()
 	token := xfer.NewToken()
@@ -255,19 +296,20 @@ func (c *Client) Download(remote, localDir string, fn ProgressFunc) (Progress, e
 		Direction: "download",
 		Token:     token,
 		Streams:   Streams,
-		Sources:   []string{remote},
-		TargetDir: abs,
+		Sources:   sources,
+		TargetDir: targetDir,
 	}
 	ready, ch, err := c.negotiate(begin)
 	if err != nil {
-		return Progress{}, err
+		return Progress{}, nil, err
 	}
 	// 下载方向 viewer 是接收方：扫描本地已存在文件，把续传偏移告知 agent。
 	starts := xfer.ExistingStarts(ready.Files)
 	_ = c.send(proto.FileMsgXferResume, proto.FileXferResume{ID: id, Starts: starts})
 	t := c.sess.NewTransfer(id, token, xfer.RoleReceive, ready.Files, Streams, ch)
 	t.SetStarts(starts)
-	return c.runTransfer(t, fn)
+	progress, err := c.runTransfer(t, fn)
+	return progress, ready.Files, err
 }
 
 // Upload 上传本地文件或目录到远端目录。
@@ -282,12 +324,55 @@ func (c *Client) Upload(local, remoteDir string, fn ProgressFunc) (Progress, err
 	if len(files) == 0 {
 		return Progress{}, errors.New("没有可上传的文件")
 	}
+	return c.push(files, "upload", fn)
+}
+
+// PushClipboard 把本地文件/目录传到目标机剪贴板暂存目录，agent 校验通过后写入剪贴板。
+func (c *Client) PushClipboard(sources []string, fn ProgressFunc) (Progress, error) {
+	files, err := c.expandRelative(sources)
+	if err != nil {
+		return Progress{}, err
+	}
+	return c.push(files, "clipup", fn)
+}
+
+// DropUpload 把拖入会话窗口的文件/目录上传到目标机桌面。
+func (c *Client) DropUpload(sources []string, fn ProgressFunc) (Progress, error) {
+	files, err := c.expandRelative(sources)
+	if err != nil {
+		return Progress{}, err
+	}
+	return c.push(files, "drop", fn)
+}
+
+// expandRelative 展开为相对目标路径（由 agent 决定落地根目录）。
+func (c *Client) expandRelative(sources []string) ([]proto.XferFile, error) {
+	if !c.sess.IsActive() {
+		return nil, ErrNoSession
+	}
+	files, err := xfer.Expand(sources, "")
+	if err != nil {
+		return nil, fmt.Errorf("读取本地文件失败: %w", err)
+	}
+	if len(files) == 0 {
+		return nil, errors.New("没有可上传的文件")
+	}
+	return files, nil
+}
+
+// push 协商并发送本地文件到目标机。
+func (c *Client) push(files []proto.XferFile, direction string, fn ProgressFunc) (Progress, error) {
+	c.xferMu.Lock()
+	defer c.xferMu.Unlock()
+	if !c.sess.IsActive() {
+		return Progress{}, ErrNoSession
+	}
 
 	id := c.nextID()
 	token := xfer.NewToken()
 	begin := proto.FileXferBegin{
 		ID:        id,
-		Direction: "upload",
+		Direction: direction,
 		Token:     token,
 		Streams:   Streams,
 		Files:     files,
@@ -340,6 +425,16 @@ func (c *Client) Upload(local, remoteDir string, fn ProgressFunc) (Progress, err
 	return progress, nil
 }
 
+// CancelTransfer 取消当前传输（拖拽上传/剪贴板同步）。
+func (c *Client) CancelTransfer() {
+	c.mu.Lock()
+	t := c.active
+	c.mu.Unlock()
+	if t != nil {
+		t.Cancel()
+	}
+}
+
 // negotiate 注册令牌、发送 XferBegin 并等待 XferReady。
 func (c *Client) negotiate(begin proto.FileXferBegin) (proto.FileXferReady, chan proto.FrameConn, error) {
 	ch := c.sess.RegisterToken(begin.Token, begin.Streams)
@@ -376,6 +471,14 @@ func (c *Client) negotiate(begin proto.FileXferBegin) (proto.FileXferReady, chan
 }
 
 func (c *Client) runTransfer(t *xfer.Transfer, fn ProgressFunc) (Progress, error) {
+	c.mu.Lock()
+	c.active = t
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.active = nil
+		c.mu.Unlock()
+	}()
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for {

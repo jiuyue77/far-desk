@@ -32,9 +32,10 @@ import (
 	"fardesk/internal/input"
 	"fardesk/internal/proto"
 	"fardesk/internal/transport"
+	"fardesk/internal/xfer"
 )
 
-const agentVersion = "0.8.8"
+const agentVersion = "0.9.0"
 
 // 当前推流画面尺寸（可能已按主控端要求缩放），输入与光标坐标都以此为基准。
 var (
@@ -127,6 +128,7 @@ func main() {
 	// 由受控端界面拉起的子进程会把日志同时写到 stderr（管道），界面实时显示。
 	origStderr := os.Stderr
 	initLog()
+	xfer.CleanupStaging(24 * time.Hour)
 	if os.Getenv("FARDESK_UI_STREAM") == "1" {
 		log.SetOutput(io.MultiWriter(origStderr, log.Writer()))
 	}
@@ -289,6 +291,8 @@ func main() {
 	}
 	log.Printf("已连接主控端 %s [%s]", conn.RemoteAddr(), conn.Method())
 	defer conn.Close()
+	// 会话结束（进程退出）时删除本机剪贴板暂存文件。
+	defer xfer.CleanupStaging(0)
 
 	// 文件传输旁路连接同样由 agent 反向拨号到主控端数据端口
 	dataAddr := ""
@@ -603,12 +607,9 @@ func main() {
 
 		case <-clipTicker.C:
 			if clipW.Changed() {
-				text, ok := clipboard.ReadText()
-				if ok && text != "" {
-					if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanClip, Type: proto.ClipText, Payload: []byte(text)}); err != nil {
-						log.Printf("发送剪贴板失败: %v", err)
-						return
-					}
+				if err := sendLocalClipboard(conn); err != nil {
+					log.Printf("发送剪贴板失败: %v", err)
+					return
 				}
 			}
 
@@ -683,8 +684,16 @@ func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher,
 			if clipboard.WriteText(string(f.Payload)) == nil {
 				clipW.Mark()
 			}
+		case f.Chan == proto.ChanClip && f.Type == proto.ClipImage:
+			if clipboard.WriteImage(f.Payload) == nil {
+				clipW.Mark()
+			}
+		case f.Chan == proto.ChanClip && f.Type == proto.ClipEmpty:
+			if clipboard.Clear() == nil {
+				clipW.Mark()
+			}
 		case f.Chan == proto.ChanFile:
-			handleFileFrame(conn, f, dataAddr)
+			handleFileFrame(conn, f, dataAddr, clipW)
 		}
 	}
 }

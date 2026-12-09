@@ -72,6 +72,10 @@ func newRemoteView(parent walk.Container, app *App) (*remoteView, error) {
 	cw.KeyUp().Attach(func(key walk.Key) {
 		app.sendKey(uint32(key), false)
 	})
+	// 拖入窗口即上传到目标机桌面，复用文件传输通道与任务队列。
+	cw.DropFiles().Attach(func(paths []string) {
+		app.dropUpload(paths)
+	})
 	return rv, nil
 }
 

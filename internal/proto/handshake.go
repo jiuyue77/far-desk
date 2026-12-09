@@ -6,10 +6,30 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"strconv"
+	"strings"
 )
 
 // ProtocolVersion 协议版本，双方必须一致
 const ProtocolVersion = 1
+
+// minFileClipboardVersion 支持文件剪贴板与拖拽上传的 agent 最低版本
+const minFileClipboardVersion = 9
+
+// SupportFileClipboard 判断 agent 版本是否支持文件剪贴板与拖拽上传。
+// 旧 agent 会把 clipup/drop 当成普通上传写到进程目录，必须在发起前拦截。
+func SupportFileClipboard(agentVersion string) bool {
+	parts := strings.SplitN(strings.TrimSpace(agentVersion), ".", 3)
+	if len(parts) < 2 {
+		return false
+	}
+	major, err1 := strconv.Atoi(parts[0])
+	minor, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return major > 0 || minor >= minFileClipboardVersion
+}
 
 const nonceSize = 32
 

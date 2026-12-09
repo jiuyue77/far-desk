@@ -38,10 +38,11 @@ import (
 	"fardesk/internal/session"
 	"fardesk/internal/store"
 	"fardesk/internal/transport"
+	"fardesk/internal/xfer"
 )
 
 // Version 主控端版本
-const Version = "0.8.8"
+const Version = "0.9.0"
 
 // tbButton 按钮条中的按钮与其对应菜单动作。
 type tbButton struct {
@@ -118,6 +119,7 @@ type App struct {
 	btnAudio             *flatButton
 	btnSessionSettings   *flatButton
 	btnSessionFiles      *flatButton
+	btnCancelXfer        *flatButton
 	btnSessionDisconnect *flatButton
 	btnBarHide           *flatButton
 	btnToolbarShow       *flatButton
@@ -148,6 +150,13 @@ type App struct {
 
 	stopProbe chan struct{}
 	closing   atomic.Bool
+
+	// 剪贴板同步任务队列：只保留最新一项，避免长传输期间积压过期内容。
+	clipSignal  chan struct{}
+	clipMu      sync.Mutex
+	clipPending func()
+	// xferBusy 是否有拖拽上传/剪贴板同步在传输中（控制“取消传输”按钮）。
+	xferBusy atomic.Bool
 }
 
 // Run 启动主控端 GUI，阻塞直到主窗口关闭。
@@ -162,6 +171,8 @@ func Run() error {
 	}
 	i18n.SetLang(settings.Language)
 	activePalette = resolvePalette(settings.Theme)
+	// 清理上次运行遗留的剪贴板暂存文件。
+	xfer.CleanupStaging(24 * time.Hour)
 
 	app := &App{settings: settings}
 	m, err := devmgr.Load()
@@ -203,6 +214,7 @@ func (a *App) initSession() error {
 	clipW := &clipboard.Watcher{}
 	clipW.Mark()
 	a.clip = clipW
+	a.clipSignal = make(chan struct{}, 1)
 
 	a.qualityIdx = qualityModeIndex(a.settings.QualityMode)
 	a.audioOn = a.settings.AudioEnabled
@@ -225,7 +237,35 @@ func (a *App) initSession() error {
 			}
 		},
 		OnClipboard: func(text string) {
-			if err := clipboard.WriteText(text); err == nil {
+			if !a.settings.ClipTextEnabled {
+				return
+			}
+			var err error
+			if text == "" {
+				err = clipboard.Clear()
+			} else {
+				err = clipboard.WriteText(text)
+			}
+			if err == nil {
+				a.clip.Mark()
+			}
+		},
+		OnClipImage: func(png []byte) {
+			if !a.settings.ClipImageEnabled || len(png) > clipboard.MaxImageBytes {
+				return
+			}
+			if err := clipboard.WriteImage(png); err == nil {
+				a.clip.Mark()
+			}
+		},
+		OnClipFiles: func(offer proto.ClipFiles) {
+			if !a.settings.ClipFilesEnabled {
+				return
+			}
+			a.enqueueClip(func() { a.pullClipboardFiles(offer) })
+		},
+		OnClipEmpty: func() {
+			if err := clipboard.Clear(); err == nil {
 				a.clip.Mark()
 			}
 		},
@@ -643,6 +683,12 @@ func (a *App) buildSessionWindow() error {
 		68, 32, a.openFiles); err != nil {
 		return err
 	}
+	if a.btnCancelXfer, err = newOverlayButtonSized(sessBar, i18n.T("session.cancelXfer"),
+		92, 32, a.cancelTransfer); err != nil {
+		return err
+	}
+	// 只在拖拽上传/剪贴板同步进行中显示，避免工具条常驻一个无效按钮。
+	a.btnCancelXfer.SetVisible(false)
 	if a.btnSessionDisconnect, err = newOverlayButtonSized(sessBar, i18n.T("session.disconnect"),
 		68, 32, a.disconnect); err != nil {
 		return err
@@ -1102,6 +1148,9 @@ func (a *App) retranslate() {
 	if a.btnSessionFiles != nil {
 		a.btnSessionFiles.SetText(i18n.T("session.files"))
 	}
+	if a.btnCancelXfer != nil {
+		a.btnCancelXfer.SetText(i18n.T("session.cancelXfer"))
+	}
 	if a.btnSessionDisconnect != nil {
 		a.btnSessionDisconnect.SetText(i18n.T("session.disconnect"))
 	}
@@ -1290,8 +1339,9 @@ func (a *App) restartProbe() {
 	a.startProbe()
 }
 
-// startClipboard 轮询本机剪贴板，变化时发送给受控端。
+// startClipboard 轮询本机剪贴板，变化时按 文件 > 图片 > 文本 的优先级同步给受控端。
 func (a *App) startClipboard() {
+	go a.clipLoop()
 	go func() {
 		ticker := time.NewTicker(500 * time.Millisecond)
 		defer ticker.Stop()
@@ -1302,15 +1352,186 @@ func (a *App) startClipboard() {
 			if a.clip == nil || !a.clip.Changed() {
 				continue
 			}
-			text, ok := clipboard.ReadText()
-			if !ok || text == "" {
-				continue
-			}
-			if a.sess.IsActive() {
-				a.sess.Send(&proto.Frame{Chan: proto.ChanClip, Type: proto.ClipText, Payload: []byte(text)})
-			}
+			a.pushLocalClipboard()
 		}
 	}()
+}
+
+// pushLocalClipboard 读取本机剪贴板并发给受控端。
+// 命中的格式若已关闭同步则整条跳过，避免把文件名、URL 等次要格式当作用户意图。
+func (a *App) pushLocalClipboard() {
+	hasFiles, hasImage, hasText := clipboard.Formats()
+	switch {
+	case hasFiles:
+		if !a.settings.ClipFilesEnabled || !a.fileClipboardSupported() {
+			return
+		}
+		paths, ok := clipboard.ReadFiles()
+		if !ok || len(paths) == 0 {
+			return
+		}
+		if count, total, err := xfer.Measure(paths); err != nil ||
+			count > clipboard.MaxFiles || total > clipboard.MaxFileBytes {
+			a.statusf("status.clipTooLarge", "limit", filectl.HumanBytes(clipboard.MaxFileBytes))
+			return
+		}
+		a.enqueueClip(func() { a.pushClipboardFiles(paths) })
+	case hasImage:
+		if !a.settings.ClipImageEnabled {
+			return
+		}
+		png, ok := clipboard.ReadImage()
+		if !ok {
+			return
+		}
+		if len(png) > clipboard.MaxImageBytes {
+			a.statusf("status.clipTooLarge", "limit", filectl.HumanBytes(clipboard.MaxImageBytes))
+			return
+		}
+		if a.sess.IsActive() {
+			a.sess.Send(&proto.Frame{Chan: proto.ChanClip, Type: proto.ClipImage, Payload: png})
+		}
+	case hasText:
+		if !a.settings.ClipTextEnabled {
+			return
+		}
+		text, ok := clipboard.ReadText()
+		if !ok || !a.sess.IsActive() {
+			return
+		}
+		if text == "" {
+			a.sess.Send(&proto.Frame{Chan: proto.ChanClip, Type: proto.ClipEmpty})
+			return
+		}
+		a.sess.Send(&proto.Frame{Chan: proto.ChanClip, Type: proto.ClipText, Payload: []byte(text)})
+	default:
+		// 只有剪贴板确实为空时才同步清空目标机；含不支持格式时保持对端内容不变。
+		if clipboard.Empty() && a.sess.IsActive() {
+			a.sess.Send(&proto.Frame{Chan: proto.ChanClip, Type: proto.ClipEmpty})
+		}
+	}
+}
+
+// pushClipboardFiles 把本机复制的文件传到目标机剪贴板暂存目录，由 agent 写入剪贴板。
+func (a *App) pushClipboardFiles(paths []string) {
+	if !a.sess.IsActive() {
+		return
+	}
+	a.setXferBusy(true)
+	defer a.setXferBusy(false)
+	a.statusf("status.clipSyncing", "n", fmt.Sprint(len(paths)))
+	if _, err := a.files.PushClipboard(paths, nil); err != nil {
+		a.statusf("status.clipFailed", "err", err.Error())
+		return
+	}
+	a.statusf("status.clipDone")
+}
+
+// pullClipboardFiles 把目标机复制的文件拉到本地暂存目录，并写入本机剪贴板。
+func (a *App) pullClipboardFiles(offer proto.ClipFiles) {
+	if !a.sess.IsActive() || len(offer.Files) == 0 {
+		return
+	}
+	if offer.Total > clipboard.MaxFileBytes || len(offer.Files) > clipboard.MaxFiles {
+		a.statusf("status.clipTooLarge", "limit", filectl.HumanBytes(clipboard.MaxFileBytes))
+		return
+	}
+	a.setXferBusy(true)
+	defer a.setXferBusy(false)
+	a.statusf("status.clipSyncing", "n", fmt.Sprint(len(offer.Files)))
+	paths, err := a.files.PullClipboard(offer, nil)
+	if err != nil {
+		a.statusf("status.clipFailed", "err", err.Error())
+		return
+	}
+	if err := clipboard.WriteFiles(paths); err != nil {
+		a.statusf("status.clipFailed", "err", err.Error())
+		return
+	}
+	a.clip.Mark()
+	a.statusf("status.clipDoneLocal")
+}
+
+// dropUpload 把拖入会话窗口的文件/目录上传到目标机桌面。
+func (a *App) dropUpload(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	if !a.sess.IsActive() {
+		a.statusf("connect.noSelection")
+		return
+	}
+	if !a.fileClipboardSupported() {
+		a.statusf("status.agentOld")
+		return
+	}
+	go func() {
+		a.setXferBusy(true)
+		defer a.setXferBusy(false)
+		n := fmt.Sprint(len(paths))
+		a.statusf("status.dropUploading", "n", n, "percent", "0")
+		_, err := a.files.DropUpload(paths, func(p filectl.Progress) {
+			a.statusf("status.dropUploading", "n", n, "percent", fmt.Sprintf("%.0f", p.Percent))
+		})
+		if err != nil {
+			a.statusf("status.dropFailed", "err", err.Error())
+			return
+		}
+		a.statusf("status.dropDone")
+	}()
+}
+
+// fileClipboardSupported 目标机 agent 是否支持文件剪贴板与拖拽上传。
+func (a *App) fileClipboardSupported() bool {
+	a.detailMu.Lock()
+	agent := a.details.Agent
+	a.detailMu.Unlock()
+	return proto.SupportFileClipboard(agent)
+}
+
+// enqueueClip 把剪贴板任务交给串行协程，队列只保留最新一项。
+func (a *App) enqueueClip(fn func()) {
+	a.clipMu.Lock()
+	a.clipPending = fn
+	a.clipMu.Unlock()
+	select {
+	case a.clipSignal <- struct{}{}:
+	default:
+	}
+}
+
+// clipLoop 串行执行剪贴板任务，长传输期间新内容会覆盖队列里的旧任务。
+func (a *App) clipLoop() {
+	for range a.clipSignal {
+		if a.closing.Load() {
+			return
+		}
+		a.clipMu.Lock()
+		fn := a.clipPending
+		a.clipPending = nil
+		a.clipMu.Unlock()
+		if fn != nil {
+			fn()
+		}
+	}
+}
+
+// setXferBusy 控制会话工具条上“取消传输”按钮的显示。
+func (a *App) setXferBusy(busy bool) {
+	a.xferBusy.Store(busy)
+	a.ui(func() {
+		if a.btnCancelXfer == nil {
+			return
+		}
+		a.btnCancelXfer.SetVisible(busy)
+		a.layoutSessionVideo()
+	})
+}
+
+// statusf 在 UI 线程按 i18n key 刷新状态栏。
+func (a *App) statusf(key string, kv ...string) {
+	text := i18n.T(key, kv...)
+	a.ui(func() { a.setStatus(text) })
 }
 
 func (a *App) probeNow() {
@@ -1333,6 +1554,7 @@ func (a *App) probeNow() {
 
 func (a *App) shutdown() {
 	a.closing.Store(true)
+	a.enqueueClip(nil)
 	if a.stopProbe != nil {
 		close(a.stopProbe)
 	}
@@ -1600,7 +1822,17 @@ func (a *App) refreshSessionBar() {
 	a.btnAudio.SetActive(active)
 	a.btnSessionSettings.SetActive(active)
 	a.btnSessionFiles.SetActive(active)
+	if a.btnCancelXfer != nil {
+		a.btnCancelXfer.SetActive(active)
+	}
 	a.btnSessionDisconnect.SetActive(active)
+}
+
+// cancelTransfer 中止当前拖拽上传/剪贴板同步。
+func (a *App) cancelTransfer() {
+	if a.files != nil {
+		a.files.CancelTransfer()
+	}
 }
 
 func (a *App) updateActions() {
@@ -1761,6 +1993,8 @@ func (a *App) onSessionEnd(d session.Details, err error) {
 	if a.audio != nil {
 		a.audio.Close()
 	}
+	// 会话结束删除本机剪贴板暂存文件，避免长期残留。
+	xfer.CleanupStaging(0)
 
 	if dev.ID != "" {
 		a.devices.SetStatus(dev.ID, devmgr.StatusUnknown)
@@ -1792,6 +2026,10 @@ func (a *App) onSessionEnd(d session.Details, err error) {
 
 	a.ui(func() {
 		a.setStatus(i18n.T("status.sessionEnd", "reason", reason))
+		a.xferBusy.Store(false)
+		if a.btnCancelXfer != nil {
+			a.btnCancelXfer.SetVisible(false)
+		}
 		a.info.SetText("")
 		if a.quality != nil {
 			_ = a.quality.SetText("")

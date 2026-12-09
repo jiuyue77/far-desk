@@ -62,15 +62,19 @@ type XferFile struct {
 	Source string `json:"source"`
 	Target string `json:"target"`
 	Size   int64  `json:"size"`
+	// Dir 目录项：接收方只创建目录，不传输数据
+	Dir bool `json:"dir,omitempty"`
 	// SHA256 发送方预计算的文件摘要（hex），接收方落盘后终校验
 	SHA256 string `json:"sha256,omitempty"`
 }
 
 // FileXferBegin 传输协商请求
 //
-// Direction: "download"（agent → viewer）或 "upload"（viewer → agent）。
-// download 时 Sources + TargetDir 由 agent 展开为文件列表并在 Ready 中返回；
-// upload 时 Files 已由 viewer 展开好。
+// Direction 取值：
+//   - "download"：agent → viewer，Sources + TargetDir 由 agent 展开为文件列表并在 Ready 中返回；
+//   - "upload"：viewer → agent，Files 由 viewer 展开好，Target 为目标机绝对路径；
+//   - "clipup"：viewer → agent，用于文件剪贴板，Target 为相对路径，由 agent 落到暂存目录；
+//   - "drop"：viewer → agent，用于拖拽上传，Target 为相对路径，由 agent 落到目标机桌面。
 type FileXferBegin struct {
 	ID        uint32     `json:"id"`
 	Direction string     `json:"direction"`

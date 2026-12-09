@@ -72,8 +72,23 @@ const (
 
 // clip 通道消息类型
 const (
-	ClipText uint8 = 1 // UTF-8 文本
+	ClipText       uint8 = 1 // UTF-8 文本，空负载表示文本被清空
+	ClipFilesOffer uint8 = 2 // JSON ClipFiles（agent → viewer，远端剪贴板文件清单）
+	ClipImage      uint8 = 3 // PNG 图片
+	ClipEmpty      uint8 = 4 // 空负载，清空对端剪贴板
 )
+
+// ClipFile 剪贴板文件项：Path 为 agent 本机绝对路径，Size 为顶层项大小（目录为 0）
+type ClipFile struct {
+	Path string `json:"path"`
+	Size int64  `json:"size"`
+}
+
+// ClipFiles 远端剪贴板文件清单，Total 为全部文件字节数
+type ClipFiles struct {
+	Files []ClipFile `json:"files"`
+	Total int64      `json:"total"`
+}
 
 // cursor 通道消息类型
 const (

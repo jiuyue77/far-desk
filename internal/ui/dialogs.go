@@ -447,6 +447,11 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 
 	audioChk, _ := newFlatCheck(disp, i18n.T("settings.audio"), in.AudioEnabled, 380, nil)
 
+	clip := sectionCard(dlg, i18n.T("settings.clipboard"))
+	clipTextChk, _ := newFlatCheck(clip, i18n.T("settings.clipboard.text"), in.ClipTextEnabled, 380, nil)
+	clipFilesChk, _ := newFlatCheck(clip, i18n.T("settings.clipboard.files"), in.ClipFilesEnabled, 380, nil)
+	clipImageChk, _ := newFlatCheck(clip, i18n.T("settings.clipboard.image"), in.ClipImageEnabled, 380, nil)
+
 	out := in
 	confirmed := false
 	dialogButtons(dlg, i18n.T("common.ok"), i18n.T("common.cancel"), func() {
@@ -486,6 +491,9 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 		out.SaveCredential = saveChk.Checked()
 		out.AutoCleanup = cleanChk.Checked()
 		out.AudioEnabled = audioChk.Checked()
+		out.ClipTextEnabled = clipTextChk.Checked()
+		out.ClipFilesEnabled = clipFilesChk.Checked()
+		out.ClipImageEnabled = clipImageChk.Checked()
 		if i := themeCombo.CurrentIndex(); i >= 0 && i < len(themeModes) {
 			out.Theme = themeModes[i]
 		}

@@ -9,11 +9,13 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -62,6 +64,11 @@ type Transfer struct {
 	startsDone chan struct{}
 	startsOnce sync.Once
 	hasStarts  bool
+
+	cancelCh   chan struct{}
+	cancelOnce sync.Once
+	connsMu    sync.Mutex
+	conns      []proto.FrameConn
 }
 
 // NewToken 生成随机传输令牌
@@ -95,6 +102,7 @@ func NewWithChan(id uint32, token string, role Role, files []proto.XferFile, str
 		done:       make(chan struct{}),
 		starts:     make([]int64, len(files)),
 		startsDone: make(chan struct{}),
+		cancelCh:   make(chan struct{}),
 	}
 	for _, f := range files {
 		t.total += f.Size
@@ -209,10 +217,15 @@ func (t *Transfer) run() {
 		select {
 		case c := <-t.connCh:
 			conns = append(conns, c)
+			t.connsMu.Lock()
+			t.conns = append(t.conns, c)
+			t.connsMu.Unlock()
+		case <-t.cancelCh:
+			t.closeConns(conns)
+			t.finish(errCanceled)
+			return
 		case <-timeout.C:
-			for _, c := range conns {
-				_ = c.Close()
-			}
+			t.closeConns(conns)
 			t.finish(fmt.Errorf("等待数据连接超时（%d/%d）", len(conns), t.Streams))
 			return
 		}
@@ -228,10 +241,26 @@ func (t *Transfer) run() {
 	} else {
 		err = t.receive(conns)
 	}
+	t.closeConns(conns)
+	t.finish(err)
+}
+
+// errCanceled 传输被本端取消
+var errCanceled = errors.New("传输已取消")
+
+// Cancel 中止传输：关闭数据连接，收发循环随即退出。
+func (t *Transfer) Cancel() {
+	t.cancelOnce.Do(func() { close(t.cancelCh) })
+	t.connsMu.Lock()
+	conns := t.conns
+	t.connsMu.Unlock()
+	t.closeConns(conns)
+}
+
+func (t *Transfer) closeConns(conns []proto.FrameConn) {
 	for _, c := range conns {
 		_ = c.Close()
 	}
-	t.finish(err)
 }
 
 type chunkJob struct {
@@ -279,6 +308,9 @@ func (t *Transfer) send(conns []proto.FrameConn) error {
 func (t *Transfer) produce(jobs chan<- chunkJob, errCh <-chan error) error {
 	buf := make([]byte, ChunkSize)
 	for idx, f := range t.Files {
+		if f.Dir {
+			continue
+		}
 		fh, err := os.Open(f.Source)
 		if err != nil {
 			return fmt.Errorf("打开 %s 失败: %w", f.Source, err)
@@ -300,6 +332,9 @@ func (t *Transfer) produce(jobs chan<- chunkJob, errCh <-chan error) error {
 				case werr := <-errCh:
 					fh.Close()
 					return werr
+				case <-t.cancelCh:
+					fh.Close()
+					return errCanceled
 				}
 				off += int64(n)
 			}
@@ -327,6 +362,13 @@ func (t *Transfer) receive(conns []proto.FrameConn) error {
 		if err := os.MkdirAll(filepath.Dir(f.Target), 0o755); err != nil {
 			t.closeFiles(files)
 			return fmt.Errorf("创建目录失败: %w", err)
+		}
+		if f.Dir {
+			if err := os.MkdirAll(f.Target, 0o755); err != nil {
+				t.closeFiles(files)
+				return fmt.Errorf("创建目录 %s 失败: %w", f.Target, err)
+			}
+			continue
 		}
 		if st, err := os.Stat(f.Target); err == nil && st.Size() > f.Size {
 			_ = os.Truncate(f.Target, 0)
@@ -365,7 +407,7 @@ func (t *Transfer) receive(conns []proto.FrameConn) error {
 				if err != nil || id != t.ID {
 					continue
 				}
-				if idx >= len(files) {
+				if idx >= len(files) || files[idx] == nil {
 					continue
 				}
 				if crc32.ChecksumIEEE(data) != sum {
@@ -405,6 +447,9 @@ func (t *Transfer) receive(conns []proto.FrameConn) error {
 	default:
 	}
 	for _, f := range t.Files {
+		if f.Dir {
+			continue
+		}
 		st, err := os.Stat(f.Target)
 		if err != nil {
 			return fmt.Errorf("校验 %s 失败: %w", f.Target, err)
@@ -480,26 +525,29 @@ func newXferFile(source, target string, size int64) (proto.XferFile, error) {
 	return proto.XferFile{Source: source, Target: target, Size: size, SHA256: sum}, nil
 }
 
-// Expand 把本地路径（文件/目录）展开为传输文件列表；目录递归。
-// targetDir 为接收方根目录，保留源目录名与内部相对结构。
+// Expand 把本地路径（文件/目录）展开为传输文件列表；目录递归，目录本身也作为目录项下发，
+// 接收方据此保留空目录。targetDir 为接收方根目录，保留源目录名与内部相对结构；
+// 多个源同名时自动追加序号，避免互相覆盖；符号链接（含 junction）跳过，防止循环与越界。
 func Expand(sources []string, targetDir string) ([]proto.XferFile, error) {
 	out := make([]proto.XferFile, 0, len(sources))
+	used := make(map[string]bool, len(sources))
 	for _, src := range sources {
 		src = filepath.Clean(src)
 		info, err := os.Stat(src)
 		if err != nil {
 			return nil, fmt.Errorf("读取 %s 失败: %w", src, err)
 		}
-		base := filepath.Base(src)
+		name := uniqueName(used, filepath.Base(src))
 		if !info.IsDir() {
-			xf, err := newXferFile(src, filepath.Join(targetDir, base), info.Size())
+			xf, err := newXferFile(src, filepath.Join(targetDir, name), info.Size())
 			if err != nil {
 				return nil, err
 			}
 			out = append(out, xf)
 			continue
 		}
-		root := filepath.Join(targetDir, base)
+		root := filepath.Join(targetDir, name)
+		out = append(out, proto.XferFile{Source: src, Target: root, Dir: true})
 		err = filepath.Walk(src, func(p string, fi os.FileInfo, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
@@ -508,7 +556,11 @@ func Expand(sources []string, targetDir string) ([]proto.XferFile, error) {
 			if err != nil {
 				return err
 			}
-			if rel == "." || fi.IsDir() {
+			if rel == "." || fi.Mode()&os.ModeSymlink != 0 {
+				return nil
+			}
+			if fi.IsDir() {
+				out = append(out, proto.XferFile{Source: p, Target: filepath.Join(root, rel), Dir: true})
 				return nil
 			}
 			xf, err := newXferFile(p, filepath.Join(root, rel), fi.Size())
@@ -523,4 +575,90 @@ func Expand(sources []string, targetDir string) ([]proto.XferFile, error) {
 		}
 	}
 	return out, nil
+}
+
+// uniqueName 返回 used 中未占用的名称，重复时追加 “ (n)”。
+func uniqueName(used map[string]bool, base string) string {
+	name := base
+	for n := 1; used[name]; n++ {
+		name = fmt.Sprintf("%s (%d)", base, n)
+	}
+	used[name] = true
+	return name
+}
+
+// Measure 统计待传输内容：文件数与总字节（目录不计），用于传输前的限额判断。
+func Measure(sources []string) (int, int64, error) {
+	var count int
+	var total int64
+	for _, src := range sources {
+		src = filepath.Clean(src)
+		info, err := os.Stat(src)
+		if err != nil {
+			return 0, 0, fmt.Errorf("读取 %s 失败: %w", src, err)
+		}
+		if !info.IsDir() {
+			count++
+			total += info.Size()
+			continue
+		}
+		err = filepath.Walk(src, func(p string, fi os.FileInfo, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+				return nil
+			}
+			count++
+			total += fi.Size()
+			return nil
+		})
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	return count, total, nil
+}
+
+// TopLevelPaths 返回清单在 root 下的顶层项（按出现顺序去重）。
+// 剪贴板只写入顶层项，粘贴时由资源管理器递归展开目录。
+func TopLevelPaths(files []proto.XferFile, root string) []string {
+	seen := make(map[string]bool, 1)
+	out := make([]string, 0, 1)
+	for _, f := range files {
+		rel, err := filepath.Rel(root, f.Target)
+		if err != nil || rel == "." || rel == "" {
+			continue
+		}
+		if i := strings.IndexRune(rel, filepath.Separator); i >= 0 {
+			rel = rel[:i]
+		}
+		if seen[rel] {
+			continue
+		}
+		seen[rel] = true
+		out = append(out, filepath.Join(root, rel))
+	}
+	return out
+}
+
+// ClipboardStagingBase 剪贴板暂存根目录（主控端与 agent 共同约定）。
+func ClipboardStagingBase() string {
+	return filepath.Join(os.TempDir(), "FarDesk", "clipboard")
+}
+
+// CleanupStaging 删除暂存根目录下超过保留期的任务目录。
+func CleanupStaging(keep time.Duration) {
+	base := ClipboardStagingBase()
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		info, err := e.Info()
+		if err != nil || time.Since(info.ModTime()) < keep {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(base, e.Name()))
+	}
 }

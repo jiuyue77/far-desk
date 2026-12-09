@@ -81,7 +81,10 @@ type Settings struct {
 	Quality          int    `json:"quality"`
 	Resolution       string `json:"resolution"`   // native / 1920x1080 / 1280x720 / 1024x768（输出分辨率）
 	AudioEnabled     bool   `json:"audioEnabled"` // 连接后自动转发受控端声音
-	PairKey          string `json:"pairKey"`      // 固定配对密码：手动安装的常驻 agent 使用
+	ClipTextEnabled  bool   `json:"clipTextEnabled"`
+	ClipFilesEnabled bool   `json:"clipFilesEnabled"`
+	ClipImageEnabled bool   `json:"clipImageEnabled"`
+	PairKey          string `json:"pairKey"` // 固定配对密码：手动安装的常驻 agent 使用
 	ProbeIntervalSec int    `json:"probeIntervalSec"`
 	SaveCredential   bool   `json:"saveCredential"`
 	AutoCleanup      bool   `json:"autoCleanup"`
@@ -100,6 +103,9 @@ func DefaultSettings() Settings {
 		Quality:          90,
 		Resolution:       "native",
 		AudioEnabled:     true,
+		ClipTextEnabled:  true,
+		ClipFilesEnabled: true,
+		ClipImageEnabled: true,
 		ProbeIntervalSec: 10,
 		SaveCredential:   true,
 		AutoCleanup:      true,
