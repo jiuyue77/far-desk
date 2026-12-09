@@ -202,6 +202,8 @@ type dxgiCapturer struct {
 	staging                                 uintptr
 	stagingW, stagingH, stagingFormat       uint32
 
+	target Display
+
 	rotation uint32
 	surfW    int
 	surfH    int
@@ -216,9 +218,9 @@ type dxgiCapturer struct {
 	rotatedLogged bool
 }
 
-// newDXGI 初始化 Desktop Duplication。Windows 7 / 远程会话 / 不支持时返回错误，
-// 由调用方回退 GDI。
-func newDXGI() (*dxgiCapturer, error) {
+// newDXGI 初始化 Desktop Duplication，采集 target 指定的显示器。
+// Windows 7 / 远程会话 / 不支持时返回错误，由调用方回退 GDI。
+func newDXGI(target Display) (*dxgiCapturer, error) {
 	// 未声明 DPI 感知时桌面坐标返回缩放后的虚拟分辨率（如 1536x864）。
 	InitDPI()
 	coInitOnce.Do(func() {
@@ -234,7 +236,7 @@ func newDXGI() (*dxgiCapturer, error) {
 		return nil, fmt.Errorf("CreateDXGIFactory1 失败: %v", err)
 	}
 
-	c := &dxgiCapturer{factory: factory}
+	c := &dxgiCapturer{factory: factory, target: target}
 	if err := c.setup(); err != nil {
 		c.Close()
 		return nil, err
@@ -243,7 +245,7 @@ func newDXGI() (*dxgiCapturer, error) {
 }
 
 func (c *dxgiCapturer) setup() error {
-	outDesc, err := c.pickPrimaryOutput()
+	outDesc, err := c.pickOutput(c.target)
 	if err != nil {
 		return err
 	}
@@ -296,21 +298,15 @@ func (c *dxgiCapturer) setup() error {
 	return nil
 }
 
-// pickPrimaryOutput 枚举全部适配器/输出，选出主桌面所在的输出（左上角 0,0）。
-// 多显卡机器上 0 号适配器未必驱动当前屏幕，硬编码会导致采到黑屏。
-func (c *dxgiCapturer) pickPrimaryOutput() (dxgiOutputDesc, error) {
-	var (
-		bestAdapter, bestOutput uintptr
-		bestDesc                dxgiOutputDesc
-		bestPrimary             bool
-	)
+// pickOutput 枚举全部适配器/输出，选出与目标显示器桌面矩形一致的输出。
+// 多显卡机器上 0 号适配器未必驱动当前屏幕，必须按矩形匹配而不是按序号。
+func (c *dxgiCapturer) pickOutput(target Display) (dxgiOutputDesc, error) {
 	for ai := 0; ai < 8; ai++ {
 		var adapter uintptr
 		if _, err := comCall(c.factory, vtGIFactoryEnumAdapters1, uintptr(ai),
 			uintptr(unsafe.Pointer(&adapter))); err != nil || adapter == 0 {
 			break
 		}
-		keepAdapter := false
 		for oi := 0; oi < 8; oi++ {
 			var output uintptr
 			if _, err := comCall(adapter, vtGIAdapterEnumOutputs, uintptr(oi),
@@ -322,32 +318,19 @@ func (c *dxgiCapturer) pickPrimaryOutput() (dxgiOutputDesc, error) {
 				comRelease(output)
 				continue
 			}
-			primary := d.DesktopCoordinates.Left == 0 && d.DesktopCoordinates.Top == 0
-			if bestOutput == 0 || (primary && !bestPrimary) {
-				if bestOutput != 0 {
-					comRelease(bestOutput)
-					if bestAdapter != adapter {
-						comRelease(bestAdapter)
-					}
-				}
-				bestAdapter, bestOutput, bestDesc, bestPrimary = adapter, output, d, primary
-				keepAdapter = true
-				continue
+			if int(d.DesktopCoordinates.Left) == target.Left &&
+				int(d.DesktopCoordinates.Top) == target.Top &&
+				int(d.DesktopCoordinates.Right-d.DesktopCoordinates.Left) == target.Width &&
+				int(d.DesktopCoordinates.Bottom-d.DesktopCoordinates.Top) == target.Height {
+				c.adapter, c.output = adapter, output
+				return d, nil
 			}
 			comRelease(output)
 		}
-		if !keepAdapter {
-			comRelease(adapter)
-		}
-		if bestPrimary {
-			break
-		}
+		comRelease(adapter)
 	}
-	if bestOutput == 0 {
-		return bestDesc, errors.New("未找到可用的显示输出")
-	}
-	c.adapter, c.output = bestAdapter, bestOutput
-	return bestDesc, nil
+	return dxgiOutputDesc{}, fmt.Errorf("未找到显示器 %d 的采集输出（%d,%d %dx%d）",
+		target.Index, target.Left, target.Top, target.Width, target.Height)
 }
 
 // pickRotation 判断把复制表面还原成逻辑桌面需要做的旋转。

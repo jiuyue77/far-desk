@@ -44,6 +44,10 @@ type Device struct {
 	LastConnected int64  `json:"lastConnected,omitempty"`
 	// Prepared 目标机已由受控端完成远程登录策略设置，直接推送应可成功
 	Prepared bool `json:"prepared,omitempty"`
+	// Hostname 目标机计算机名，多会话时用它关联回连的 agent（多网卡时出口 IP 可能不同）
+	Hostname string `json:"hostname,omitempty"`
+	// DisplayIndex 上次使用的显示器序号，连接时自动切到该显示器
+	DisplayIndex int `json:"displayIndex,omitempty"`
 
 	// Status 运行时状态，不持久化
 	Status string `json:"-"`
@@ -348,6 +352,38 @@ func (m *Manager) SetStatus(id, status string) {
 		}
 	}
 	m.mu.Unlock()
+}
+
+// SetHostname 记录目标机计算机名。
+func (m *Manager) SetHostname(id, hostname string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.lib.Devices {
+		if m.lib.Devices[i].ID == id {
+			if m.lib.Devices[i].Hostname == hostname {
+				return nil
+			}
+			m.lib.Devices[i].Hostname = hostname
+			return m.save()
+		}
+	}
+	return fmt.Errorf("设备不存在")
+}
+
+// SetDisplayIndex 记录该设备上次使用的显示器序号。
+func (m *Manager) SetDisplayIndex(id string, index int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.lib.Devices {
+		if m.lib.Devices[i].ID == id {
+			if m.lib.Devices[i].DisplayIndex == index {
+				return nil
+			}
+			m.lib.Devices[i].DisplayIndex = index
+			return m.save()
+		}
+	}
+	return fmt.Errorf("设备不存在")
 }
 
 // MarkConnected 记录最近连接时间

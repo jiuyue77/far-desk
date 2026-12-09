@@ -13,22 +13,38 @@ import (
 // ProtocolVersion 协议版本，双方必须一致
 const ProtocolVersion = 1
 
-// minFileClipboardVersion 支持文件剪贴板与拖拽上传的 agent 最低版本
-const minFileClipboardVersion = 9
-
 // SupportFileClipboard 判断 agent 版本是否支持文件剪贴板与拖拽上传。
 // 旧 agent 会把 clipup/drop 当成普通上传写到进程目录，必须在发起前拦截。
 func SupportFileClipboard(agentVersion string) bool {
+	return versionAtLeast(agentVersion, 0, 9, 0)
+}
+
+// SupportMultiDisplay 判断 agent 版本是否支持多显示器枚举与切换。
+func SupportMultiDisplay(agentVersion string) bool {
+	return versionAtLeast(agentVersion, 0, 9, 1)
+}
+
+// versionAtLeast 判断 agent 版本是否不低于指定版本，缺失的段按 0 处理。
+func versionAtLeast(agentVersion string, major, minor, patch int) bool {
 	parts := strings.SplitN(strings.TrimSpace(agentVersion), ".", 3)
-	if len(parts) < 2 {
+	if len(parts) == 0 {
 		return false
 	}
-	major, err1 := strconv.Atoi(parts[0])
-	minor, err2 := strconv.Atoi(parts[1])
-	if err1 != nil || err2 != nil {
-		return false
+	want := []int{major, minor, patch}
+	for i := 0; i < 3; i++ {
+		got := 0
+		if i < len(parts) {
+			v, err := strconv.Atoi(parts[i])
+			if err != nil {
+				return false
+			}
+			got = v
+		}
+		if got != want[i] {
+			return got > want[i]
+		}
 	}
-	return major > 0 || minor >= minFileClipboardVersion
+	return true
 }
 
 const nonceSize = 32
@@ -54,8 +70,9 @@ func authMAC(password string, nonce []byte) []byte {
 	return m.Sum(nil)
 }
 
-// ServerHandshake 主控端握手：读取 HELLO，下发挑战，校验应答
-func ServerHandshake(c FrameConn, password string, dataPort int) (*Hello, error) {
+// ReadHello 读取并校验握手首包，返回受控端信息。
+// 主控端需要先拿到来源信息才能把连接归属到某个待连会话，因此握手拆成两步。
+func ReadHello(c FrameConn) (*Hello, error) {
 	f, err := c.ReadFrame()
 	if err != nil {
 		return nil, fmt.Errorf("读取 HELLO 失败: %w", err)
@@ -71,32 +88,36 @@ func ServerHandshake(c FrameConn, password string, dataPort int) (*Hello, error)
 		_ = sendErr(c, fmt.Sprintf("协议版本不兼容: 主控端 %d, 受控端 %d", ProtocolVersion, hello.Proto))
 		return nil, fmt.Errorf("协议版本不兼容: 受控端=%d", hello.Proto)
 	}
+	return &hello, nil
+}
 
+// ServerHandshake 在 ReadHello 之后下发挑战并校验应答，成功时下发会话参数。
+func ServerHandshake(c FrameConn, password string, dataPort int) error {
 	nonce := make([]byte, nonceSize)
 	if _, err := rand.Read(nonce); err != nil {
-		return nil, err
+		return err
 	}
 	if err := c.WriteFrame(&Frame{Chan: ChanCtrl, Type: CtrlAuthChallenge, Payload: nonce}); err != nil {
-		return nil, fmt.Errorf("发送挑战失败: %w", err)
+		return fmt.Errorf("发送挑战失败: %w", err)
 	}
 
-	f, err = c.ReadFrame()
+	f, err := c.ReadFrame()
 	if err != nil {
-		return nil, fmt.Errorf("读取认证应答失败: %w", err)
+		return fmt.Errorf("读取认证应答失败: %w", err)
 	}
 	if f.Chan != ChanCtrl || f.Type != CtrlAuthResponse {
-		return nil, fmt.Errorf("认证应答非法: chan=%d type=%d", f.Chan, f.Type)
+		return fmt.Errorf("认证应答非法: chan=%d type=%d", f.Chan, f.Type)
 	}
 	if !hmac.Equal(f.Payload, authMAC(password, nonce)) {
 		_ = sendErr(c, "连接密码错误")
-		return nil, fmt.Errorf("连接密码错误")
+		return fmt.Errorf("连接密码错误")
 	}
 
 	info, _ := json.Marshal(SessionInfo{Proto: ProtocolVersion, DataPort: dataPort})
 	if err := c.WriteFrame(&Frame{Chan: ChanCtrl, Type: CtrlOK, Payload: info}); err != nil {
-		return nil, fmt.Errorf("发送 OK 失败: %w", err)
+		return fmt.Errorf("发送 OK 失败: %w", err)
 	}
-	return &hello, nil
+	return nil
 }
 
 // ClientHandshake 受控端握手：发送 HELLO，应答挑战，等待 OK，返回会话参数

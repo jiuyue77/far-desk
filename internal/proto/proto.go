@@ -49,6 +49,8 @@ const (
 	CtrlSysPrep       uint8 = 12 // viewer → agent：一次性解锁空密码网络登录/远程 UAC/管理共享
 	CtrlSysPrepResult uint8 = 13 // agent → viewer，JSON：目标机设置结果
 	CtrlSetResolution uint8 = 14 // viewer → agent，w(2) h(2)：输出分辨率，0 0 表示原始分辨率
+	CtrlDisplays      uint8 = 15 // agent → viewer，JSON：显示器列表与当前采集目标
+	CtrlSetDisplay    uint8 = 16 // viewer → agent，index(1)：切换采集显示器
 )
 
 // video 通道消息类型

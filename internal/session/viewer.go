@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"fardesk/internal/proto"
-	"fardesk/internal/transport"
 )
 
 // Details 连接详情（技术方案 §7.6）
@@ -34,14 +33,21 @@ type Details struct {
 	AvgKBps    float64
 	EncodeMS   float64
 	RTTMS      float64
-	Duration   time.Duration
-	Bytes      int64
-	Started    time.Time
+	// Drops 每秒因采集/编码超时被跳过的帧数
+	Drops float64
+	// EncodeMode 受控端上报的编码方式
+	EncodeMode string
+	// Quality 受控端当前 JPEG 质量
+	Quality  int
+	Duration time.Duration
+	Bytes    int64
+	Started  time.Time
 }
 
 // Viewer 主控端会话
 type Viewer struct {
-	Password string
+	// Hub 全进程共用的文件传输数据通道，一个会话对应一个实例。
+	Hub      *DataHub
 	OnFrame  func(*image.RGBA)
 	OnStatus func(string)
 	OnCursor func(x, y int, visible bool)
@@ -61,6 +67,8 @@ type Viewer struct {
 	OnFile func(typ uint8, payload []byte)
 	// OnSysPrep 收到受控端一次性系统设置结果
 	OnSysPrep func(proto.SysPrepResult)
+	// OnDisplays 收到受控端显示器列表与当前采集目标
+	OnDisplays func(proto.Displays)
 	// OnAudioFormat 收到远端音频格式（PCM16），用于初始化播放设备
 	OnAudioFormat func(rate, channels, bits int)
 	// OnAudioPCM 收到一段远端 PCM16 数据
@@ -69,19 +77,18 @@ type Viewer struct {
 	// Inbox 待发送的输入/剪贴板帧；由调用方初始化。无会话时写入会被丢弃。
 	Inbox chan *proto.Frame
 
-	dataLn   *transport.TCPListener
-	dataPort int
-	tokenMu  sync.Mutex
-	tokens   map[string]chan proto.FrameConn
-	connMu   sync.Mutex
-	conn     proto.FrameConn
-	active   atomic.Bool
+	connMu sync.Mutex
+	conn   proto.FrameConn
+	active atomic.Bool
 }
 
 type agentStats struct {
 	EncodeMS float64 `json:"encodeMs"`
 	FPS      float64 `json:"fps"`
 	KBps     float64 `json:"kbps"`
+	Drops    float64 `json:"drops"`
+	Quality  int     `json:"quality"`
+	Mode     string  `json:"mode"`
 }
 
 type connStats struct {
@@ -96,22 +103,22 @@ type connStats struct {
 	kbps        float64
 	encodeMS    float64
 	rttMS       float64
+	drops       float64
+	quality     int
+	mode        string
 	w, h        int
 }
 
-// Handle 处理一个已建立的连接，阻塞直到断开
-func (v *Viewer) Handle(c proto.FrameConn) error {
+// Handle 处理一个已完成握手的连接，阻塞直到断开。
+// 同一会话只接受一条连接：常驻 agent 与推送 agent 可能同时回连，后到者直接丢弃。
+func (v *Viewer) Handle(c proto.FrameConn, hello *proto.Hello) error {
 	defer c.Close()
+	if !v.active.CompareAndSwap(false, true) {
+		return fmt.Errorf("会话已建立，忽略重复连接")
+	}
 
 	started := time.Now()
-	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
-	hello, err := proto.ServerHandshake(c, v.Password, v.dataPort)
-	if err != nil {
-		v.status("握手失败: " + err.Error())
-		return err
-	}
 	_ = c.SetDeadline(time.Time{})
-	v.active.Store(true)
 	v.connMu.Lock()
 	v.conn = c
 	v.connMu.Unlock()
@@ -143,14 +150,14 @@ func (v *Viewer) Handle(c proto.FrameConn) error {
 		v.detailsLoop(st, base, done)
 	}()
 
-	err = v.readLoop(c, st)
+	err := v.readLoop(c, st)
 	close(done)
 	wg.Wait()
+	// 先清活动标记再回调 OnEnd：自动重连依赖「会话已结束」这一状态。
 	v.active.Store(false)
 	v.connMu.Lock()
 	v.conn = nil
 	v.connMu.Unlock()
-	v.clearTokens()
 
 	final := base
 	final.Duration = time.Since(started)
@@ -184,12 +191,17 @@ func (v *Viewer) readLoop(c proto.FrameConn, st *connStats) error {
 			case proto.CtrlStats:
 				var s agentStats
 				if json.Unmarshal(f.Payload, &s) == nil {
-					st.setEncode(s.EncodeMS)
+					st.setStats(s)
 				}
 			case proto.CtrlSysPrepResult:
 				var r proto.SysPrepResult
 				if json.Unmarshal(f.Payload, &r) == nil && v.OnSysPrep != nil {
 					v.OnSysPrep(r)
+				}
+			case proto.CtrlDisplays:
+				var d proto.Displays
+				if json.Unmarshal(f.Payload, &d) == nil && v.OnDisplays != nil {
+					v.OnDisplays(d)
 				}
 			}
 		case proto.ChanVideo:
@@ -415,6 +427,20 @@ func (v *Viewer) RequestSysPrep() {
 	v.sendCtrl(proto.CtrlSysPrep, nil)
 }
 
+// SetRemoteDisplay 请求受控端切换采集显示器（多显示器目标机）。
+func (v *Viewer) SetRemoteDisplay(index int) {
+	if !v.active.Load() {
+		return
+	}
+	if index < 0 {
+		index = 0
+	}
+	if index > 255 {
+		index = 255
+	}
+	v.sendCtrl(proto.CtrlSetDisplay, []byte{byte(index)})
+}
+
 // sendCtrl 直接写控制帧，避免输入队列拥塞时丢失画质/音频设置。
 func (v *Viewer) sendCtrl(typ uint8, payload []byte) {
 	v.connMu.Lock()
@@ -472,9 +498,12 @@ func (s *connStats) addBytes(n int) {
 	s.mu.Unlock()
 }
 
-func (s *connStats) setEncode(v float64) {
+func (s *connStats) setStats(a agentStats) {
 	s.mu.Lock()
-	s.encodeMS = v
+	s.encodeMS = a.EncodeMS
+	s.drops = a.Drops
+	s.quality = a.Quality
+	s.mode = a.Mode
 	s.mu.Unlock()
 }
 
@@ -502,6 +531,7 @@ func (s *connStats) apply(d *Details) {
 	defer s.mu.Unlock()
 	d.FPS, d.KBps = s.fps, s.kbps
 	d.EncodeMS, d.RTTMS = s.encodeMS, s.rttMS
+	d.Drops, d.Quality, d.EncodeMode = s.drops, s.quality, s.mode
 	d.Width, d.Height = s.w, s.h
 	d.Bytes = s.totalBytes
 }
@@ -515,6 +545,7 @@ func (s *connStats) finalize(d *Details) {
 	}
 	d.FPS, d.KBps = s.fps, s.kbps
 	d.EncodeMS, d.RTTMS = s.encodeMS, s.rttMS
+	d.Drops, d.Quality, d.EncodeMode = s.drops, s.quality, s.mode
 	d.Width, d.Height = s.w, s.h
 	d.Bytes = s.totalBytes
 }

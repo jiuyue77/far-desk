@@ -267,8 +267,10 @@ func (a *App) applyTheme(mode string) {
 		a.sessGrip.SetBackground(themeBrush(p.BarBg))
 		a.sessGrip.SetTextColor(p.BarText)
 	}
-	if a.remote != nil {
-		a.remote.Invalidate()
+	for _, s := range a.sessions {
+		if s.remote != nil {
+			s.remote.Invalidate()
+		}
 	}
 }
 
@@ -439,6 +441,15 @@ type flatButton struct {
 
 func newFlatButton(parent walk.Container, text string, primary bool, onClick func()) (*flatButton, error) {
 	return newFlatButtonSized(parent, text, primary, 100, 36, onClick)
+}
+
+// SetPrimary 切换强调色样式；标签页用它表示当前会话。
+func (b *flatButton) SetPrimary(on bool) {
+	if b.primary == on {
+		return
+	}
+	b.primary = on
+	b.Invalidate()
 }
 
 // newFlatButtonSized 创建指定尺寸的扁平按钮，供会话工具条等紧凑布局使用。
@@ -1065,6 +1076,7 @@ type flatSelect struct {
 	idx      int
 	hover    bool
 	enabled  bool
+	overlay  bool // 深色悬浮工具条上的下拉框
 	onChange func(int)
 }
 
@@ -1112,6 +1124,17 @@ func newFlatSelect(parent walk.Container, items []string, selected int, onChange
 	return s, nil
 }
 
+// newOverlaySelect 创建悬浮工具条上的深色下拉框。
+func newOverlaySelect(parent walk.Container, width int, onChange func(int)) (*flatSelect, error) {
+	s, err := newFlatSelect(parent, nil, 0, onChange)
+	if err != nil {
+		return nil, err
+	}
+	s.overlay = true
+	_ = s.SetMinMaxSize(walk.Size{Width: width, Height: 26}, walk.Size{Width: width, Height: 26})
+	return s, nil
+}
+
 func (s *flatSelect) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 	p := activePalette
 	cb := s.ClientBoundsPixels()
@@ -1122,8 +1145,14 @@ func (s *flatSelect) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 
 	dpi := canvas.DPI()
 	fill, border, text := p.Field, p.Border, p.Text
+	if s.overlay {
+		fill, border, text = p.BarBg, p.BarBorder, p.BarText
+	}
 	if s.hover && s.enabled {
 		border = p.Accent
+		if s.overlay {
+			fill = p.BarHover
+		}
 	}
 	if !s.enabled {
 		text = p.Disabled

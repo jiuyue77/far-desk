@@ -18,7 +18,7 @@ const wsTabStop = 0x00010000
 // remoteView 远程画面自绘控件：绘制视频帧、本地光标，并把键鼠事件转发给受控端。
 type remoteView struct {
 	*walk.CustomWidget
-	app *App
+	sess *sessionView
 
 	mu          sync.Mutex
 	img         *image.RGBA
@@ -36,8 +36,8 @@ type remoteView struct {
 	flushTimer  *time.Timer
 }
 
-func newRemoteView(parent walk.Container, app *App) (*remoteView, error) {
-	rv := &remoteView{app: app}
+func newRemoteView(parent walk.Container, sess *sessionView) (*remoteView, error) {
+	rv := &remoteView{sess: sess}
 	cw, err := walk.NewCustomWidgetPixels(parent, wsTabStop, rv.paint)
 	if err != nil {
 		return nil, err
@@ -63,18 +63,18 @@ func newRemoteView(parent walk.Container, app *App) (*remoteView, error) {
 			return
 		}
 		if mx, my, ok := rv.toImage(x, y); ok {
-			app.sendMouseWheel(mx, my, delta)
+			rv.sess.sendMouseWheel(mx, my, delta)
 		}
 	})
 	cw.KeyDown().Attach(func(key walk.Key) {
-		app.sendKey(uint32(key), true)
+		rv.sess.sendKey(uint32(key), true)
 	})
 	cw.KeyUp().Attach(func(key walk.Key) {
-		app.sendKey(uint32(key), false)
+		rv.sess.sendKey(uint32(key), false)
 	})
 	// 拖入窗口即上传到目标机桌面，复用文件传输通道与任务队列。
 	cw.DropFiles().Attach(func(paths []string) {
-		app.dropUpload(paths)
+		rv.sess.dropUpload(paths)
 	})
 	return rv, nil
 }
@@ -164,7 +164,7 @@ func (rv *remoteView) toImage(x, y int) (int, int, bool) {
 // 再以 4ms 节流上报。节流窗口内的最后一个位置会定时补发，
 // 否则快速甩动后受控端指针会停在旧位置，点击前的画面显得「跟不上」。
 func (rv *remoteView) onMove(x, y int) {
-	if !rv.app.sess.IsActive() {
+	if !rv.sess.viewer.IsActive() {
 		return
 	}
 	mx, my, ok := rv.toImage(x, y)
@@ -194,7 +194,7 @@ func (rv *remoteView) onMove(x, y int) {
 		rv.Invalidate()
 	}
 	if send {
-		rv.app.sendMouseMove(mx, my)
+		rv.sess.sendMouseMove(mx, my)
 	}
 }
 
@@ -210,11 +210,11 @@ func (rv *remoteView) flushPending() {
 	rv.pending = false
 	rv.lastMove = time.Now()
 	rv.mu.Unlock()
-	rv.app.sendMouseMove(x, y)
+	rv.sess.sendMouseMove(x, y)
 }
 
 func (rv *remoteView) onButton(x, y int, button walk.MouseButton, down bool) {
-	if !rv.app.sess.IsActive() {
+	if !rv.sess.viewer.IsActive() {
 		return
 	}
 	var b int
@@ -227,6 +227,6 @@ func (rv *remoteView) onButton(x, y int, button walk.MouseButton, down bool) {
 		b = btnLeft
 	}
 	if mx, my, ok := rv.toImage(x, y); ok {
-		rv.app.sendMouseButton(mx, my, b, down)
+		rv.sess.sendMouseButton(mx, my, b, down)
 	}
 }

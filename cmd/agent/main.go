@@ -35,19 +35,30 @@ import (
 	"fardesk/internal/xfer"
 )
 
-const agentVersion = "0.9.0"
+const agentVersion = "0.9.1"
 
 // 当前推流画面尺寸（可能已按主控端要求缩放），输入与光标坐标都以此为基准。
 var (
 	streamW atomic.Int32
 	streamH atomic.Int32
+	// currentDisplay 当前采集的显示器，输入坐标与光标位置都相对它换算。
+	currentDisplay atomic.Value // capture.Display
 )
 
-// streamSize 返回当前推流尺寸，尚未采集到画面时回退到屏幕原始分辨率。
+// displaySnapshot 返回当前采集的显示器；尚未初始化时取主显示器。
+func displaySnapshot() capture.Display {
+	if v := currentDisplay.Load(); v != nil {
+		return v.(capture.Display)
+	}
+	return capture.PrimaryDisplay()
+}
+
+// streamSize 返回当前推流尺寸，尚未采集到画面时回退到显示器原始分辨率。
 func streamSize() (int, int) {
 	w, h := int(streamW.Load()), int(streamH.Load())
 	if w <= 0 || h <= 0 {
-		return capture.ScreenSize()
+		d := displaySnapshot()
+		return d.Width, d.Height
 	}
 	return w, h
 }
@@ -88,12 +99,19 @@ type agentStats struct {
 	encodeNanos int64
 	captureNs   int64
 	tiles       int64
+	drops       int64
 	last        time.Time
 	fps         float64
 	kbps        float64
 	encodeMS    float64
 	captureMS   float64
 	tilesAvg    float64
+	dropsPS     float64
+}
+
+// statsSample 一秒推流统计快照。
+type statsSample struct {
+	fps, kbps, encodeMS, captureMS, tilesAvg, drops float64
 }
 
 func (s *agentStats) frame(size, tileCount int, enc, capDur time.Duration) {
@@ -106,22 +124,36 @@ func (s *agentStats) frame(size, tileCount int, enc, capDur time.Duration) {
 	s.mu.Unlock()
 }
 
-func (s *agentStats) sample() (fps, kbps, encodeMS, captureMS, tilesAvg float64) {
+// dropped 记录因采集/编码超时被跳过的采集节拍。
+func (s *agentStats) dropped(n int) {
+	if n <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.drops += int64(n)
+	s.mu.Unlock()
+}
+
+func (s *agentStats) sample() statsSample {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
 	if elapsed := now.Sub(s.last).Seconds(); elapsed > 0 {
 		s.fps = float64(s.frames) / elapsed
 		s.kbps = float64(s.bytes) / elapsed / 1024
+		s.dropsPS = float64(s.drops) / elapsed
 	}
 	if s.frames > 0 {
 		s.encodeMS = float64(s.encodeNanos) / float64(s.frames) / float64(time.Millisecond)
 		s.captureMS = float64(s.captureNs) / float64(s.frames) / float64(time.Millisecond)
 		s.tilesAvg = float64(s.tiles) / float64(s.frames)
 	}
-	s.frames, s.bytes, s.encodeNanos, s.captureNs, s.tiles = 0, 0, 0, 0, 0
+	s.frames, s.bytes, s.encodeNanos, s.captureNs, s.tiles, s.drops = 0, 0, 0, 0, 0, 0
 	s.last = now
-	return s.fps, s.kbps, s.encodeMS, s.captureMS, s.tilesAvg
+	return statsSample{
+		fps: s.fps, kbps: s.kbps, encodeMS: s.encodeMS,
+		captureMS: s.captureMS, tilesAvg: s.tilesAvg, drops: s.dropsPS,
+	}
 }
 
 func main() {
@@ -142,10 +174,13 @@ func main() {
 			sessionStateText(wtsConnectState(sid)), windowStation())
 	}
 	logSessions()
-	if w, h := capture.ScreenSize(); w > 0 && h > 0 {
-		streamW.Store(int32(w))
-		streamH.Store(int32(h))
-		log.Printf("屏幕 %dx%d，旋转 %d°", w, h, capture.DisplayOrientation())
+	primary := capture.PrimaryDisplay()
+	currentDisplay.Store(primary)
+	if primary.Width > 0 && primary.Height > 0 {
+		streamW.Store(int32(primary.Width))
+		streamH.Store(int32(primary.Height))
+		log.Printf("主显示器 %dx%d（%d,%d），旋转 %d°", primary.Width, primary.Height,
+			primary.Left, primary.Top, capture.DisplayOrientation())
 	}
 
 	var (
@@ -307,13 +342,15 @@ func main() {
 		log.Printf("文件传输数据端口: %s", dataAddr)
 	}
 
-	cap, err := capture.NewBest()
+	cap, err := capture.NewBest(displaySnapshot())
 	if err != nil {
 		log.Fatalf("初始化屏幕采集失败: %v", err)
 	}
 	defer cap.Close()
 	// 启动时若已处于锁屏，直接走 GDI，避免 DXGI 空转。
 	cap.SetLocked(lastDesktopName != "" && lastDesktopName != "Default")
+	log.Printf("可切换显示器: %s", displayListText(capture.Displays()))
+	sendDisplays(conn, cap.Display())
 
 	enc := encode.New(*tile)
 	// 自适应调节：随采集/编码/发送耗时在画质与帧率之间动态取舍。
@@ -330,6 +367,8 @@ func main() {
 	qualityCh := make(chan int, 1)
 	// resizeCh 接收输出分辨率调整，[0,0] 表示恢复原始分辨率。
 	resizeCh := make(chan [2]int, 1)
+	// displayCh 接收采集显示器切换（多显示器目标机）。
+	displayCh := make(chan int, 1)
 	go func() {
 		// 该协程里的 panic 不会经过 main 的 recover，必须自己兜住，
 		// 否则进程会带着一条看不到的 stderr 直接退出（表现为「连上就断」）。
@@ -342,7 +381,7 @@ func main() {
 				}
 			}
 		}()
-		readCtrl(conn, done, clipW, dataAddr, fpsCh, qualityCh, audioCh, resizeCh)
+		readCtrl(conn, done, clipW, dataAddr, fpsCh, qualityCh, audioCh, resizeCh, displayCh)
 	}()
 
 	// 光标位置独立上报：16ms（约 60Hz）采样、变化即发，不经过采集/编码主循环。
@@ -365,17 +404,17 @@ func main() {
 				return
 			case <-tk.C:
 			}
-			x, y, visible := capture.Cursor()
+			x, y, visible := capture.Cursor(displaySnapshot())
 			if x == lx && y == ly && visible == lv {
 				continue
 			}
 			lx, ly, lv = x, y, visible
 			// 推流画面被缩放时，把光标位置换算到缩放后的图像坐标。
-			if sw, sh := streamSize(); sw > 0 && sh > 0 {
-				if nw, nh := capture.ScreenSize(); nw > 0 && nh > 0 && (sw != nw || sh != nh) {
-					x = x * sw / nw
-					y = y * sh / nh
-				}
+			d := displaySnapshot()
+			if sw, sh := streamSize(); sw > 0 && sh > 0 && d.Width > 0 && d.Height > 0 &&
+				(sw != d.Width || sh != d.Height) {
+				x = x * sw / d.Width
+				y = y * sh / d.Height
 			}
 			if x < 0 {
 				x = 0
@@ -440,7 +479,10 @@ func main() {
 	paused := false
 	frameTicker := time.NewTicker(time.Second / time.Duration(*fps))
 	defer frameTicker.Stop()
+	// lastTick 用于统计采集节拍被跳过的次数（丢帧）：编码/发送超时会挤掉后续节拍。
+	var lastTick time.Time
 	applyFPS := func(v int) {
+		lastTick = time.Time{}
 		if v <= 0 {
 			paused = true
 			frameTicker.Stop()
@@ -468,8 +510,32 @@ func main() {
 	// 输出分辨率上限，0,0 表示原始分辨率；实际按原始比例等比缩放，不放大。
 	var targetW, targetH int
 	var scaled *image.RGBA
-	// forceFull 在分辨率/画质切换后强制取一帧并完整编码，静止桌面也能立即看到效果。
+	// forceFull 在分辨率/画质/显示器切换后强制取一帧并完整编码，静止桌面也能立即看到效果。
 	forceFull := false
+	lastSig := displaySignature(capture.Displays())
+
+	// applyDisplay 切换采集显示器并立即回报列表；目标显示器已不存在时回退主显示器。
+	applyDisplay := func(target capture.Display) {
+		if capture.SameRect(target, cap.Display()) {
+			sendDisplays(conn, target)
+			return
+		}
+		if err := cap.SetDisplay(target); err != nil {
+			log.Printf("切换显示器 %d 失败，回退主显示器: %v", target.Index, err)
+			target = capture.PrimaryDisplay()
+			if err := cap.SetDisplay(target); err != nil {
+				log.Printf("回退主显示器仍失败: %v", err)
+				return
+			}
+		}
+		currentDisplay.Store(target)
+		streamW.Store(int32(target.Width))
+		streamH.Store(int32(target.Height))
+		forceFull = true
+		lastSig = displaySignature(capture.Displays())
+		sendDisplays(conn, target)
+		log.Printf("采集显示器切换为 %d：%dx%d（%d,%d）", target.Index, target.Width, target.Height, target.Left, target.Top)
+	}
 
 	for {
 		select {
@@ -515,7 +581,17 @@ func main() {
 				log.Printf("输出分辨率上限调整为 %dx%d（等比缩放，不放大）", targetW, targetH)
 			}
 
+		case idx := <-displayCh:
+			applyDisplay(capture.FindDisplay(idx))
+
 		case <-frameTicker.C:
+			tick := time.Now()
+			if !lastTick.IsZero() && curFPS > 0 {
+				if missed := int(tick.Sub(lastTick)/(time.Second/time.Duration(curFPS))) - 1; missed > 0 {
+					st.dropped(missed)
+				}
+			}
+			lastTick = tick
 			frameStart := time.Now()
 			frame, err := cap.Capture()
 			if err == nil && frame == nil && forceFull {
@@ -589,11 +665,17 @@ func main() {
 			}
 
 		case <-statsTicker.C:
-			fpsNow, kbps, encMS, capMS, tilesAvg := st.sample()
-			payload, _ := json.Marshal(map[string]float64{
-				"fps":      fpsNow,
-				"kbps":     kbps,
-				"encodeMs": encMS,
+			snap := st.sample()
+			payload, _ := json.Marshal(struct {
+				FPS      float64 `json:"fps"`
+				KBps     float64 `json:"kbps"`
+				EncodeMS float64 `json:"encodeMs"`
+				Drops    float64 `json:"drops"`
+				Quality  int     `json:"quality"`
+				Mode     string  `json:"mode"`
+			}{
+				FPS: snap.fps, KBps: snap.kbps, EncodeMS: snap.encodeMS,
+				Drops: snap.drops, Quality: adaptCtl.Quality(), Mode: "JPEG",
 			})
 			if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanCtrl, Type: proto.CtrlStats, Payload: payload}); err != nil {
 				log.Printf("发送统计失败: %v", err)
@@ -601,8 +683,8 @@ func main() {
 			}
 			tickCount++
 			if tickCount%5 == 0 {
-				log.Printf("推流 %.1f fps | %.1f KB/s | 采集 %.1f ms | 编码 %.1f ms | 脏块 %.0f",
-					fpsNow, kbps, capMS, encMS, tilesAvg)
+				log.Printf("推流 %.1f fps | %.1f KB/s | 采集 %.1f ms | 编码 %.1f ms | 脏块 %.0f | 丢帧 %.0f/s",
+					snap.fps, snap.kbps, snap.captureMS, snap.encodeMS, snap.tilesAvg, snap.drops)
 			}
 
 		case <-clipTicker.C:
@@ -618,12 +700,29 @@ func main() {
 			// 锁屏/安全桌面下 DXGI 取不到画面，切 GDI 采集 Winlogon 桌面。
 			name := inputDesktopName()
 			cap.SetLocked(name != "" && name != "Default")
+			// 显示器拔插/分辨率变化：目标屏还在就按新矩形重建，已消失则回退主显示器。
+			list := capture.Displays()
+			if displaySignature(list) != lastSig {
+				target := displaySnapshot()
+				found := false
+				for _, d := range list {
+					if capture.SameRect(d, target) {
+						target = d
+						found = true
+						break
+					}
+				}
+				if !found {
+					target = capture.PrimaryDisplay()
+				}
+				applyDisplay(target)
+			}
 		}
 	}
 }
 
 func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher, dataAddr string,
-	fpsCh, qualityCh chan<- int, audioCh chan<- bool, resizeCh chan<- [2]int) {
+	fpsCh, qualityCh chan<- int, audioCh chan<- bool, resizeCh chan<- [2]int, displayCh chan<- int) {
 	for {
 		f, err := conn.ReadFrame()
 		if err != nil {
@@ -667,6 +766,13 @@ func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher,
 				default:
 				}
 			}
+		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlSetDisplay:
+			if len(f.Payload) >= 1 {
+				select {
+				case displayCh <- int(f.Payload[0]):
+				default:
+				}
+			}
 		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlSysPrep:
 			// 设置项较多且要执行命令，放到独立协程，避免阻塞输入/心跳。
 			go func() {
@@ -698,9 +804,12 @@ func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher,
 	}
 }
 
-// handleInput 把主控端下发的输入事件注入本机。坐标为当前推流图像像素坐标。
+// handleInput 把主控端下发的输入事件注入本机。坐标为当前推流图像像素坐标，
+// 映射时以当前采集显示器为基准，多显示器下不会偏移到主屏。
 func handleInput(f *proto.Frame) {
 	imgW, imgH := streamSize()
+	d := displaySnapshot()
+	m := input.Monitor{Left: d.Left, Top: d.Top, Width: d.Width, Height: d.Height}
 	switch f.Type {
 	case proto.InputMouseMove:
 		if len(f.Payload) < 4 {
@@ -709,7 +818,7 @@ func handleInput(f *proto.Frame) {
 		_ = input.MouseMove(
 			int(binary.BigEndian.Uint16(f.Payload[0:2])),
 			int(binary.BigEndian.Uint16(f.Payload[2:4])),
-			imgW, imgH,
+			imgW, imgH, m,
 		)
 	case proto.InputMouseButton:
 		if len(f.Payload) < 6 {
@@ -720,7 +829,7 @@ func handleInput(f *proto.Frame) {
 			f.Payload[1] != 0,
 			int(binary.BigEndian.Uint16(f.Payload[2:4])),
 			int(binary.BigEndian.Uint16(f.Payload[4:6])),
-			imgW, imgH,
+			imgW, imgH, m,
 		)
 	case proto.InputMouseWheel:
 		if len(f.Payload) < 6 {
@@ -730,7 +839,7 @@ func handleInput(f *proto.Frame) {
 			int(int16(binary.BigEndian.Uint16(f.Payload[0:2]))),
 			int(binary.BigEndian.Uint16(f.Payload[2:4])),
 			int(binary.BigEndian.Uint16(f.Payload[4:6])),
-			imgW, imgH,
+			imgW, imgH, m,
 		)
 	case proto.InputKey:
 		if len(f.Payload) < 4 {
@@ -742,4 +851,51 @@ func handleInput(f *proto.Frame) {
 			f.Payload[3] != 0,
 		)
 	}
+}
+
+// displayListText 把显示器列表格式化为日志文本。
+func displayListText(list []capture.Display) string {
+	parts := make([]string, 0, len(list))
+	for _, d := range list {
+		tag := ""
+		if d.Primary {
+			tag = " 主"
+		}
+		parts = append(parts, fmt.Sprintf("#%d %dx%d（%d,%d）%s%s", d.Index, d.Width, d.Height, d.Left, d.Top, d.Name, tag))
+	}
+	return strings.Join(parts, "；")
+}
+
+// displaySignature 用矩形与主屏标记生成显示器配置指纹，用于发现拔插/分辨率变化。
+func displaySignature(list []capture.Display) string {
+	var b strings.Builder
+	for _, d := range list {
+		fmt.Fprintf(&b, "%d,%d,%dx%d,%t;", d.Left, d.Top, d.Width, d.Height, d.Primary)
+	}
+	return b.String()
+}
+
+// sendDisplays 把显示器列表与当前采集目标发给主控端。
+func sendDisplays(conn proto.FrameConn, target capture.Display) {
+	list := capture.Displays()
+	out := proto.Displays{Items: make([]proto.DisplayInfo, 0, len(list))}
+	for _, d := range list {
+		out.Items = append(out.Items, proto.DisplayInfo{
+			Index:   d.Index,
+			Left:    d.Left,
+			Top:     d.Top,
+			Width:   d.Width,
+			Height:  d.Height,
+			Primary: d.Primary,
+			Name:    d.Name,
+		})
+		if capture.SameRect(d, target) {
+			out.Current = d.Index
+		}
+	}
+	payload, err := json.Marshal(out)
+	if err != nil {
+		return
+	}
+	_ = conn.WriteFrame(&proto.Frame{Chan: proto.ChanCtrl, Type: proto.CtrlDisplays, Payload: payload})
 }

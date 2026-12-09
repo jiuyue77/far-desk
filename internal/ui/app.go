@@ -9,11 +9,9 @@ package ui
 
 import (
 	"crypto/rand"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"image"
 	"io"
 	"log"
 	"net"
@@ -22,17 +20,17 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/lxn/walk"
 	"github.com/lxn/win"
 
-	"fardesk/internal/audio"
 	"fardesk/internal/clipboard"
 	"fardesk/internal/deploy"
 	"fardesk/internal/devmgr"
 	"fardesk/internal/filectl"
-	"fardesk/internal/history"
 	"fardesk/internal/i18n"
 	"fardesk/internal/proto"
 	"fardesk/internal/session"
@@ -42,7 +40,7 @@ import (
 )
 
 // Version 主控端版本
-const Version = "0.9.0"
+const Version = "0.9.1"
 
 // tbButton 按钮条中的按钮与其对应菜单动作。
 type tbButton struct {
@@ -75,7 +73,6 @@ type App struct {
 	devices     *devmgr.Manager
 	tree        *deviceTree
 	treeView    *walk.TreeView
-	remote      *remoteView
 	status      *walk.Label
 	info        *walk.LinkLabel
 	quality     *walk.Label
@@ -98,10 +95,11 @@ type App struct {
 	tbButtons []tbButton
 	texts     []textBinding
 
-	sess     *session.Viewer
-	files    *filectl.Client
+	sessions []*sessionView
+	sessMu   sync.Mutex
+	activeS  *sessionView
+	dataHub  *session.DataHub
 	clip     *clipboard.Watcher
-	audio    *audio.Player
 	listener *transport.TCPListener
 	quicLn   *transport.QUICListener
 	udpLn    *transport.UDPListener
@@ -110,13 +108,16 @@ type App struct {
 
 	// 远程会话独立窗口：仅在有会话时显示，主窗口只保留设备列表
 	sessWin              *walk.MainWindow
-	sessVideo            *walk.Composite
+	tabStrip             *walk.Composite
+	stage                *walk.Composite
 	sessBar              *walk.Composite
 	sessGrip             *walk.Label
 	sessInfo             *walk.LinkLabel
 	sessQuality          *walk.Label
-	btnQuality           *flatButton
+	btnQualityDown       *flatButton
+	btnQualityUp         *flatButton
 	btnAudio             *flatButton
+	displaySel           *flatSelect
 	btnSessionSettings   *flatButton
 	btnSessionFiles      *flatButton
 	btnCancelXfer        *flatButton
@@ -128,25 +129,6 @@ type App struct {
 	barX, barY           int  // 悬浮工具条在视频容器内的像素坐标
 	barPlaced            bool // 用户是否手动拖动过工具条
 	barHidden            bool // 本次会话是否隐藏了工具条
-
-	connMu     sync.Mutex
-	connecting bool
-	curDev     devmgr.Device
-	curUser    string
-	curPass    string
-	curAgents  []string
-	connMarked bool
-	sessSynced bool
-
-	detailMu  sync.Mutex
-	details   session.Details
-	manualDlg *walk.Dialog // 推送失败兜底对话框（连接成功后自动关闭）
-
-	// 画面保活与质量评估
-	lastFrame  atomic.Int64 // UnixNano
-	userEnded  atomic.Bool  // 用户主动断开（不自动重连）
-	manualConn atomic.Bool  // 本次连接走了下载兜底（受控端由目标机本机启动）
-	reconnect  atomic.Int32 // 自动重连次数
 
 	stopProbe chan struct{}
 	closing   atomic.Bool
@@ -215,104 +197,10 @@ func (a *App) initSession() error {
 	clipW.Mark()
 	a.clip = clipW
 	a.clipSignal = make(chan struct{}, 1)
+	a.dataHub = session.NewDataHub()
 
 	a.qualityIdx = qualityModeIndex(a.settings.QualityMode)
 	a.audioOn = a.settings.AudioEnabled
-	a.audio = audio.NewPlayer()
-
-	a.sess = &session.Viewer{
-		Inbox: make(chan *proto.Frame, 256),
-		OnStatus: func(s string) {
-			a.ui(func() { a.setStatus(s) })
-		},
-		OnFrame: func(img *image.RGBA) {
-			a.lastFrame.Store(time.Now().UnixNano())
-			if a.remote != nil {
-				a.remote.setImage(img)
-			}
-		},
-		OnCursor: func(x, y int, visible bool) {
-			if a.remote != nil {
-				a.remote.setCursor(x, y, visible)
-			}
-		},
-		OnClipboard: func(text string) {
-			if !a.settings.ClipTextEnabled {
-				return
-			}
-			var err error
-			if text == "" {
-				err = clipboard.Clear()
-			} else {
-				err = clipboard.WriteText(text)
-			}
-			if err == nil {
-				a.clip.Mark()
-			}
-		},
-		OnClipImage: func(png []byte) {
-			if !a.settings.ClipImageEnabled || len(png) > clipboard.MaxImageBytes {
-				return
-			}
-			if err := clipboard.WriteImage(png); err == nil {
-				a.clip.Mark()
-			}
-		},
-		OnClipFiles: func(offer proto.ClipFiles) {
-			if !a.settings.ClipFilesEnabled {
-				return
-			}
-			a.enqueueClip(func() { a.pullClipboardFiles(offer) })
-		},
-		OnClipEmpty: func() {
-			if err := clipboard.Clear(); err == nil {
-				a.clip.Mark()
-			}
-		},
-		OnDetails: func(d session.Details) {
-			a.detailMu.Lock()
-			a.details = d
-			a.detailMu.Unlock()
-			a.markConnected()
-			a.ui(func() {
-				a.syncSessionControls()
-				text := fmt.Sprintf("%s · %dx%d · %.1f fps · %.0f KB/s · RTT %.1f ms",
-					strings.ToUpper(d.Protocol), d.Width, d.Height, d.FPS, d.KBps, d.RTTMS)
-				a.info.SetText(infoLink(text))
-				if a.sessInfo != nil {
-					a.sessInfo.SetText(infoLink(text))
-				}
-			})
-		},
-		OnAudioFormat: func(rate, channels, bits int) {
-			if a.audio == nil {
-				return
-			}
-			if err := a.audio.Start(audio.Format{Rate: rate, Channels: channels, Bits: bits}); err != nil {
-				log.Printf("音频播放初始化失败: %v", err)
-				a.sess.SetRemoteAudio(false)
-				msg := i18n.T("status.audioError", "err", err.Error())
-				a.ui(func() {
-					a.audioOn = false
-					a.refreshSessionBar()
-					a.setStatus(msg)
-				})
-			}
-		},
-		OnAudioPCM: func(pcm []byte) {
-			if a.audio != nil {
-				a.audio.Write(pcm)
-			}
-		},
-		OnEnd: func(d session.Details, err error) {
-			a.onSessionEnd(d, err)
-		},
-		OnSysPrep: func(r proto.SysPrepResult) {
-			a.onSysPrep(r)
-		},
-	}
-	a.files = filectl.New(a.sess)
-	a.sess.OnFile = a.files.OnFrame
 	return nil
 }
 
@@ -349,8 +237,8 @@ func (a *App) initNetwork() error {
 	if ta, ok := dl.Addr().(*net.TCPAddr); ok {
 		port = ta.Port
 	}
-	a.sess.SetDataListener(dl, port)
-	go a.sess.AcceptData()
+	a.dataHub.SetListener(dl, port)
+	go a.dataHub.AcceptData()
 	return nil
 }
 
@@ -547,10 +435,7 @@ func (a *App) buildWindow() error {
 	// 中间段只展示关键指标，且整段做成链接：点击后弹出完整连接详情。
 	_ = a.info.SetToolTipText(i18n.T("status.infoTooltip"))
 	a.info.LinkActivated().Attach(func(*walk.LinkLabelLink) {
-		a.detailMu.Lock()
-		started := !a.details.Started.IsZero()
-		a.detailMu.Unlock()
-		if started {
+		if s := a.activeSession(); s != nil && !s.detailsSnapshot().Started.IsZero() {
 			a.openDetails()
 		}
 	})
@@ -587,9 +472,7 @@ func (a *App) buildWindow() error {
 
 	mw.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
 		a.closing.Store(true)
-		if a.sess.IsActive() {
-			a.sess.Disconnect()
-		}
+		a.disconnectAll()
 	})
 	if err := a.buildSessionWindow(); err != nil {
 		return err
@@ -598,8 +481,8 @@ func (a *App) buildWindow() error {
 	return nil
 }
 
-// buildSessionWindow 创建远程会话窗口，启动时隐藏，连接后显示。
-// 主窗口只负责设备列表，画面与操作工具条独立成窗，贴近常见远控软件。
+// buildSessionWindow 创建远程会话窗口，启动时隐藏，有会话后显示。
+// 顶部标签条切换多个并行会话，画面区堆叠各会话的控件，工具条作用于当前会话。
 func (a *App) buildSessionWindow() error {
 	sw, err := walk.NewMainWindow()
 	if err != nil {
@@ -613,30 +496,38 @@ func (a *App) buildSessionWindow() error {
 	sw.SetSize(walk.Size{Width: 1280, Height: 800})
 	// 归属主窗口：从属窗口始终位于主窗口之上，连接后不会被主窗口遮住。
 	win.SetWindowLongPtr(sw.Handle(), win.GWLP_HWNDPARENT, uintptr(a.mw.Handle()))
-	// 两行网格：视频容器吃掉全部富余空间 / 会话信息栏。
+	// 三行网格：标签条 / 画面区 / 会话信息栏，画面区吃掉全部富余空间。
 	grid := walk.NewGridLayout()
 	grid.SetMargins(walk.Margins{})
 	grid.SetSpacing(0)
 	sw.SetLayout(grid)
 	sw.StatusBar().SetVisible(false)
 
-	// 视频容器：画面铺满，悬浮工具条作为其子控件手动定位（拖动/隐藏）。
-	video, err := walk.NewComposite(sw)
+	// 标签条：每个会话一个标签与关闭按钮，位置由 layoutTabs 手动计算。
+	tabs, err := walk.NewComposite(sw)
 	if err != nil {
 		return err
 	}
-	// 这里必须给 video 一个布局：Walk 在构建父级布局项时，会把「没有布局的
-	// Composite」当成 nil 布局项塞进 children，随后后台排版线程解引用 nil
-	// （layout.minSizeEffective）导致进程直接退出——点击连接、会话窗首次显示时必现。
-	// 空网格布局不含任何单元格，不会改动画面和悬浮工具条，二者仍由
-	// layoutSessionVideo 手动定位。
-	if err := video.SetLayout(walk.NewGridLayout()); err != nil {
+	// 没有布局的 Composite 会被 Walk 当成 nil 布局项交给排版线程，必须给空网格布局。
+	if err := tabs.SetLayout(walk.NewGridLayout()); err != nil {
 		return err
 	}
-	a.sessVideo = video
+	tabs.SetBackground(themeBrush(activePalette.Bg))
+	_ = tabs.SetMinMaxSize(walk.Size{Height: 38}, walk.Size{Height: 38})
+	a.tabStrip = tabs
+
+	// 画面区：各会话的画面容器铺满，悬浮工具条作为其子控件手动定位（拖动/隐藏）。
+	stage, err := walk.NewComposite(sw)
+	if err != nil {
+		return err
+	}
+	if err := stage.SetLayout(walk.NewGridLayout()); err != nil {
+		return err
+	}
+	a.stage = stage
 
 	// 悬浮工具条：拖动手柄 / 画质 / 声音 / 设置 / 文件 / 断开 / 隐藏。
-	sessBar, err := walk.NewComposite(video)
+	sessBar, err := walk.NewComposite(stage)
 	if err != nil {
 		return err
 	}
@@ -663,15 +554,28 @@ func (a *App) buildSessionWindow() error {
 	}
 	a.attachBarDrag(sessBar)
 
+	// 显示器选择：仅多显示器目标机且 agent 版本支持时显示。
+	if a.displaySel, err = newOverlaySelect(sessBar, 190, a.selectDisplay); err != nil {
+		return err
+	}
+	a.displaySel.SetActive(false)
+	a.displaySel.SetVisible(false)
+	_ = a.displaySel.SetToolTipText(i18n.T("session.display.tip"))
+
 	audioLabel := i18n.T("session.audio.off")
 	if a.audioOn {
 		audioLabel = i18n.T("session.audio.on")
 	}
-	if a.btnQuality, err = newOverlayButtonSized(sessBar,
-		i18n.T("session.quality", "mode", i18n.T("settings.quality."+qualityModes[a.qualityIdx])),
-		128, 32, a.cycleQuality); err != nil {
+	if a.btnQualityDown, err = newOverlayButtonSized(sessBar, i18n.T("session.quality.down"),
+		80, 32, func() { a.adjustQuality(-10) }); err != nil {
 		return err
 	}
+	_ = a.btnQualityDown.SetToolTipText(i18n.T("session.quality.down.tip"))
+	if a.btnQualityUp, err = newOverlayButtonSized(sessBar, i18n.T("session.quality.up"),
+		80, 32, func() { a.adjustQuality(10) }); err != nil {
+		return err
+	}
+	_ = a.btnQualityUp.SetToolTipText(i18n.T("session.quality.up.tip"))
 	if a.btnAudio, err = newOverlayButtonSized(sessBar, audioLabel, 92, 32, a.toggleAudio); err != nil {
 		return err
 	}
@@ -700,17 +604,7 @@ func (a *App) buildSessionWindow() error {
 	}
 	_ = a.btnBarHide.SetToolTipText(i18n.T("session.toolbar.hide"))
 
-	rv, err := newRemoteView(video, a)
-	if err != nil {
-		return err
-	}
-	a.remote = rv
-	// 远程画面后创建会覆盖同层控件，重新把工具条提到最上层保持悬浮。
-	_ = a.sessBar.BringToTop()
-	rv.setPlaceholder(i18n.T("viewer.placeholder"))
-
-	// 会话信息栏：与主窗口一样显示协议/分辨率/帧率/码率/RTT 与画质评价，
-	// 会话期间无需切回主窗口查看。
+	// 会话信息栏：协议/分辨率/帧率/码率/RTT/丢帧/编码与实际画质，每秒刷新。
 	foot, err := walk.NewComposite(sw)
 	if err != nil {
 		return err
@@ -729,10 +623,7 @@ func (a *App) buildSessionWindow() error {
 		return err
 	}
 	a.sessInfo.LinkActivated().Attach(func(*walk.LinkLabelLink) {
-		a.detailMu.Lock()
-		started := !a.details.Started.IsZero()
-		a.detailMu.Unlock()
-		if started {
+		if s := a.activeSession(); s != nil && !s.detailsSnapshot().Started.IsZero() {
 			a.openDetails()
 		}
 	})
@@ -745,52 +636,275 @@ func (a *App) buildSessionWindow() error {
 	}
 	_ = a.btnToolbarShow.SetToolTipText(i18n.T("session.toolbar.show"))
 
-	if err := grid.SetRange(video, walk.Rectangle{X: 0, Y: 0, Width: 1, Height: 1}); err != nil {
+	if err := grid.SetRange(tabs, walk.Rectangle{X: 0, Y: 0, Width: 1, Height: 1}); err != nil {
 		return err
 	}
-	if err := grid.SetRange(foot, walk.Rectangle{X: 0, Y: 1, Width: 1, Height: 1}); err != nil {
+	if err := grid.SetRange(stage, walk.Rectangle{X: 0, Y: 1, Width: 1, Height: 1}); err != nil {
 		return err
 	}
-	for row, factor := range []int{1000, 1} {
+	if err := grid.SetRange(foot, walk.Rectangle{X: 0, Y: 2, Width: 1, Height: 1}); err != nil {
+		return err
+	}
+	for row, factor := range []int{1, 1000, 1} {
 		if err := grid.SetRowStretchFactor(row, factor); err != nil {
 			return err
 		}
 	}
 
-	video.SizeChanged().Attach(func() {
+	stage.SizeChanged().Attach(func() {
 		a.layoutSessionVideo()
 	})
+	tabs.SizeChanged().Attach(func() {
+		a.layoutTabs()
+	})
 
-	// 关闭会话窗口即断开连接；阻止销毁窗口，下次连接复用。
+	// 关闭会话窗口即断开全部会话；阻止销毁窗口，下次连接复用。
 	sw.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
 		if a.closing.Load() {
 			return
 		}
 		*canceled = true
-		a.disconnect()
+		a.disconnectAll()
 	})
 	return nil
 }
 
-// sessionTitle 会话窗口标题：优先设备名，其次 IP。
-func (a *App) sessionTitle() string {
-	a.connMu.Lock()
-	dev := a.curDev
-	a.connMu.Unlock()
-	name := dev.Name
-	if name == "" {
-		name = dev.IP
-	}
-	if name == "" {
-		return i18n.T("session.window")
-	}
-	return i18n.T("session.windowTitle", "name", name)
+// activeSession 返回当前标签页的会话。
+func (a *App) activeSession() *sessionView {
+	a.sessMu.Lock()
+	defer a.sessMu.Unlock()
+	return a.activeS
 }
 
-// showSessionWindow 显示并前置会话窗口。
-func (a *App) showSessionWindow() {
+// sessionOfDevice 返回该设备上尚未结束的会话。
+func (a *App) sessionOfDevice(id string) *sessionView {
+	if id == "" {
+		return nil
+	}
+	a.sessMu.Lock()
+	defer a.sessMu.Unlock()
+	for _, s := range a.sessions {
+		if s.dev.ID == id {
+			return s
+		}
+	}
+	return nil
+}
+
+// addSession 新建会话并挂到会话窗口，随后切换到该会话。
+func (a *App) addSession(dev devmgr.Device) *sessionView {
+	s := newSessionView(a, dev)
+	if a.stage != nil {
+		if err := s.createUI(a.stage); err != nil {
+			log.Printf("创建会话画面失败: %v", err)
+		}
+		if s.video != nil {
+			s.video.SetVisible(false)
+		}
+		if btn, err := newFlatButtonSized(a.tabStrip, s.tabLabel(), false, 150, 30, func() {
+			a.activateSession(s)
+		}); err == nil {
+			s.tabBtn = btn
+			_ = btn.SetToolTipText(s.dev.IP)
+			btn.MouseDown().Attach(func(x, y int, button walk.MouseButton) {
+				if button == walk.RightButton {
+					a.showTabMenu(s)
+				}
+			})
+		}
+		if btn, err := newFlatButtonSized(a.tabStrip, "×", false, 24, 30, func() {
+			a.closeSession(s)
+		}); err == nil {
+			s.tabClose = btn
+			_ = btn.SetToolTipText(i18n.T("session.tab.close"))
+		}
+	}
+	a.sessMu.Lock()
+	a.sessions = append(a.sessions, s)
+	a.sessMu.Unlock()
+	a.layoutTabs()
+	a.activateSession(s)
+	return s
+}
+
+// removeSession 移除会话并释放其控件；没有会话时隐藏会话窗口。
+func (a *App) removeSession(s *sessionView) {
+	a.sessMu.Lock()
+	idx := -1
+	for i, item := range a.sessions {
+		if item == s {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		a.sessMu.Unlock()
+		return
+	}
+	a.sessions = append(a.sessions[:idx], a.sessions[idx+1:]...)
+	wasActive := a.activeS == s
+	if wasActive {
+		a.activeS = nil
+		if len(a.sessions) > 0 {
+			next := idx
+			if next >= len(a.sessions) {
+				next = len(a.sessions) - 1
+			}
+			a.activeS = a.sessions[next]
+		}
+	}
+	active := a.activeS
+	a.sessMu.Unlock()
+
+	if s.files != nil {
+		s.files.Close()
+	}
+	if s.audio != nil {
+		s.audio.Close()
+	}
+	if s.tabBtn != nil {
+		s.tabBtn.Dispose()
+		s.tabBtn = nil
+	}
+	if s.tabClose != nil {
+		s.tabClose.Dispose()
+		s.tabClose = nil
+	}
+	if s.video != nil {
+		s.video.Dispose()
+		s.video = nil
+	}
+	s.remote = nil
+
+	if active != nil {
+		if wasActive {
+			a.activateSession(active)
+		} else {
+			a.refreshSessionBar()
+			a.refreshTree()
+			a.updateActions()
+		}
+		a.layoutTabs()
+		return
+	}
+	a.hideSessionWindow()
+	a.setSessionInfo("")
+	a.setSessionQuality("")
+	a.refreshTree()
+	a.updateActions()
+}
+
+// activateSession 切换当前标签页：只显示该会话画面，并同步信息栏与声音归属。
+func (a *App) activateSession(s *sessionView) {
+	if s == nil {
+		return
+	}
+	a.sessMu.Lock()
+	prev := a.activeS
+	a.activeS = s
+	list := append([]*sessionView(nil), a.sessions...)
+	a.sessMu.Unlock()
+
+	for _, item := range list {
+		if item.video != nil {
+			item.video.SetVisible(item == s)
+		}
+		if item.tabBtn != nil {
+			item.tabBtn.SetPrimary(item == s)
+		}
+	}
+	if prev != nil && prev != s {
+		prev.updateAudio(false, a.audioOn)
+	}
+	if a.settings.AudioEnabled {
+		a.audioOn = true
+	}
+	s.updateAudio(true, a.audioOn)
+	if a.sessBar != nil {
+		_ = a.sessBar.BringToTop()
+		a.setSessionBarVisible(!a.barHidden)
+	}
+	a.layoutSessionVideo()
+	a.layoutTabs()
+	if a.sessWin != nil {
+		a.sessWin.SetTitle(a.sessionTitle())
+	}
+	a.updateSessionInfo()
+	a.refreshSessionBar()
+	a.refreshDisplaySelect(s)
+	a.refreshTree()
+	a.updateActions()
+	if s.remote != nil {
+		_ = s.remote.SetFocus()
+	}
+}
+
+// updateSessionInfo 刷新会话信息栏与主窗口底部摘要。
+func (a *App) updateSessionInfo() {
+	s := a.activeSession()
+	if s == nil {
+		a.setSessionInfo("")
+		a.setSessionQuality("")
+		return
+	}
+	d := s.detailsSnapshot()
+	if d.Started.IsZero() {
+		a.setSessionInfo("")
+		a.setSessionQuality("")
+		return
+	}
+	a.setSessionInfo(infoLink(sessionSummary(d)))
+	a.setSessionQuality(qualityText(d))
+}
+
+// sessionSummary 会话信息栏文字。
+func sessionSummary(d session.Details) string {
+	text := fmt.Sprintf("%s · %dx%d · %.1f fps · %.0f KB/s · RTT %.1f ms · %s",
+		strings.ToUpper(d.Protocol), d.Width, d.Height, d.FPS, d.KBps, d.RTTMS,
+		i18n.T("session.hud.drops", "n", fmt.Sprintf("%.0f", d.Drops)))
+	if d.EncodeMode != "" {
+		text += " · " + i18n.T("session.hud.encode", "mode", d.EncodeMode, "q", fmt.Sprint(d.Quality))
+	}
+	return text
+}
+
+func (a *App) setSessionInfo(s string) {
+	if a.sessInfo != nil {
+		a.sessInfo.SetText(s)
+	}
+	if a.info != nil {
+		a.info.SetText(s)
+	}
+}
+
+func (a *App) setSessionQuality(s string) {
+	if a.sessQuality != nil {
+		_ = a.sessQuality.SetText(s)
+	}
+	if a.quality != nil {
+		_ = a.quality.SetText(s)
+	}
+}
+
+// sessionTitle 会话窗口标题：优先设备名，其次 IP。
+func (a *App) sessionTitle() string {
+	s := a.activeSession()
+	if s == nil {
+		return i18n.T("session.window")
+	}
+	if s.name() == "" {
+		return i18n.T("session.window")
+	}
+	return i18n.T("session.windowTitle", "name", s.name())
+}
+
+// showSessionWindow 显示会话窗口并切换到指定会话。
+func (a *App) showSessionWindow(s *sessionView) {
 	if a.sessWin == nil {
 		return
+	}
+	if s != nil {
+		a.activateSession(s)
 	}
 	a.sessWin.SetTitle(a.sessionTitle())
 	a.sessWin.SetVisible(true)
@@ -803,20 +917,98 @@ func (a *App) showSessionWindow() {
 	if a.sessBar != nil {
 		a.sessBar.SetVisible(true)
 	}
+	a.layoutTabs()
 	a.layoutSessionVideo()
-	if a.remote != nil {
-		_ = a.remote.SetFocus()
+	if s := a.activeSession(); s != nil && s.remote != nil {
+		_ = s.remote.SetFocus()
 	}
 }
 
-// layoutSessionVideo 手动布局视频区域：画面铺满容器，悬浮工具条限制在可见范围内。
-func (a *App) layoutSessionVideo() {
-	if a.sessVideo == nil {
+// layoutTabs 手动排列标签条：每个标签后跟一个关闭按钮，超出部分直接裁掉。
+func (a *App) layoutTabs() {
+	if a.tabStrip == nil {
 		return
 	}
-	cb := a.sessVideo.ClientBoundsPixels()
-	if a.remote != nil && cb.Width > 0 && cb.Height > 0 {
-		_ = a.remote.SetBoundsPixels(walk.Rectangle{Width: cb.Width, Height: cb.Height})
+	dpi := a.tabStrip.DPI()
+	pad := walk.IntFrom96DPI(8, dpi)
+	gap := walk.IntFrom96DPI(4, dpi)
+	h := walk.IntFrom96DPI(30, dpi)
+	y := walk.IntFrom96DPI(4, dpi)
+	x := pad
+	a.sessMu.Lock()
+	list := append([]*sessionView(nil), a.sessions...)
+	a.sessMu.Unlock()
+	for _, s := range list {
+		if s.tabBtn != nil {
+			w := walk.IntFrom96DPI(150, dpi)
+			_ = s.tabBtn.SetBoundsPixels(walk.Rectangle{X: x, Y: y, Width: w, Height: h})
+			x += w + gap
+		}
+		if s.tabClose != nil {
+			w := walk.IntFrom96DPI(24, dpi)
+			_ = s.tabClose.SetBoundsPixels(walk.Rectangle{X: x, Y: y, Width: w, Height: h})
+			x += w + gap*2
+		}
+	}
+}
+
+// showTabMenu 在会话标签上弹出右键菜单：重新连接 / 关闭会话。
+func (a *App) showTabMenu(s *sessionView) {
+	if a.sessWin == nil || s == nil {
+		return
+	}
+	hmenu := win.CreatePopupMenu()
+	if hmenu == 0 {
+		return
+	}
+	defer win.DestroyMenu(hmenu)
+	insert := func(id uint32, text string, state uint32) {
+		win.InsertMenuItem(hmenu, id, true, &win.MENUITEMINFO{
+			CbSize:     uint32(unsafe.Sizeof(win.MENUITEMINFO{})),
+			FMask:      win.MIIM_ID | win.MIIM_STRING | win.MIIM_STATE,
+			FType:      win.MFT_STRING,
+			FState:     state,
+			WID:        id,
+			DwTypeData: syscall.StringToUTF16Ptr(text),
+		})
+	}
+	reachable := s.user != "" || s.pass != ""
+	state := uint32(win.MFS_ENABLED)
+	if !reachable || s.connecting {
+		state = win.MFS_DISABLED
+	}
+	insert(1, i18n.T("session.reconnect"), state)
+	insert(2, i18n.T("session.tab.close"), win.MFS_ENABLED)
+
+	var pt win.POINT
+	if !win.GetCursorPos(&pt) {
+		return
+	}
+	root := a.sessWin.Handle()
+	win.SetForegroundWindow(root)
+	cmd := win.TrackPopupMenuEx(hmenu,
+		win.TPM_LEFTALIGN|win.TPM_TOPALIGN|win.TPM_RETURNCMD|win.TPM_NOANIMATION,
+		pt.X, pt.Y, root, nil)
+	win.PostMessage(root, win.WM_NULL, 0, 0)
+	switch cmd {
+	case 1:
+		s.restart()
+	case 2:
+		a.closeSession(s)
+	}
+}
+
+// layoutSessionVideo 手动布局画面区：当前会话画面铺满容器，悬浮工具条限制在可见范围内。
+func (a *App) layoutSessionVideo() {
+	if a.stage == nil {
+		return
+	}
+	cb := a.stage.ClientBoundsPixels()
+	if s := a.activeSession(); s != nil && s.remote != nil && cb.Width > 0 && cb.Height > 0 {
+		if s.video != nil {
+			_ = s.video.SetBoundsPixels(walk.Rectangle{Width: cb.Width, Height: cb.Height})
+		}
+		_ = s.remote.SetBoundsPixels(walk.Rectangle{Width: cb.Width, Height: cb.Height})
 	}
 	if a.sessBar == nil {
 		return
@@ -909,13 +1101,13 @@ func (a *App) layoutSessionBarChildren(barHeight int) {
 	}
 }
 
-// moveSessionBar 把工具条移动到视频容器内指定像素位置。
+// moveSessionBar 把工具条移动到画面区内指定像素位置。
 func (a *App) moveSessionBar(x, y int) {
-	if a.sessVideo == nil || a.sessBar == nil {
+	if a.stage == nil || a.sessBar == nil {
 		return
 	}
 	bb := a.sessBar.BoundsPixels()
-	cb := a.sessVideo.ClientBoundsPixels()
+	cb := a.stage.ClientBoundsPixels()
 	maxX, maxY := cb.Width-bb.Width, cb.Height-bb.Height
 	if maxX < 0 {
 		maxX = 0
@@ -945,14 +1137,14 @@ func (a *App) attachBarDrag(w walk.Widget) {
 	var dragging bool
 	var grabX, grabY int
 	w.MouseDown().Attach(func(x, y int, button walk.MouseButton) {
-		if button != walk.LeftButton || a.sessBar == nil || a.sessVideo == nil || !a.sessBar.Visible() {
+		if button != walk.LeftButton || a.sessBar == nil || a.stage == nil || !a.sessBar.Visible() {
 			return
 		}
 		var pt win.POINT
 		if !win.GetCursorPos(&pt) {
 			return
 		}
-		win.ScreenToClient(a.sessVideo.Handle(), &pt)
+		win.ScreenToClient(a.stage.Handle(), &pt)
 		bb := a.sessBar.BoundsPixels()
 		grabX = int(pt.X) - bb.X
 		grabY = int(pt.Y) - bb.Y
@@ -967,7 +1159,7 @@ func (a *App) attachBarDrag(w walk.Widget) {
 		if !win.GetCursorPos(&pt) {
 			return
 		}
-		win.ScreenToClient(a.sessVideo.Handle(), &pt)
+		win.ScreenToClient(a.stage.Handle(), &pt)
 		a.moveSessionBar(int(pt.X)-grabX, int(pt.Y)-grabY)
 	})
 	w.MouseUp().Attach(func(x, y int, button walk.MouseButton) {
@@ -1165,10 +1357,11 @@ func (a *App) retranslate() {
 		a.tree.resetText()
 	}
 	a.refreshTree()
-	if a.remote != nil {
-		a.remote.setPlaceholder(a.placeholderText())
+	for _, s := range a.sessionList() {
+		s.updateTab()
+		s.setPlaceholder(s.placeholderText())
 	}
-	if !a.sess.IsActive() {
+	if len(a.sessionList()) == 0 {
 		a.setStatus(i18n.T("app.listening",
 			"port", fmt.Sprint(a.settings.ListenPort),
 			"dataPort", fmt.Sprint(a.settings.DataPort)))
@@ -1176,16 +1369,22 @@ func (a *App) retranslate() {
 	a.updateActions()
 }
 
-// placeholderText 无画面时的提示文字：连接中显示目标地址，否则显示未连接提示。
-func (a *App) placeholderText() string {
-	a.connMu.Lock()
-	connecting := a.connecting
-	ip := a.curDev.IP
-	a.connMu.Unlock()
-	if connecting {
-		return i18n.T("status.connecting", "ip", ip)
+// placeholderText 该会话无画面时的提示文字：连接中显示目标地址，否则显示未连接提示。
+func (s *sessionView) placeholderText() string {
+	s.connMu.Lock()
+	connecting := s.connecting
+	s.connMu.Unlock()
+	if connecting && !s.viewer.IsActive() {
+		return i18n.T("status.connecting", "ip", s.dev.IP)
 	}
 	return i18n.T("viewer.placeholder")
+}
+
+// sessionList 返回会话列表副本（按标签顺序）。
+func (a *App) sessionList() []*sessionView {
+	a.sessMu.Lock()
+	defer a.sessMu.Unlock()
+	return append([]*sessionView(nil), a.sessions...)
 }
 
 // buildChrome 在窗口显示后装配按钮条。
@@ -1235,7 +1434,7 @@ func initialSize(dpi int) walk.Size {
 	return walk.Size{Width: w, Height: h}
 }
 
-// startHealth 每秒评估画面与网络质量，显示在状态栏右侧。
+// startHealth 每秒评估画面与网络质量，刷新标签页延迟与信息栏右侧评价。
 func (a *App) startHealth() {
 	go func() {
 		ticker := time.NewTicker(time.Second)
@@ -1244,26 +1443,28 @@ func (a *App) startHealth() {
 			if a.closing.Load() {
 				return
 			}
-			if !a.sess.IsActive() {
+			list := a.sessionList()
+			if len(list) == 0 {
 				continue
 			}
+			active := a.activeSession()
 			text := ""
-			if last := a.lastFrame.Load(); last > 0 && time.Since(time.Unix(0, last)) > 3*time.Second {
-				text = i18n.T("status.stalled")
-			} else {
-				a.detailMu.Lock()
-				d := a.details
-				a.detailMu.Unlock()
-				text = qualityText(d)
+			for _, s := range list {
+				if s != active {
+					continue
+				}
+				if last := s.lastFrame.Load(); last > 0 && time.Since(time.Unix(0, last)) > 3*time.Second {
+					text = i18n.T("status.stalled")
+				} else {
+					text = qualityText(s.detailsSnapshot())
+				}
 			}
 			t := text
 			a.ui(func() {
-				if a.quality != nil {
-					_ = a.quality.SetText(t)
+				for _, s := range list {
+					s.updateTab()
 				}
-				if a.sessQuality != nil {
-					_ = a.sessQuality.SetText(t)
-				}
+				a.setSessionQuality(t)
 			})
 		}
 	}()
@@ -1295,21 +1496,7 @@ func (a *App) startAccept() {
 			if err != nil {
 				return
 			}
-			if a.sess.IsActive() {
-				_ = c.Close()
-				continue
-			}
-			// 常驻 agent 会持续重试；主控端未发起连接时直接拒绝，避免误建会话。
-			a.connMu.Lock()
-			connecting := a.connecting
-			a.connMu.Unlock()
-			if !connecting {
-				_ = c.Close()
-				continue
-			}
-			go func(conn proto.FrameConn) {
-				_ = a.sess.Handle(conn)
-			}(c)
+			go a.acceptConn(c)
 		}
 	}
 	go accept(a.listener)
@@ -1319,6 +1506,94 @@ func (a *App) startAccept() {
 	if a.udpLn != nil {
 		go accept(a.udpLn)
 	}
+}
+
+// acceptConn 完成握手并把连接交给对应的待连会话。
+// 连接上没有会话标识，先读 HELLO 才能用来源 IP / 计算机名确定归属。
+func (a *App) acceptConn(c proto.FrameConn) {
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	hello, err := proto.ReadHello(c)
+	if err != nil {
+		_ = c.Close()
+		return
+	}
+	sv := a.matchSession(c, hello.Hostname)
+	if sv == nil {
+		log.Printf("收到未知来源的 agent 连接（%s / %s），已拒绝", c.RemoteAddr(), hello.Hostname)
+		_ = c.Close()
+		return
+	}
+	if err := proto.ServerHandshake(c, a.settings.PairKey, a.dataHub.Port()); err != nil {
+		log.Printf("握手失败（%s）: %v", c.RemoteAddr(), err)
+		_ = c.Close()
+		return
+	}
+	_ = c.SetDeadline(time.Time{})
+	if !a.hasSession(sv) {
+		_ = c.Close()
+		return
+	}
+	go func() {
+		if err := sv.viewer.Handle(c, hello); err != nil {
+			log.Printf("会话结束（%s）: %v", sv.name(), err)
+		}
+	}()
+}
+
+// hasSession 会话是否仍在标签列表中（握手期间用户可能已关闭标签）。
+func (a *App) hasSession(s *sessionView) bool {
+	a.sessMu.Lock()
+	defer a.sessMu.Unlock()
+	for _, item := range a.sessions {
+		if item == s {
+			return true
+		}
+	}
+	return false
+}
+
+// matchSession 按来源 IP 或目标机名定位待连会话。
+// 身份规则：来源 IP 与设备 IP 一致；或 HELLO 里的计算机名与设备已记录的目标机名一致。
+// 多网卡目标机的出口 IP 可能与设备 IP 不同，因此计算机名是第二条稳定身份；
+// 两者都无法区分且只有一个会话在等待时，直接归属该会话（如首次连接的多网卡机器）。
+func (a *App) matchSession(c proto.FrameConn, hostname string) *sessionView {
+	ip := hostOnly(c.RemoteAddr().String())
+	list := a.sessionList()
+	var byIP, byHost *sessionView
+	var pending []*sessionView
+	for _, s := range list {
+		s.connMu.Lock()
+		waiting := s.connecting && !s.viewer.IsActive()
+		host := s.dev.Hostname
+		s.connMu.Unlock()
+		if !waiting {
+			continue
+		}
+		pending = append(pending, s)
+		if ip != "" && s.dev.IP == ip {
+			if byIP != nil {
+				return nil
+			}
+			byIP = s
+			continue
+		}
+		if host != "" && strings.EqualFold(host, hostname) {
+			if byHost != nil {
+				return nil
+			}
+			byHost = s
+		}
+	}
+	if byIP != nil {
+		return byIP
+	}
+	if byHost != nil {
+		return byHost
+	}
+	if len(pending) == 1 {
+		return pending[0]
+	}
+	return nil
 }
 
 func (a *App) startProbe() {
@@ -1357,13 +1632,17 @@ func (a *App) startClipboard() {
 	}()
 }
 
-// pushLocalClipboard 读取本机剪贴板并发给受控端。
+// pushLocalClipboard 读取本机剪贴板并发给当前标签页的受控端。
 // 命中的格式若已关闭同步则整条跳过，避免把文件名、URL 等次要格式当作用户意图。
 func (a *App) pushLocalClipboard() {
+	s := a.activeSession()
+	if s == nil || !s.viewer.IsActive() {
+		return
+	}
 	hasFiles, hasImage, hasText := clipboard.Formats()
 	switch {
 	case hasFiles:
-		if !a.settings.ClipFilesEnabled || !a.fileClipboardSupported() {
+		if !a.settings.ClipFilesEnabled || !s.fileClipboardSupported() {
 			return
 		}
 		paths, ok := clipboard.ReadFiles()
@@ -1375,7 +1654,7 @@ func (a *App) pushLocalClipboard() {
 			a.statusf("status.clipTooLarge", "limit", filectl.HumanBytes(clipboard.MaxFileBytes))
 			return
 		}
-		a.enqueueClip(func() { a.pushClipboardFiles(paths) })
+		a.enqueueClip(func() { s.pushClipboardFiles(paths) })
 	case hasImage:
 		if !a.settings.ClipImageEnabled {
 			return
@@ -1388,105 +1667,26 @@ func (a *App) pushLocalClipboard() {
 			a.statusf("status.clipTooLarge", "limit", filectl.HumanBytes(clipboard.MaxImageBytes))
 			return
 		}
-		if a.sess.IsActive() {
-			a.sess.Send(&proto.Frame{Chan: proto.ChanClip, Type: proto.ClipImage, Payload: png})
-		}
+		s.viewer.Send(&proto.Frame{Chan: proto.ChanClip, Type: proto.ClipImage, Payload: png})
 	case hasText:
 		if !a.settings.ClipTextEnabled {
 			return
 		}
 		text, ok := clipboard.ReadText()
-		if !ok || !a.sess.IsActive() {
+		if !ok {
 			return
 		}
 		if text == "" {
-			a.sess.Send(&proto.Frame{Chan: proto.ChanClip, Type: proto.ClipEmpty})
+			s.viewer.Send(&proto.Frame{Chan: proto.ChanClip, Type: proto.ClipEmpty})
 			return
 		}
-		a.sess.Send(&proto.Frame{Chan: proto.ChanClip, Type: proto.ClipText, Payload: []byte(text)})
+		s.viewer.Send(&proto.Frame{Chan: proto.ChanClip, Type: proto.ClipText, Payload: []byte(text)})
 	default:
 		// 只有剪贴板确实为空时才同步清空目标机；含不支持格式时保持对端内容不变。
-		if clipboard.Empty() && a.sess.IsActive() {
-			a.sess.Send(&proto.Frame{Chan: proto.ChanClip, Type: proto.ClipEmpty})
+		if clipboard.Empty() {
+			s.viewer.Send(&proto.Frame{Chan: proto.ChanClip, Type: proto.ClipEmpty})
 		}
 	}
-}
-
-// pushClipboardFiles 把本机复制的文件传到目标机剪贴板暂存目录，由 agent 写入剪贴板。
-func (a *App) pushClipboardFiles(paths []string) {
-	if !a.sess.IsActive() {
-		return
-	}
-	a.setXferBusy(true)
-	defer a.setXferBusy(false)
-	a.statusf("status.clipSyncing", "n", fmt.Sprint(len(paths)))
-	if _, err := a.files.PushClipboard(paths, nil); err != nil {
-		a.statusf("status.clipFailed", "err", err.Error())
-		return
-	}
-	a.statusf("status.clipDone")
-}
-
-// pullClipboardFiles 把目标机复制的文件拉到本地暂存目录，并写入本机剪贴板。
-func (a *App) pullClipboardFiles(offer proto.ClipFiles) {
-	if !a.sess.IsActive() || len(offer.Files) == 0 {
-		return
-	}
-	if offer.Total > clipboard.MaxFileBytes || len(offer.Files) > clipboard.MaxFiles {
-		a.statusf("status.clipTooLarge", "limit", filectl.HumanBytes(clipboard.MaxFileBytes))
-		return
-	}
-	a.setXferBusy(true)
-	defer a.setXferBusy(false)
-	a.statusf("status.clipSyncing", "n", fmt.Sprint(len(offer.Files)))
-	paths, err := a.files.PullClipboard(offer, nil)
-	if err != nil {
-		a.statusf("status.clipFailed", "err", err.Error())
-		return
-	}
-	if err := clipboard.WriteFiles(paths); err != nil {
-		a.statusf("status.clipFailed", "err", err.Error())
-		return
-	}
-	a.clip.Mark()
-	a.statusf("status.clipDoneLocal")
-}
-
-// dropUpload 把拖入会话窗口的文件/目录上传到目标机桌面。
-func (a *App) dropUpload(paths []string) {
-	if len(paths) == 0 {
-		return
-	}
-	if !a.sess.IsActive() {
-		a.statusf("connect.noSelection")
-		return
-	}
-	if !a.fileClipboardSupported() {
-		a.statusf("status.agentOld")
-		return
-	}
-	go func() {
-		a.setXferBusy(true)
-		defer a.setXferBusy(false)
-		n := fmt.Sprint(len(paths))
-		a.statusf("status.dropUploading", "n", n, "percent", "0")
-		_, err := a.files.DropUpload(paths, func(p filectl.Progress) {
-			a.statusf("status.dropUploading", "n", n, "percent", fmt.Sprintf("%.0f", p.Percent))
-		})
-		if err != nil {
-			a.statusf("status.dropFailed", "err", err.Error())
-			return
-		}
-		a.statusf("status.dropDone")
-	}()
-}
-
-// fileClipboardSupported 目标机 agent 是否支持文件剪贴板与拖拽上传。
-func (a *App) fileClipboardSupported() bool {
-	a.detailMu.Lock()
-	agent := a.details.Agent
-	a.detailMu.Unlock()
-	return proto.SupportFileClipboard(agent)
 }
 
 // enqueueClip 把剪贴板任务交给串行协程，队列只保留最新一项。
@@ -1516,10 +1716,16 @@ func (a *App) clipLoop() {
 	}
 }
 
-// setXferBusy 控制会话工具条上“取消传输”按钮的显示。
-func (a *App) setXferBusy(busy bool) {
-	a.xferBusy.Store(busy)
+// setXferBusy 控制会话工具条上“取消传输”按钮的显示，只跟随当前标签页。
+func (a *App) setXferBusy(s *sessionView, busy bool) {
+	if s == nil {
+		return
+	}
+	s.xferBusy.Store(busy)
 	a.ui(func() {
+		if s != a.activeSession() {
+			return
+		}
 		if a.btnCancelXfer == nil {
 			return
 		}
@@ -1558,14 +1764,14 @@ func (a *App) shutdown() {
 	if a.stopProbe != nil {
 		close(a.stopProbe)
 	}
-	if a.files != nil {
-		a.files.Close()
-	}
-	if a.sess != nil {
-		a.sess.Disconnect()
-	}
-	if a.audio != nil {
-		a.audio.Close()
+	for _, s := range a.sessionList() {
+		if s.files != nil {
+			s.files.Close()
+		}
+		if s.audio != nil {
+			s.audio.Close()
+		}
+		s.viewer.Disconnect()
 	}
 	if a.listener != nil {
 		_ = a.listener.Close()
@@ -1585,10 +1791,9 @@ func (a *App) shutdown() {
 	devmgr.CloseICMP()
 }
 
-// ui 把 fn 投递到 UI 线程执行。
+// ui 把 fn 投递到 UI 线程执行；主窗口已开始销毁时直接丢弃，避免操作已释放的控件。
 func (a *App) ui(fn func()) {
-	if a.mw == nil {
-		fn()
+	if a.mw == nil || a.closing.Load() {
 		return
 	}
 	a.mw.Synchronize(fn)
@@ -1733,29 +1938,11 @@ func qualityModeIndex(mode string) int {
 	return 1
 }
 
-// syncSessionControls 会话建立后下发一次画质与声音设置（仅执行一次）。
-func (a *App) syncSessionControls() {
-	a.connMu.Lock()
-	if a.sessSynced {
-		a.connMu.Unlock()
-		return
-	}
-	a.sessSynced = true
-	a.connMu.Unlock()
-
-	a.qualityIdx = qualityModeIndex(a.settings.QualityMode)
-	a.audioOn = a.settings.AudioEnabled
-	a.sess.SetRemoteQuality(a.settings.EffectiveQuality())
-	a.sess.SetRemoteAudio(a.audioOn)
-	a.sess.SetRemoteFPS(a.settings.FPS)
-	a.sess.SetRemoteResolution(store.ResolutionSize(a.settings.Resolution))
-	a.refreshSessionBar()
-}
-
 // openSessionSettings 会话内设置：分辨率 / 视频质量 / 采集帧率 / 视频偏好。
 // 修改立即下发到当前会话，并保存为后续会话默认值。
 func (a *App) openSessionSettings() {
-	if !a.sess.IsActive() {
+	s := a.activeSession()
+	if s == nil || !s.viewer.IsActive() {
 		return
 	}
 	out, ok := showSessionSettings(a.sessWin, a.settings)
@@ -1764,23 +1951,35 @@ func (a *App) openSessionSettings() {
 	}
 	a.settings = out
 	a.qualityIdx = qualityModeIndex(a.settings.QualityMode)
-	a.sess.SetRemoteQuality(a.settings.EffectiveQuality())
-	a.sess.SetRemoteFPS(a.settings.FPS)
-	a.sess.SetRemoteResolution(store.ResolutionSize(a.settings.Resolution))
+	s.viewer.SetRemoteQuality(a.settings.EffectiveQuality())
+	s.viewer.SetRemoteFPS(a.settings.FPS)
+	s.viewer.SetRemoteResolution(store.ResolutionSize(a.settings.Resolution))
 	if err := store.SaveSettings(a.settings); err != nil {
 		log.Printf("保存会话设置失败: %v", err)
 	}
 	a.refreshSessionBar()
 }
 
-// cycleQuality 在清晰优先/均衡/流畅之间循环，立即通知受控端并持久化。
-func (a *App) cycleQuality() {
-	if !a.sess.IsActive() {
+// adjustQuality 一键降质/升质：按步长调整 JPEG 质量（40–95），画质模式置为均衡。
+func (a *App) adjustQuality(delta int) {
+	s := a.activeSession()
+	if s == nil || !s.viewer.IsActive() {
 		return
 	}
-	a.qualityIdx = (a.qualityIdx + 1) % len(qualityModes)
-	a.settings.QualityMode = qualityModes[a.qualityIdx]
-	a.sess.SetRemoteQuality(a.settings.EffectiveQuality())
+	q := a.settings.Quality + delta
+	if q < 40 {
+		q = 40
+	}
+	if q > 95 {
+		q = 95
+	}
+	if q == a.settings.Quality {
+		return
+	}
+	a.settings.Quality = q
+	a.settings.QualityMode = "balanced"
+	a.qualityIdx = qualityModeIndex(a.settings.QualityMode)
+	s.viewer.SetRemoteQuality(q)
 	if err := store.SaveSettings(a.settings); err != nil {
 		log.Printf("保存画质设置失败: %v", err)
 	}
@@ -1789,12 +1988,13 @@ func (a *App) cycleQuality() {
 
 // toggleAudio 开关受控端声音转发，下一次连接沿用该选择。
 func (a *App) toggleAudio() {
-	if !a.sess.IsActive() {
+	s := a.activeSession()
+	if s == nil || !s.viewer.IsActive() {
 		return
 	}
 	a.audioOn = !a.audioOn
 	a.settings.AudioEnabled = a.audioOn
-	a.sess.SetRemoteAudio(a.audioOn)
+	s.viewer.SetRemoteAudio(a.audioOn)
 	if err := store.SaveSettings(a.settings); err != nil {
 		log.Printf("保存声音设置失败: %v", err)
 	}
@@ -1803,52 +2003,111 @@ func (a *App) toggleAudio() {
 
 // refreshSessionBar 刷新会话工具条文字与可用状态。
 func (a *App) refreshSessionBar() {
-	if a.btnQuality == nil {
+	if a.btnQualityDown == nil {
 		return
 	}
-	idx := a.qualityIdx
-	if idx < 0 || idx >= len(qualityModes) {
-		idx = 1
-	}
-	a.btnQuality.SetText(i18n.T("session.quality",
-		"mode", i18n.T("settings.quality."+qualityModes[idx])))
+	s := a.activeSession()
+	active := s != nil && s.viewer.IsActive()
+	a.btnQualityDown.SetActive(active)
+	a.btnQualityUp.SetActive(active)
 	if a.audioOn {
 		a.btnAudio.SetText(i18n.T("session.audio.on"))
 	} else {
 		a.btnAudio.SetText(i18n.T("session.audio.off"))
 	}
-	active := a.sess.IsActive()
-	a.btnQuality.SetActive(active)
 	a.btnAudio.SetActive(active)
 	a.btnSessionSettings.SetActive(active)
 	a.btnSessionFiles.SetActive(active)
+	a.btnSessionDisconnect.SetActive(active)
 	if a.btnCancelXfer != nil {
 		a.btnCancelXfer.SetActive(active)
+		a.btnCancelXfer.SetVisible(active && s.xferBusy.Load())
 	}
-	a.btnSessionDisconnect.SetActive(active)
 }
 
 // cancelTransfer 中止当前拖拽上传/剪贴板同步。
 func (a *App) cancelTransfer() {
-	if a.files != nil {
-		a.files.CancelTransfer()
+	if s := a.activeSession(); s != nil && s.files != nil {
+		s.files.CancelTransfer()
 	}
 }
 
+// selectDisplay 切换当前会话的采集显示器，并记住该设备的选择。
+func (a *App) selectDisplay(idx int) {
+	s := a.activeSession()
+	if s == nil || !s.viewer.IsActive() {
+		return
+	}
+	s.viewer.SetRemoteDisplay(idx)
+	s.connMu.Lock()
+	dev := s.dev
+	s.dev.DisplayIndex = idx
+	s.connMu.Unlock()
+	if dev.ID != "" {
+		if err := a.devices.SetDisplayIndex(dev.ID, idx); err != nil {
+			log.Printf("保存显示器选择失败: %v", err)
+		}
+	}
+}
+
+// refreshDisplaySelect 按当前会话的显示器列表重建下拉框；旧 agent 直接隐藏。
+func (a *App) refreshDisplaySelect(s *sessionView) {
+	if a.displaySel == nil {
+		return
+	}
+	if s == nil || !proto.SupportMultiDisplay(s.detailsSnapshot().Agent) {
+		a.displaySel.SetVisible(false)
+		a.displaySel.SetActive(false)
+		a.layoutSessionVideo()
+		return
+	}
+	s.displaysMu.Lock()
+	d := s.displays
+	s.displaysMu.Unlock()
+	if len(d.Items) == 0 {
+		a.displaySel.SetVisible(false)
+		a.layoutSessionVideo()
+		return
+	}
+	items := make([]string, 0, len(d.Items))
+	for _, it := range d.Items {
+		label := fmt.Sprintf("%s · %dx%d", i18n.T("session.display.item", "n", fmt.Sprint(it.Index+1)), it.Width, it.Height)
+		if it.Primary {
+			label += i18n.T("session.display.primary")
+		}
+		items = append(items, label)
+	}
+	a.displaySel.SetVisible(true)
+	if strings.Join(items, "\x00") != strings.Join(a.displaySel.Items(), "\x00") {
+		a.displaySel.SetItems(items)
+	}
+	if d.Current >= 0 && d.Current < len(items) && a.displaySel.CurrentIndex() != d.Current {
+		a.displaySel.SetCurrentIndex(d.Current)
+	}
+	a.displaySel.SetActive(s.viewer.IsActive())
+	a.layoutSessionVideo()
+}
+
 func (a *App) updateActions() {
-	active := a.sess.IsActive()
+	s := a.activeSession()
+	active := s != nil && s.viewer.IsActive()
 	dev := a.currentDevice()
 	group := a.currentGroup()
 
-	a.connMu.Lock()
-	connecting := a.connecting
-	a.connMu.Unlock()
+	var pending bool
+	if dev != nil {
+		if item := a.sessionOfDevice(dev.ID); item != nil {
+			item.connMu.Lock()
+			pending = item.connecting || item.viewer.IsActive()
+			item.connMu.Unlock()
+		}
+	}
 
 	if a.actConnect != nil {
-		a.actConnect.SetEnabled(dev != nil && !active && !connecting)
+		a.actConnect.SetEnabled(dev != nil && !pending)
 	}
 	if a.actDisconnect != nil {
-		a.actDisconnect.SetEnabled(active || connecting)
+		a.actDisconnect.SetEnabled(active || s != nil)
 	}
 	if a.actEditDevice != nil {
 		a.actEditDevice.SetEnabled(dev != nil)
@@ -1874,221 +2133,24 @@ func (a *App) updateActions() {
 }
 
 // markConnected 首次收到会话统计时标记设备已连接。
-func (a *App) markConnected() {
-	a.reconnect.Store(0)
-	a.connMu.Lock()
-	if a.connMarked || a.curDev.ID == "" {
-		a.connMu.Unlock()
-		return
-	}
-	a.connMarked = true
-	dev := a.curDev
-	a.connMu.Unlock()
-
-	a.devices.MarkConnected(dev.ID)
-	a.ui(func() {
-		a.refreshTree()
-		a.updateActions()
-		a.showSessionWindow()
-		a.closeManualDialog()
-	})
-	// 每次连上都让受控端确认一次远程登录策略（幂等）：
-	// 空密码网络登录、远程 UAC 令牌过滤、管理共享与文件共享防火墙。
-	a.ui(func() { a.setStatus(i18n.T("status.prepareRunning")) })
-	a.sess.RequestSysPrep()
-}
-
-// onSysPrep 受控端完成远程登录设置后回调（会话读取线程）。
-// 成功后记录目标机账号并置 Prepared，下次连接直接走自动推送。
-func (a *App) onSysPrep(r proto.SysPrepResult) {
-	log.Printf("目标机设置结果: %s\\%s 管理员=%v 空密码=%v 成功=%v 失败=%v",
-		r.Computer, r.User, r.Admin, r.EmptyPassword, r.Applied, r.Errors)
-
-	a.connMu.Lock()
-	dev := a.curDev
-	pass := a.curPass
-	a.connMu.Unlock()
-	if dev.ID == "" {
-		return
-	}
-
-	updated := dev
-	passwordChanged := false
-	changed := false
-	recorded := false
-	if len(r.Errors) == 0 {
-		updated.Prepared = true
-		changed = true
-	}
-	// 受控端报告的交互登录账号可直接用于下次自动推送：
-	// 未记录账号、账号一致，或该账号为空密码时写入设备记录。
-	if r.User != "" && r.Admin {
-		name := r.User
-		if r.Computer != "" {
-			name = r.Computer + `\` + r.User
-		}
-		if dev.AdminUser == "" || strings.EqualFold(dev.AdminUser, name) || r.EmptyPassword {
-			updated.AdminUser = name
-			updated.SaveCredential = true
-			changed = true
-			recorded = true
-			if r.EmptyPassword {
-				updated.EmptyPassword = true
-				updated.PasswordEnc = ""
-				passwordChanged = true
-				pass = ""
-			}
-		}
-	}
-	if changed {
-		if err := a.devices.UpdateDevice(updated, pass, passwordChanged); err != nil {
-			log.Printf("保存目标机远程登录信息失败: %v", err)
-		} else {
-			a.connMu.Lock()
-			if a.curDev.ID == updated.ID {
-				a.curDev = updated
-				if passwordChanged {
-					a.curPass = pass
-				}
-			}
-			a.connMu.Unlock()
-			a.ui(func() { a.refreshTree() })
-		}
-	}
-
-	userLabel := r.User
-	if r.Computer != "" && r.User != "" {
-		userLabel = r.Computer + `\` + r.User
-	}
-	a.ui(func() {
-		switch {
-		case len(r.Errors) > 0:
-			a.setStatus(i18n.T("status.prepareFail", "err", strings.Join(r.Errors, "；")))
-		case !r.Admin:
-			a.setStatus(i18n.T("status.prepareNoAdmin", "user", userLabel))
-		case recorded:
-			a.setStatus(i18n.T("status.prepared",
-				"items", strings.Join(r.Applied, "、"), "user", userLabel))
-		default:
-			a.setStatus(i18n.T("status.preparedPlain",
-				"items", strings.Join(r.Applied, "、")))
-		}
-	})
-}
-
-func (a *App) onSessionEnd(d session.Details, err error) {
-	userEnded := a.userEnded.Load()
-	a.connMu.Lock()
-	dev := a.curDev
-	user, pass := a.curUser, a.curPass
-	agents := a.curAgents
-	a.curAgents = nil
-	a.curDev = devmgr.Device{}
-	a.curUser, a.curPass = "", ""
-	a.connecting = false
-	a.connMarked = false
-	a.sessSynced = false
-	a.connMu.Unlock()
-
-	if a.audio != nil {
-		a.audio.Close()
-	}
-	// 会话结束删除本机剪贴板暂存文件，避免长期残留。
-	xfer.CleanupStaging(0)
-
-	if dev.ID != "" {
-		a.devices.SetStatus(dev.ID, devmgr.StatusUnknown)
-	}
-
-	reason := reasonOf(err)
-	log.Printf("会话结束（%s）：%v", reason, err)
-	rec := history.Record{
-		DeviceID:    dev.ID,
-		Name:        d.Hostname,
-		Hostname:    d.Hostname,
-		IP:          hostOnly(d.RemoteAddr),
-		Protocol:    d.Protocol,
-		OS:          d.OS,
-		Agent:       d.Agent,
-		StartedAt:   d.Started,
-		EndedAt:     time.Now(),
-		DurationSec: d.Duration.Seconds(),
-		AvgFPS:      d.AvgFPS,
-		AvgKBps:     d.AvgKBps,
-		TotalBytes:  d.Bytes,
-		Reason:      reason,
-	}
-	_ = history.Append(rec, 500)
-
-	// 异常断开且已保存密码时自动重连，最多两次；用户主动断开不重连。
-	retry := !userEnded && !a.closing.Load() && err != nil && pass != "" && dev.ID != "" &&
-		!a.sess.IsActive() && a.reconnect.Load() < 2
-
-	a.ui(func() {
-		a.setStatus(i18n.T("status.sessionEnd", "reason", reason))
-		a.xferBusy.Store(false)
-		if a.btnCancelXfer != nil {
-			a.btnCancelXfer.SetVisible(false)
-		}
-		a.info.SetText("")
-		if a.quality != nil {
-			_ = a.quality.SetText("")
-		}
-		if a.sessInfo != nil {
-			a.sessInfo.SetText("")
-		}
-		if a.sessQuality != nil {
-			_ = a.sessQuality.SetText("")
-		}
-		if a.remote != nil {
-			a.remote.reset()
-			if retry {
-				a.remote.setPlaceholder(i18n.T("status.connecting", "ip", dev.IP))
-			} else {
-				a.remote.setPlaceholder(a.placeholderText())
-			}
-		}
-		if !retry {
-			a.hideSessionWindow()
-		}
-		a.refreshTree()
-		a.updateActions()
-	})
-
-	if retry {
-		attempt := a.reconnect.Add(1)
-		a.ui(func() {
-			a.setStatus(i18n.T("status.reconnecting", "sec", "3", "n", fmt.Sprint(attempt)))
-		})
-		time.AfterFunc(3*time.Second, func() {
-			if a.closing.Load() || a.userEnded.Load() || a.sess.IsActive() {
-				return
-			}
-			a.startConnect(dev, user, pass)
-		})
-		return
-	}
-
-	if a.settings.AutoCleanup && len(agents) > 0 && dev.ID != "" {
-		go deploy.Cleanup(deploy.Target{IP: dev.IP, User: user, Password: pass}, agents)
-	}
-}
-
+// connectSelected 连接选中设备：已有会话则切换到其标签，否则新建会话。
 func (a *App) connectSelected() {
-	if a.sess.IsActive() {
-		walk.MsgBox(a.mw, i18n.T("common.info"), i18n.T("connect.busy"), walk.MsgBoxIconInformation|walk.MsgBoxOK)
-		return
-	}
-	a.connMu.Lock()
-	connecting := a.connecting
-	a.connMu.Unlock()
-	if connecting {
-		return
-	}
-
 	dev := a.currentDevice()
 	if dev == nil {
 		walk.MsgBox(a.mw, i18n.T("common.info"), i18n.T("connect.noSelection"), walk.MsgBoxIconInformation|walk.MsgBoxOK)
+		return
+	}
+	if s := a.sessionOfDevice(dev.ID); s != nil {
+		a.showSessionWindow(s)
+		return
+	}
+	if n := len(a.sessionList()); n >= a.settings.MaxSessions {
+		walk.MsgBox(a.mw, i18n.T("common.info"),
+			i18n.T("connect.sessionLimit", "n", fmt.Sprint(a.settings.MaxSessions)),
+			walk.MsgBoxIconInformation|walk.MsgBoxOK)
+		return
+	}
+	if a.sessWin == nil {
 		return
 	}
 	target := *dev
@@ -2124,194 +2186,29 @@ func (a *App) connectSelected() {
 			}
 		}
 	}
-	a.userEnded.Store(false)
-	a.reconnect.Store(0)
-	a.startConnect(target, user, pass)
+	sv := a.addSession(target)
+	sv.startConnect(user, pass)
 }
 
-func (a *App) startConnect(dev devmgr.Device, user, pass string) {
-	agentDir, err := exeDir()
-	if err != nil {
-		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
-		return
-	}
-	if _, err := deploy.FindAgents(agentDir); err != nil {
-		walk.MsgBox(a.mw, i18n.T("connect.manual.title"), i18n.T("connect.noAgent"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
-		return
-	}
-
-	sessPass := a.settings.PairKey
-	if sessPass == "" {
-		sessPass = randomPassword()
-	}
-	a.sess.Password = sessPass
-
-	a.connMu.Lock()
-	a.curDev = dev
-	a.curUser = user
-	a.curPass = pass
-	a.connecting = true
-	a.connMarked = false
-	a.sessSynced = false
-	a.curAgents = nil
-	a.connMu.Unlock()
-	a.manualConn.Store(false)
-
-	a.setStatus(i18n.T("status.deploying", "ip", dev.IP))
-	if a.remote != nil {
-		a.remote.setPlaceholder(a.placeholderText())
-	}
-	a.showSessionWindow()
-	a.updateActions()
-
-	localIP := deploy.LocalIPFor(dev.IP)
-	if localIP == "" {
-		localIP = deploy.LocalIPv4()
-	}
-	viewerAddr := net.JoinHostPort(localIP, fmt.Sprint(a.settings.ListenPort))
-	if a.share != nil {
-		a.share.SetSession(viewerAddr, sessPass, a.settings.Transport, a.settings.FPS, a.settings.EffectiveQuality())
-	}
-
-	opts := deploy.Options{
-		LocalIP:  localIP,
-		Port:     a.settings.ListenPort,
-		Password: sessPass,
-		FPS:      a.settings.FPS,
-		Quality:  a.settings.EffectiveQuality(),
-		Mode:     a.settings.Transport,
-		AgentDir: agentDir,
-	}
-
-	go func() {
-		manual := false
-		var res deploy.Result
-		var pushErr error
-		for attempt := 0; ; attempt++ {
-			res, pushErr = deploy.Push(deploy.Target{IP: dev.IP, User: user, Password: pass}, opts)
-			if pushErr == nil {
-				break
-			}
-			// 凭据/账户策略问题先让用户改凭据重试，不要直接掉到“手动运行 agent”。
-			var ae *deploy.AuthError
-			if !errors.As(pushErr, &ae) || (ae.Code != 1326 && ae.Code != 1327) ||
-				attempt >= 2 || a.closing.Load() {
-				break
-			}
-			var u, p string
-			var ok bool
-			a.mw.Synchronize(func() {
-				walk.MsgBox(a.mw, i18n.T("connect.credentials.title", "ip", dev.IP),
-					pushErr.Error(), walk.MsgBoxIconWarning|walk.MsgBoxOK)
-				u, p, ok = showCredentials(a.mw, dev.IP, user)
-			})
-			if !ok {
-				break
-			}
-			user, pass = u, p
-			a.connMu.Lock()
-			a.curUser = user
-			a.curPass = pass
-			a.connMu.Unlock()
-			if dev.SaveCredential {
-				saved := dev
-				saved.AdminUser = user
-				if serr := a.devices.UpdateDevice(saved, pass, true); serr != nil {
-					log.Printf("保存目标机凭据失败: %v", serr)
-				} else {
-					a.ui(func() { a.refreshTree() })
-				}
-			}
-		}
-		if pushErr != nil {
-			manual = true
-			a.manualConn.Store(true)
-			a.ui(func() {
-				a.showManual(dev, pushErr)
-			})
-		} else {
-			a.connMu.Lock()
-			a.curAgents = res.Agents
-			a.connMu.Unlock()
-			if len(res.Notes) > 0 {
-				notes := strings.Join(res.Notes, "；")
-				a.ui(func() { a.setStatus(i18n.T("status.policyFixed", "items", notes)) })
-			}
-		}
-
-		if manual {
-			// 手动运行需要目标机先下载/拷贝 agent，不设固定超时，由“断开”取消。
-			for !a.sess.IsActive() && !a.closing.Load() {
-				a.connMu.Lock()
-				still := a.connecting
-				a.connMu.Unlock()
-				if !still {
-					return
-				}
-				time.Sleep(300 * time.Millisecond)
-			}
-			return
-		}
-		deadline := time.Now().Add(20 * time.Second)
-		for time.Now().Before(deadline) {
-			if a.sess.IsActive() {
-				return
-			}
-			time.Sleep(300 * time.Millisecond)
-		}
-		if !a.sess.IsActive() {
-			a.ui(func() {
-				a.setStatus(i18n.T("connect.timeout"))
-				a.connMu.Lock()
-				a.connecting = false
-				a.connMu.Unlock()
-				a.updateActions()
-			})
-		}
-	}()
-}
-
-// showManual 自动推送失败时的兜底：只给出内网下载地址（agent.exe 已内置
-// 本次会话参数，目标机下载后双击即自动连接），不再要求用户输入命令行。
-func (a *App) showManual(dev devmgr.Device, cause error) {
-	url := ""
-	if a.share != nil {
-		if _, err := a.share.Ensure(); err == nil {
-			ip := deploy.LocalIPFor(dev.IP)
-			if ip == "" {
-				ip = deploy.LocalIPv4()
-			}
-			if ip != "" {
-				url = a.share.URL(ip)
-			}
-		}
-	}
-	if url == "" {
-		text := i18n.T("connect.manual.text", "err", cause.Error())
-		walk.MsgBox(a.mw, i18n.T("connect.manual.title"), text, walk.MsgBoxIconWarning|walk.MsgBoxOK)
-	} else {
-		var owner walk.Form = a.mw
-		if a.sessWin != nil && a.sessWin.Visible() {
-			owner = a.sessWin
-		}
-		showManualDialog(a, owner, cause.Error(), url)
-	}
-	a.setStatus(i18n.T("status.waitingAgentManual", "ip", dev.IP))
-}
-
+// disconnect 断开当前标签页的会话。
 func (a *App) disconnect() {
-	a.userEnded.Store(true)
-	a.connMu.Lock()
-	connecting := a.connecting
-	a.connMu.Unlock()
-	if connecting {
-		a.connMu.Lock()
-		a.connecting = false
-		a.connMu.Unlock()
+	if s := a.activeSession(); s != nil {
+		s.close()
 	}
-	a.sess.Disconnect()
-	a.hideSessionWindow()
-	a.updateActions()
+}
+
+// closeSession 关闭指定标签页。
+func (a *App) closeSession(s *sessionView) {
+	if s != nil {
+		s.close()
+	}
+}
+
+// disconnectAll 断开全部会话（关闭会话窗口/退出程序）。
+func (a *App) disconnectAll() {
+	for _, s := range a.sessionList() {
+		s.close()
+	}
 }
 
 func (a *App) addDevice() {
@@ -2492,38 +2389,34 @@ func (a *App) openSettings() {
 }
 
 func (a *App) openFiles() {
-	if !a.sess.IsActive() {
+	s := a.activeSession()
+	if s == nil || !s.viewer.IsActive() {
 		walk.MsgBox(a.mw, i18n.T("common.info"), i18n.T("files.notConnected"), walk.MsgBoxIconInformation|walk.MsgBoxOK)
 		return
 	}
-	a.detailMu.Lock()
-	name := a.details.Hostname
-	a.detailMu.Unlock()
+	name := s.detailsSnapshot().Hostname
 	if name == "" {
-		if dev := a.currentDevice(); dev != nil {
-			name = dev.Name
-		}
+		name = s.name()
 	}
 	// 文件面板挂在会话窗口上，避免被远程画面窗口遮挡。
 	var owner walk.Form = a.mw
 	if a.sessWin != nil && a.sessWin.Visible() {
 		owner = a.sessWin
 	}
-	showFiles(owner, a.sess, a.files, name, a.settings.FPS)
+	showFiles(owner, s.viewer, s.files, name, a.settings.FPS)
 }
 
 func (a *App) openDetails() {
-	a.detailMu.Lock()
-	d := a.details
-	a.detailMu.Unlock()
-	if d.Started.IsZero() {
+	s := a.activeSession()
+	if s == nil {
+		return
+	}
+	if s.detailsSnapshot().Started.IsZero() {
 		walk.MsgBox(a.mw, i18n.T("common.info"), i18n.T("connect.noSelection"), walk.MsgBoxIconInformation|walk.MsgBoxOK)
 		return
 	}
 	showDetails(a.mw, func() session.Details {
-		a.detailMu.Lock()
-		defer a.detailMu.Unlock()
-		return a.details
+		return s.detailsSnapshot()
 	})
 }
 
@@ -2579,52 +2472,6 @@ func hostOnly(addr string) string {
 		return host
 	}
 	return addr
-}
-
-// ---- 输入转发 ----
-
-const (
-	btnLeft   = 0
-	btnRight  = 1
-	btnMiddle = 2
-)
-
-func (a *App) sendMouseMove(x, y int) {
-	buf := make([]byte, 4)
-	binary.BigEndian.PutUint16(buf[0:2], uint16(x))
-	binary.BigEndian.PutUint16(buf[2:4], uint16(y))
-	a.sess.Send(&proto.Frame{Chan: proto.ChanInput, Type: proto.InputMouseMove, Payload: buf})
-}
-
-func (a *App) sendMouseButton(x, y, button int, down bool) {
-	buf := make([]byte, 6)
-	buf[0] = byte(button)
-	if down {
-		buf[1] = 1
-	}
-	binary.BigEndian.PutUint16(buf[2:4], uint16(x))
-	binary.BigEndian.PutUint16(buf[4:6], uint16(y))
-	a.sess.Send(&proto.Frame{Chan: proto.ChanInput, Type: proto.InputMouseButton, Payload: buf})
-}
-
-func (a *App) sendMouseWheel(x, y, delta int) {
-	buf := make([]byte, 6)
-	binary.BigEndian.PutUint16(buf[0:2], uint16(int16(delta)))
-	binary.BigEndian.PutUint16(buf[2:4], uint16(x))
-	binary.BigEndian.PutUint16(buf[4:6], uint16(y))
-	a.sess.Send(&proto.Frame{Chan: proto.ChanInput, Type: proto.InputMouseWheel, Payload: buf})
-}
-
-func (a *App) sendKey(vk uint32, down bool) {
-	buf := make([]byte, 4)
-	binary.BigEndian.PutUint16(buf[0:2], uint16(vk))
-	if down {
-		buf[2] = 1
-	}
-	if extendedKey(vk) {
-		buf[3] = 1
-	}
-	a.sess.Send(&proto.Frame{Chan: proto.ChanInput, Type: proto.InputKey, Payload: buf})
 }
 
 // extendedKey 判断是否为扩展键（方向键、Insert/Delete/Home/End/PageUp/PageDown、

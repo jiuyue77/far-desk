@@ -1,0 +1,873 @@
+//go:build windows
+
+package ui
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"image"
+	"log"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/lxn/walk"
+
+	"fardesk/internal/audio"
+	"fardesk/internal/clipboard"
+	"fardesk/internal/deploy"
+	"fardesk/internal/devmgr"
+	"fardesk/internal/filectl"
+	"fardesk/internal/history"
+	"fardesk/internal/i18n"
+	"fardesk/internal/proto"
+	"fardesk/internal/session"
+	"fardesk/internal/store"
+	"fardesk/internal/xfer"
+)
+
+// sessionView 一个远程会话：连接参数、协议会话、文件面板、音频与该会话的画面控件。
+// 多会话并行时每个会话各持一份，App 只保留全局面板与当前会话指针。
+type sessionView struct {
+	app *App
+
+	dev        devmgr.Device
+	user, pass string
+	agents     []string
+
+	viewer *session.Viewer
+	files  *filectl.Client
+	audio  *audio.Player
+
+	video  *walk.Composite
+	remote *remoteView
+
+	tabBtn   *flatButton
+	tabClose *flatButton
+
+	manualDlg *walk.Dialog
+
+	detailsMu sync.Mutex
+	details   session.Details
+
+	displaysMu sync.Mutex
+	displays   proto.Displays
+
+	connMu     sync.Mutex
+	connecting bool
+	connMarked bool
+	synced     bool
+
+	lastFrame  atomic.Int64
+	userEnded  atomic.Bool
+	restarting atomic.Bool
+	reconnect  atomic.Int32
+	xferBusy   atomic.Bool
+}
+
+// newSessionView 创建会话对象与协议会话，画面控件在 createUI 时挂到会话窗口。
+func newSessionView(app *App, dev devmgr.Device) *sessionView {
+	s := &sessionView{app: app, dev: dev}
+	s.viewer = &session.Viewer{
+		Hub:   app.dataHub,
+		Inbox: make(chan *proto.Frame, 256),
+		OnStatus: func(text string) {
+			if s.isActive() {
+				app.ui(func() { app.setStatus(text) })
+			}
+		},
+		OnFrame: func(img *image.RGBA) {
+			s.lastFrame.Store(time.Now().UnixNano())
+			if s.remote != nil {
+				s.remote.setImage(img)
+			}
+		},
+		OnCursor: func(x, y int, visible bool) {
+			if s.remote != nil {
+				s.remote.setCursor(x, y, visible)
+			}
+		},
+		OnClipboard: func(text string) {
+			if !s.isActive() || !app.settings.ClipTextEnabled {
+				return
+			}
+			var err error
+			if text == "" {
+				err = clipboard.Clear()
+			} else {
+				err = clipboard.WriteText(text)
+			}
+			if err == nil {
+				app.clip.Mark()
+			}
+		},
+		OnClipImage: func(png []byte) {
+			if !s.isActive() || !app.settings.ClipImageEnabled || len(png) > clipboard.MaxImageBytes {
+				return
+			}
+			if err := clipboard.WriteImage(png); err == nil {
+				app.clip.Mark()
+			}
+		},
+		OnClipFiles: func(offer proto.ClipFiles) {
+			if !s.isActive() || !app.settings.ClipFilesEnabled {
+				return
+			}
+			app.enqueueClip(func() { s.pullClipboardFiles(offer) })
+		},
+		OnClipEmpty: func() {
+			if !s.isActive() {
+				return
+			}
+			if err := clipboard.Clear(); err == nil {
+				app.clip.Mark()
+			}
+		},
+		OnDetails: func(d session.Details) {
+			s.detailsMu.Lock()
+			s.details = d
+			s.detailsMu.Unlock()
+			s.markConnected()
+			app.ui(func() {
+				s.updateTab()
+				if s.isActive() {
+					app.updateSessionInfo()
+					app.refreshDisplaySelect(s)
+				}
+			})
+		},
+		OnAudioFormat: func(rate, channels, bits int) {
+			if s.audio == nil {
+				return
+			}
+			if err := s.audio.Start(audio.Format{Rate: rate, Channels: channels, Bits: bits}); err != nil {
+				log.Printf("音频播放初始化失败: %v", err)
+				s.viewer.SetRemoteAudio(false)
+				msg := i18n.T("status.audioError", "err", err.Error())
+				app.ui(func() {
+					if !s.isActive() {
+						return
+					}
+					app.audioOn = false
+					app.refreshSessionBar()
+					app.setStatus(msg)
+				})
+			}
+		},
+		OnAudioPCM: func(pcm []byte) {
+			if s.audio != nil && s.isActive() {
+				s.audio.Write(pcm)
+			}
+		},
+		OnEnd: func(d session.Details, err error) {
+			s.onEnd(d, err)
+		},
+		OnSysPrep: func(r proto.SysPrepResult) {
+			s.onSysPrep(r)
+		},
+		OnDisplays: func(d proto.Displays) {
+			s.displaysMu.Lock()
+			s.displays = d
+			s.displaysMu.Unlock()
+			app.ui(func() {
+				if s.isActive() {
+					app.refreshDisplaySelect(s)
+				}
+			})
+		},
+	}
+	s.files = filectl.New(s.viewer)
+	s.viewer.OnFile = s.files.OnFrame
+	s.audio = audio.NewPlayer()
+	return s
+}
+
+// createUI 在会话窗口的视频区创建属于该会话的画面控件。
+func (s *sessionView) createUI(stage *walk.Composite) error {
+	video, err := walk.NewComposite(stage)
+	if err != nil {
+		return err
+	}
+	// Walk 会把没有布局的 Composite 当成 nil 布局项交给排版线程，必须给一个空网格。
+	if err := video.SetLayout(walk.NewGridLayout()); err != nil {
+		return err
+	}
+	video.SetVisible(false)
+	s.video = video
+	rv, err := newRemoteView(video, s)
+	if err != nil {
+		return err
+	}
+	s.remote = rv
+	rv.setPlaceholder(i18n.T("viewer.placeholder"))
+	return nil
+}
+
+// isActive 该会话是否为当前标签页。
+func (s *sessionView) isActive() bool { return s.app.activeSession() == s }
+
+// name 会话显示名：优先设备名称，其次 IP。
+func (s *sessionView) name() string {
+	if s.dev.Name != "" {
+		return s.dev.Name
+	}
+	return s.dev.IP
+}
+
+// detailsSnapshot 返回最近一次连接详情。
+func (s *sessionView) detailsSnapshot() session.Details {
+	s.detailsMu.Lock()
+	defer s.detailsMu.Unlock()
+	return s.details
+}
+
+// tabLabel 标签页文字：设备名 + 当前延迟或连接状态。
+func (s *sessionView) tabLabel() string {
+	name := s.name()
+	s.connMu.Lock()
+	connecting := s.connecting
+	s.connMu.Unlock()
+	if connecting && !s.viewer.IsActive() {
+		return name + " · " + i18n.T("session.tab.connecting")
+	}
+	d := s.detailsSnapshot()
+	if d.Started.IsZero() {
+		return name + " · " + i18n.T("session.tab.offline")
+	}
+	if d.RTTMS > 0 {
+		return fmt.Sprintf("%s · %.0f ms", name, d.RTTMS)
+	}
+	return name + " · " + i18n.T("session.tab.online")
+}
+
+// updateTab 刷新标签页文字（UI 线程调用）。
+func (s *sessionView) updateTab() {
+	if s.tabBtn != nil {
+		s.tabBtn.SetText(s.tabLabel())
+	}
+}
+
+// setPlaceholder 设置画面占位文字。
+func (s *sessionView) setPlaceholder(text string) {
+	if s.remote != nil {
+		s.remote.setPlaceholder(text)
+	}
+}
+
+// startConnect 发起会话：登记连接参数、下发部署并等待 agent 回连。
+func (s *sessionView) startConnect(user, pass string) {
+	app := s.app
+	s.connMu.Lock()
+	if s.connecting || s.viewer.IsActive() {
+		s.connMu.Unlock()
+		return
+	}
+	s.connMu.Unlock()
+	agentDir, err := exeDir()
+	if err != nil {
+		walk.MsgBox(app.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
+		return
+	}
+	if _, err := deploy.FindAgents(agentDir); err != nil {
+		walk.MsgBox(app.mw, i18n.T("common.warning"), i18n.T("connect.noAgent"), walk.MsgBoxIconError|walk.MsgBoxOK)
+		return
+	}
+
+	s.connMu.Lock()
+	s.user, s.pass = user, pass
+	s.connecting = true
+	s.connMarked = false
+	s.synced = false
+	s.agents = nil
+	dev := s.dev
+	s.connMu.Unlock()
+	s.userEnded.Store(false)
+
+	app.setStatus(i18n.T("status.deploying", "ip", s.dev.IP))
+	s.setPlaceholder(i18n.T("status.connecting", "ip", s.dev.IP))
+	app.showSessionWindow(s)
+	app.updateActions()
+
+	localIP := deploy.LocalIPFor(s.dev.IP)
+	if localIP == "" {
+		localIP = deploy.LocalIPv4()
+	}
+	viewerAddr := net.JoinHostPort(localIP, fmt.Sprint(app.settings.ListenPort))
+	if app.share != nil {
+		app.share.SetSession(viewerAddr, app.settings.PairKey, app.settings.Transport,
+			app.settings.FPS, app.settings.EffectiveQuality())
+	}
+
+	opts := deploy.Options{
+		LocalIP:  localIP,
+		Port:     app.settings.ListenPort,
+		Password: app.settings.PairKey,
+		FPS:      app.settings.FPS,
+		Quality:  app.settings.EffectiveQuality(),
+		Mode:     app.settings.Transport,
+		AgentDir: agentDir,
+	}
+
+	go func() {
+		manual := false
+		var res deploy.Result
+		var pushErr error
+		for attempt := 0; ; attempt++ {
+			res, pushErr = deploy.Push(deploy.Target{IP: dev.IP, User: user, Password: pass}, opts)
+			if pushErr == nil {
+				break
+			}
+			// 凭据/账户策略问题先让用户改凭据重试，不要直接掉到“手动运行 agent”。
+			var ae *deploy.AuthError
+			if !errors.As(pushErr, &ae) || (ae.Code != 1326 && ae.Code != 1327) ||
+				attempt >= 2 || app.closing.Load() {
+				break
+			}
+			var u, p string
+			var ok bool
+			app.mw.Synchronize(func() {
+				walk.MsgBox(app.mw, i18n.T("connect.credentials.title", "ip", dev.IP),
+					pushErr.Error(), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+				u, p, ok = showCredentials(app.mw, dev.IP, user)
+			})
+			if !ok {
+				break
+			}
+			user, pass = u, p
+			s.connMu.Lock()
+			s.user, s.pass = user, pass
+			s.connMu.Unlock()
+			if dev.SaveCredential {
+				saved := dev
+				saved.AdminUser = user
+				if serr := app.devices.UpdateDevice(saved, pass, true); serr != nil {
+					log.Printf("保存目标机凭据失败: %v", serr)
+				} else {
+					app.ui(func() { app.refreshTree() })
+				}
+			}
+		}
+		if pushErr != nil {
+			manual = true
+			app.ui(func() {
+				s.connMu.Lock()
+				still := s.connecting
+				s.connMu.Unlock()
+				if !still {
+					return
+				}
+				s.showManual(pushErr)
+			})
+		} else {
+			s.connMu.Lock()
+			s.agents = res.Agents
+			s.connMu.Unlock()
+			if len(res.Notes) > 0 {
+				notes := strings.Join(res.Notes, "；")
+				app.ui(func() { app.setStatus(i18n.T("status.policyFixed", "items", notes)) })
+			}
+		}
+
+		if manual {
+			// 手动运行需要目标机先下载/拷贝 agent，不设固定超时，由“关闭标签”取消。
+			for !s.viewer.IsActive() && !app.closing.Load() {
+				s.connMu.Lock()
+				still := s.connecting
+				s.connMu.Unlock()
+				if !still {
+					return
+				}
+				time.Sleep(300 * time.Millisecond)
+			}
+			return
+		}
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			if s.viewer.IsActive() || app.closing.Load() {
+				return
+			}
+			time.Sleep(300 * time.Millisecond)
+		}
+		if !s.viewer.IsActive() {
+			app.ui(func() {
+				s.connMu.Lock()
+				still := s.connecting
+				s.connecting = false
+				s.connMu.Unlock()
+				if !still {
+					return
+				}
+				app.setStatus(i18n.T("connect.timeout"))
+				s.updateTab()
+				app.updateActions()
+				app.removeSession(s)
+			})
+		}
+	}()
+}
+
+// showManual 自动推送失败时的兜底：只给出内网下载地址（agent.exe 已内置
+// 本次会话参数，目标机下载后双击即自动连接）。
+func (s *sessionView) showManual(cause error) {
+	app := s.app
+	url := ""
+	if app.share != nil {
+		localIP := deploy.LocalIPFor(s.dev.IP)
+		if localIP == "" {
+			localIP = deploy.LocalIPv4()
+		}
+		viewerAddr := net.JoinHostPort(localIP, fmt.Sprint(app.settings.ListenPort))
+		app.share.SetSession(viewerAddr, app.settings.PairKey, app.settings.Transport,
+			app.settings.FPS, app.settings.EffectiveQuality())
+		if _, err := app.share.Ensure(); err == nil && localIP != "" {
+			url = app.share.URL(localIP)
+		}
+	}
+	if url == "" {
+		walk.MsgBox(app.mw, i18n.T("connect.manual.title"),
+			i18n.T("connect.manual.text", "err", cause.Error()), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+	} else {
+		var owner walk.Form = app.mw
+		if app.sessWin != nil && app.sessWin.Visible() {
+			owner = app.sessWin
+		}
+		showManualDialog(s, owner, cause.Error(), url)
+	}
+	if s.isActive() {
+		app.setStatus(i18n.T("status.waitingAgentManual", "ip", s.dev.IP))
+	}
+}
+
+// markConnected 首次收到会话统计时标记设备已连接，并补发一次会话设置。
+func (s *sessionView) markConnected() {
+	app := s.app
+	s.connMu.Lock()
+	if s.connMarked || s.dev.ID == "" {
+		s.connMu.Unlock()
+		return
+	}
+	s.connMarked = true
+	dev := s.dev
+	s.connMu.Unlock()
+	s.reconnect.Store(0)
+
+	d := s.detailsSnapshot()
+	if d.Hostname != "" && !strings.EqualFold(d.Hostname, dev.Hostname) {
+		if err := app.devices.SetHostname(dev.ID, d.Hostname); err == nil {
+			s.connMu.Lock()
+			s.dev.Hostname = d.Hostname
+			s.connMu.Unlock()
+		}
+	}
+
+	app.devices.MarkConnected(dev.ID)
+	app.ui(func() {
+		app.refreshTree()
+		app.updateActions()
+		if s.isActive() {
+			app.showSessionWindow(s)
+			app.closeManualDialog(s)
+		}
+	})
+	if s.isActive() {
+		app.ui(func() {
+			app.setStatus(i18n.T("status.prepareRunning"))
+			s.syncControls()
+		})
+	} else {
+		s.syncControls()
+	}
+	// 每次连上都让受控端确认一次远程登录策略（幂等）：
+	// 空密码网络登录、远程 UAC 令牌过滤、管理共享与文件共享防火墙。
+	s.viewer.RequestSysPrep()
+}
+
+// syncControls 会话建立后下发一次画质、声音、帧率与分辨率设置（仅执行一次）。
+func (s *sessionView) syncControls() {
+	s.connMu.Lock()
+	if s.synced {
+		s.connMu.Unlock()
+		return
+	}
+	s.synced = true
+	s.connMu.Unlock()
+
+	app := s.app
+	s.viewer.SetRemoteQuality(app.settings.EffectiveQuality())
+	s.viewer.SetRemoteAudio(app.audioOn && s.isActive())
+	s.viewer.SetRemoteFPS(app.settings.FPS)
+	s.viewer.SetRemoteResolution(store.ResolutionSize(app.settings.Resolution))
+	s.connMu.Lock()
+	displayIndex := s.dev.DisplayIndex
+	s.connMu.Unlock()
+	if proto.SupportMultiDisplay(s.detailsSnapshot().Agent) {
+		s.viewer.SetRemoteDisplay(displayIndex)
+	}
+}
+
+// onSysPrep 受控端完成远程登录设置后回调（会话读取线程）。
+func (s *sessionView) onSysPrep(r proto.SysPrepResult) {
+	log.Printf("目标机设置结果: %s\\%s 管理员=%v 空密码=%v 成功=%v 失败=%v",
+		r.Computer, r.User, r.Admin, r.EmptyPassword, r.Applied, r.Errors)
+
+	app := s.app
+	s.connMu.Lock()
+	dev := s.dev
+	pass := s.pass
+	s.connMu.Unlock()
+	if dev.ID == "" {
+		return
+	}
+
+	updated := dev
+	passwordChanged := false
+	changed := false
+	recorded := false
+	if len(r.Errors) == 0 {
+		updated.Prepared = true
+		changed = true
+	}
+	if r.User != "" && r.Admin {
+		name := r.User
+		if r.Computer != "" {
+			name = r.Computer + `\` + r.User
+		}
+		if dev.AdminUser == "" || strings.EqualFold(dev.AdminUser, name) || r.EmptyPassword {
+			updated.AdminUser = name
+			updated.SaveCredential = true
+			changed = true
+			recorded = true
+			if r.EmptyPassword {
+				updated.EmptyPassword = true
+				updated.PasswordEnc = ""
+				passwordChanged = true
+				pass = ""
+			}
+		}
+	}
+	if changed {
+		if err := app.devices.UpdateDevice(updated, pass, passwordChanged); err != nil {
+			log.Printf("保存目标机远程登录信息失败: %v", err)
+		} else {
+			s.connMu.Lock()
+			s.dev = updated
+			if passwordChanged {
+				s.pass = pass
+			}
+			s.connMu.Unlock()
+			app.ui(func() { app.refreshTree() })
+		}
+	}
+
+	userLabel := r.User
+	if r.Computer != "" && r.User != "" {
+		userLabel = r.Computer + `\` + r.User
+	}
+	app.ui(func() {
+		if !s.isActive() {
+			return
+		}
+		switch {
+		case len(r.Errors) > 0:
+			app.setStatus(i18n.T("status.prepareFail", "err", strings.Join(r.Errors, "；")))
+		case !r.Admin:
+			app.setStatus(i18n.T("status.prepareNoAdmin", "user", userLabel))
+		case recorded:
+			app.setStatus(i18n.T("status.prepared",
+				"items", strings.Join(r.Applied, "、"), "user", userLabel))
+		default:
+			app.setStatus(i18n.T("status.preparedPlain",
+				"items", strings.Join(r.Applied, "、")))
+		}
+	})
+}
+
+// onEnd 会话结束：记录历史、清理资源，异常断开时自动重连（最多两次）。
+func (s *sessionView) onEnd(d session.Details, err error) {
+	app := s.app
+	userEnded := s.userEnded.Load()
+	s.connMu.Lock()
+	dev, user, pass, agents := s.dev, s.user, s.pass, s.agents
+	s.agents = nil
+	s.connecting = false
+	s.connMarked = false
+	s.synced = false
+	s.connMu.Unlock()
+
+	if s.audio != nil {
+		s.audio.Close()
+	}
+	// 会话结束删除本机剪贴板暂存文件，避免长期残留。
+	xfer.CleanupStaging(0)
+
+	if dev.ID != "" {
+		app.devices.SetStatus(dev.ID, devmgr.StatusUnknown)
+	}
+
+	reason := reasonOf(err)
+	log.Printf("会话结束（%s）：%v", reason, err)
+	rec := history.Record{
+		DeviceID:    dev.ID,
+		Name:        d.Hostname,
+		Hostname:    d.Hostname,
+		IP:          hostOnly(d.RemoteAddr),
+		Protocol:    d.Protocol,
+		OS:          d.OS,
+		Agent:       d.Agent,
+		StartedAt:   d.Started,
+		EndedAt:     time.Now(),
+		DurationSec: d.Duration.Seconds(),
+		AvgFPS:      d.AvgFPS,
+		AvgKBps:     d.AvgKBps,
+		TotalBytes:  d.Bytes,
+		Reason:      reason,
+	}
+	_ = history.Append(rec, 500)
+
+	retry := !userEnded && !app.closing.Load() && err != nil && pass != "" && dev.ID != "" &&
+		!s.viewer.IsActive() && s.reconnect.Load() < 2
+	restart := s.restarting.Swap(false)
+
+	app.ui(func() {
+		if s.isActive() {
+			app.setStatus(i18n.T("status.sessionEnd", "reason", reason))
+			app.setSessionInfo("")
+			app.setSessionQuality("")
+		}
+		app.setXferBusy(s, false)
+		if s.remote != nil {
+			s.remote.reset()
+			if retry || restart {
+				s.remote.setPlaceholder(i18n.T("status.connecting", "ip", dev.IP))
+			} else {
+				s.remote.setPlaceholder(i18n.T("viewer.placeholder"))
+			}
+		}
+		s.updateTab()
+		app.refreshTree()
+		app.updateActions()
+		if !retry && !restart {
+			app.removeSession(s)
+		}
+	})
+
+	if restart {
+		app.ui(func() {
+			if app.closing.Load() {
+				return
+			}
+			s.startConnect(user, pass)
+		})
+		return
+	}
+
+	if retry {
+		attempt := s.reconnect.Add(1)
+		app.ui(func() {
+			if s.isActive() {
+				app.setStatus(i18n.T("status.reconnecting", "sec", "3", "n", fmt.Sprint(attempt)))
+			}
+		})
+		time.AfterFunc(3*time.Second, func() {
+			if app.closing.Load() || s.userEnded.Load() {
+				return
+			}
+			app.ui(func() {
+				if app.closing.Load() || s.userEnded.Load() {
+					return
+				}
+				s.startConnect(user, pass)
+			})
+		})
+		return
+	}
+
+	if app.settings.AutoCleanup && len(agents) > 0 && dev.ID != "" {
+		go deploy.Cleanup(deploy.Target{IP: dev.IP, User: user, Password: pass}, agents)
+	}
+}
+
+// restart 用相同凭据重建会话：已连接时先断开，断开回调里再重新发起。
+func (s *sessionView) restart() {
+	s.connMu.Lock()
+	user, pass, connecting := s.user, s.pass, s.connecting
+	s.connMu.Unlock()
+	if user == "" && pass == "" {
+		return
+	}
+	s.reconnect.Store(0)
+	if s.viewer.IsActive() {
+		s.userEnded.Store(true)
+		s.restarting.Store(true)
+		s.viewer.Disconnect()
+		return
+	}
+	if connecting {
+		return
+	}
+	s.startConnect(user, pass)
+}
+
+// close 主动结束会话（用户断开或关闭标签）。
+func (s *sessionView) close() {
+	s.userEnded.Store(true)
+	s.restarting.Store(false)
+	if s.manualDlg != nil {
+		s.manualDlg.Accept()
+		s.manualDlg = nil
+	}
+	s.connMu.Lock()
+	connecting := s.connecting
+	s.connecting = false
+	s.connMu.Unlock()
+	if connecting && !s.viewer.IsActive() {
+		s.app.removeSession(s)
+		return
+	}
+	s.viewer.Disconnect()
+}
+
+// setRemoteAudio 按当前是否为活动会话开关受控端声音采集。
+func (s *sessionView) setRemoteAudio(on bool) {
+	s.viewer.SetRemoteAudio(on)
+}
+
+// updateAudio 切换标签时只让当前会话采集并播放声音。
+func (s *sessionView) updateAudio(active bool, on bool) {
+	s.viewer.SetRemoteAudio(active && on)
+}
+
+// ---- 文件/剪贴板 ----
+
+// fileClipboardSupported 目标机 agent 是否支持文件剪贴板与拖拽上传。
+func (s *sessionView) fileClipboardSupported() bool {
+	return proto.SupportFileClipboard(s.detailsSnapshot().Agent)
+}
+
+// pushClipboardFiles 把本机复制的文件传到目标机剪贴板暂存目录。
+func (s *sessionView) pushClipboardFiles(paths []string) {
+	if !s.viewer.IsActive() || !s.isActive() {
+		return
+	}
+	app := s.app
+	app.setXferBusy(s, true)
+	defer app.setXferBusy(s, false)
+	app.statusf("status.clipSyncing", "n", fmt.Sprint(len(paths)))
+	if _, err := s.files.PushClipboard(paths, nil); err != nil {
+		app.statusf("status.clipFailed", "err", err.Error())
+		return
+	}
+	app.statusf("status.clipDone")
+}
+
+// pullClipboardFiles 把目标机复制的文件拉到本地暂存目录并写入剪贴板。
+func (s *sessionView) pullClipboardFiles(offer proto.ClipFiles) {
+	if !s.viewer.IsActive() || !s.isActive() || len(offer.Files) == 0 {
+		return
+	}
+	app := s.app
+	if offer.Total > clipboard.MaxFileBytes || len(offer.Files) > clipboard.MaxFiles {
+		app.statusf("status.clipTooLarge", "limit", filectl.HumanBytes(clipboard.MaxFileBytes))
+		return
+	}
+	app.setXferBusy(s, true)
+	defer app.setXferBusy(s, false)
+	app.statusf("status.clipSyncing", "n", fmt.Sprint(len(offer.Files)))
+	paths, err := s.files.PullClipboard(offer, nil)
+	if err != nil {
+		app.statusf("status.clipFailed", "err", err.Error())
+		return
+	}
+	if err := clipboard.WriteFiles(paths); err != nil {
+		app.statusf("status.clipFailed", "err", err.Error())
+		return
+	}
+	app.clip.Mark()
+	app.statusf("status.clipDoneLocal")
+}
+
+// dropUpload 把拖入会话窗口的文件/目录上传到目标机桌面。
+func (s *sessionView) dropUpload(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	app := s.app
+	if !s.viewer.IsActive() {
+		app.statusf("connect.noSelection")
+		return
+	}
+	if !s.fileClipboardSupported() {
+		app.statusf("status.agentOld")
+		return
+	}
+	go func() {
+		app.setXferBusy(s, true)
+		defer app.setXferBusy(s, false)
+		n := fmt.Sprint(len(paths))
+		app.statusf("status.dropUploading", "n", n, "percent", "0")
+		_, err := s.files.DropUpload(paths, func(p filectl.Progress) {
+			app.statusf("status.dropUploading", "n", n, "percent", fmt.Sprintf("%.0f", p.Percent))
+		})
+		if err != nil {
+			app.statusf("status.dropFailed", "err", err.Error())
+			return
+		}
+		app.statusf("status.dropDone")
+	}()
+}
+
+// cancelTransfer 中止当前会话的拖拽上传/剪贴板同步。
+func (s *sessionView) cancelTransfer() {
+	if s.files != nil {
+		s.files.CancelTransfer()
+	}
+}
+
+// ---- 输入转发 ----
+
+const (
+	btnLeft   = 0
+	btnRight  = 1
+	btnMiddle = 2
+)
+
+func (s *sessionView) sendMouseMove(x, y int) {
+	buf := make([]byte, 4)
+	binary.BigEndian.PutUint16(buf[0:2], uint16(x))
+	binary.BigEndian.PutUint16(buf[2:4], uint16(y))
+	s.viewer.Send(&proto.Frame{Chan: proto.ChanInput, Type: proto.InputMouseMove, Payload: buf})
+}
+
+func (s *sessionView) sendMouseButton(x, y, button int, down bool) {
+	buf := make([]byte, 6)
+	buf[0] = byte(button)
+	if down {
+		buf[1] = 1
+	}
+	binary.BigEndian.PutUint16(buf[2:4], uint16(x))
+	binary.BigEndian.PutUint16(buf[4:6], uint16(y))
+	s.viewer.Send(&proto.Frame{Chan: proto.ChanInput, Type: proto.InputMouseButton, Payload: buf})
+}
+
+func (s *sessionView) sendMouseWheel(x, y, delta int) {
+	buf := make([]byte, 6)
+	binary.BigEndian.PutUint16(buf[0:2], uint16(int16(delta)))
+	binary.BigEndian.PutUint16(buf[2:4], uint16(x))
+	binary.BigEndian.PutUint16(buf[4:6], uint16(y))
+	s.viewer.Send(&proto.Frame{Chan: proto.ChanInput, Type: proto.InputMouseWheel, Payload: buf})
+}
+
+func (s *sessionView) sendKey(vk uint32, down bool) {
+	buf := make([]byte, 4)
+	binary.BigEndian.PutUint16(buf[0:2], uint16(vk))
+	if down {
+		buf[2] = 1
+	}
+	if extendedKey(vk) {
+		buf[3] = 1
+	}
+	s.viewer.Send(&proto.Frame{Chan: proto.ChanInput, Type: proto.InputKey, Payload: buf})
+}

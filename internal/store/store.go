@@ -84,7 +84,8 @@ type Settings struct {
 	ClipTextEnabled  bool   `json:"clipTextEnabled"`
 	ClipFilesEnabled bool   `json:"clipFilesEnabled"`
 	ClipImageEnabled bool   `json:"clipImageEnabled"`
-	PairKey          string `json:"pairKey"` // 固定配对密码：手动安装的常驻 agent 使用
+	PairKey          string `json:"pairKey"`     // 固定配对密码：手动安装的常驻 agent 使用
+	MaxSessions      int    `json:"maxSessions"` // 并发会话上限，默认 4
 	ProbeIntervalSec int    `json:"probeIntervalSec"`
 	SaveCredential   bool   `json:"saveCredential"`
 	AutoCleanup      bool   `json:"autoCleanup"`
@@ -106,6 +107,7 @@ func DefaultSettings() Settings {
 		ClipTextEnabled:  true,
 		ClipFilesEnabled: true,
 		ClipImageEnabled: true,
+		MaxSessions:      4,
 		ProbeIntervalSec: 10,
 		SaveCredential:   true,
 		AutoCleanup:      true,
@@ -181,6 +183,9 @@ func LoadSettings() Settings {
 	case "native", "1920x1080", "1280x720", "1024x768":
 	default:
 		s.Resolution = "native"
+	}
+	if s.MaxSessions < 1 || s.MaxSessions > 8 {
+		s.MaxSessions = 4
 	}
 	if s.ProbeIntervalSec < 3 || s.ProbeIntervalSec > 600 {
 		s.ProbeIntervalSec = 10

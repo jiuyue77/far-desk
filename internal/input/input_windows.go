@@ -72,15 +72,23 @@ type input struct {
 	union [unsafe.Sizeof(mouseInput{})]byte
 }
 
-// MouseMove 把图像坐标 (x,y) 映射到虚拟桌面的绝对坐标并移动鼠标。
-// imgW/imgH 为采集帧尺寸（主屏物理像素）。
-func MouseMove(x, y, imgW, imgH int) error {
+// Monitor 采集目标显示器在虚拟桌面中的矩形。
+type Monitor struct {
+	Left   int
+	Top    int
+	Width  int
+	Height int
+}
+
+// MouseMove 把目标显示器内的图像坐标 (x,y) 映射到虚拟桌面的绝对坐标并移动鼠标。
+// imgW/imgH 为采集帧尺寸（缩放后的图像像素）。
+func MouseMove(x, y, imgW, imgH int, m Monitor) error {
 	vx, vy, vw, vh := virtualScreen()
-	if vw <= 1 || vh <= 1 || imgW <= 0 || imgH <= 0 {
-		return fmt.Errorf("屏幕尺寸非法: 虚拟 %dx%d, 图像 %dx%d", vw, vh, imgW, imgH)
+	if vw <= 1 || vh <= 1 || imgW <= 0 || imgH <= 0 || m.Width <= 0 || m.Height <= 0 {
+		return fmt.Errorf("屏幕尺寸非法: 虚拟 %dx%d, 图像 %dx%d, 显示器 %dx%d", vw, vh, imgW, imgH, m.Width, m.Height)
 	}
-	nx := absCoord(x, imgW, vx, vw)
-	ny := absCoord(y, imgH, vy, vh)
+	nx := absCoord(x, imgW, m.Left, m.Width, vx, vw)
+	ny := absCoord(y, imgH, m.Top, m.Height, vy, vh)
 
 	in := input{typ: inputMouse}
 	mi := (*mouseInput)(unsafe.Pointer(&in.union[0]))
@@ -93,8 +101,8 @@ func MouseMove(x, y, imgW, imgH int) error {
 }
 
 // MouseButton 先移动再按下/抬起鼠标按键。
-func MouseButton(button int, down bool, x, y, imgW, imgH int) error {
-	if err := MouseMove(x, y, imgW, imgH); err != nil {
+func MouseButton(button int, down bool, x, y, imgW, imgH int, m Monitor) error {
+	if err := MouseMove(x, y, imgW, imgH, m); err != nil {
 		return err
 	}
 	var flag uint32
@@ -127,8 +135,8 @@ func MouseButton(button int, down bool, x, y, imgW, imgH int) error {
 }
 
 // MouseWheel 发送滚轮事件，delta 为 WHEEL_DELTA 的整数倍（正数向上）。
-func MouseWheel(delta, x, y, imgW, imgH int) error {
-	if err := MouseMove(x, y, imgW, imgH); err != nil {
+func MouseWheel(delta, x, y, imgW, imgH int, m Monitor) error {
+	if err := MouseMove(x, y, imgW, imgH, m); err != nil {
 		return err
 	}
 	in := input{typ: inputMouse}
@@ -174,16 +182,26 @@ func metric(index int) int {
 	return int(int32(v))
 }
 
-// absCoord 把主屏图像坐标映射为虚拟桌面的 0~65535 绝对坐标。
-func absCoord(v, size, origin, total int) int32 {
+// absCoord 把显示器内的图像坐标映射为虚拟桌面的 0~65535 绝对坐标。
+// origin/span 为目标显示器在虚拟桌面中的左上角与尺寸，virtualOrigin/virtualTotal
+// 为整个虚拟桌面的左上角与尺寸。
+func absCoord(v, size, origin, span, virtualOrigin, virtualTotal int) int32 {
 	if v < 0 {
 		v = 0
 	}
 	if v > size-1 {
 		v = size - 1
 	}
-	if total <= 1 {
+	if size <= 1 || span <= 0 || virtualTotal <= 1 {
 		return 0
 	}
-	return int32(int64(v-origin) * 65535 / int64(total-1))
+	screen := int64(origin) + int64(v)*(int64(span)-1)/int64(size-1)
+	abs := (screen - int64(virtualOrigin)) * 65535 / int64(virtualTotal-1)
+	if abs < 0 {
+		return 0
+	}
+	if abs > 65535 {
+		return 65535
+	}
+	return int32(abs)
 }

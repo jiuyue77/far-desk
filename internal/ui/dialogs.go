@@ -359,7 +359,7 @@ func showCredentials(owner walk.Form, ip, user string) (string, string, bool) {
 
 // showSettings 设置对话框。
 func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
-	dlg, _ := newDialogScaffold(owner, i18n.T("settings.title"), 460, 580)
+	dlg, _ := newDialogScaffold(owner, i18n.T("settings.title"), 460, 640)
 	if dlg == nil {
 		return in, false
 	}
@@ -445,6 +445,9 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	qualityEdit, _ := newFieldEdit(fieldStack(disp, i18n.T("settings.quality")))
 	qualityEdit.SetText(strconv.Itoa(in.Quality))
 
+	maxEdit, _ := newFieldEdit(fieldStack(conn, i18n.T("settings.maxSessions")))
+	maxEdit.SetText(strconv.Itoa(in.MaxSessions))
+
 	audioChk, _ := newFlatCheck(disp, i18n.T("settings.audio"), in.AudioEnabled, 380, nil)
 
 	clip := sectionCard(dlg, i18n.T("settings.clipboard"))
@@ -459,6 +462,7 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 		dataPort, e2 := strconv.Atoi(strings.TrimSpace(dataEdit.Text()))
 		probe, e3 := strconv.Atoi(strings.TrimSpace(probeEdit.Text()))
 		quality, e4 := strconv.Atoi(strings.TrimSpace(qualityEdit.Text()))
+		maxSessions, e5 := strconv.Atoi(strings.TrimSpace(maxEdit.Text()))
 		switch {
 		case e1 != nil || e2 != nil || listenPort < 1 || listenPort > 65535 || dataPort < 1 || dataPort > 65535:
 			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("settings.err.port"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
@@ -466,8 +470,11 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 		case e3 != nil || probe < 3 || probe > 600:
 			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("settings.err.interval"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
 			return
-		case e4 != nil || quality < 50 || quality > 95:
+		case e4 != nil || quality < 40 || quality > 95:
 			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("settings.err.quality"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+			return
+		case e5 != nil || maxSessions < 1 || maxSessions > 8:
+			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("settings.err.sessions"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
 			return
 		}
 		if i := langCombo.CurrentIndex(); i >= 0 && i < len(langs) {
@@ -480,6 +487,7 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 			out.Transport = transports[i]
 		}
 		out.Quality = quality
+		out.MaxSessions = maxSessions
 		if fpsCombo.CurrentIndex() == 1 {
 			out.FPS = 60
 		} else {
@@ -677,7 +685,7 @@ func humanBytes(n int64) string { return filectl.HumanBytes(n) }
 
 // showManualDialog 自动推送失败时的兜底窗口：只给出内网下载地址（agent 已
 // 内置本次会话参数，目标机下载后双击即可连接）。
-func showManualDialog(a *App, owner walk.Form, errText, url string) {
+func showManualDialog(s *sessionView, owner walk.Form, errText, url string) {
 	dlg, _ := newDialogScaffold(owner, i18n.T("connect.manual.title"), 700, 480)
 	if dlg == nil {
 		return
@@ -715,16 +723,16 @@ func showManualDialog(a *App, owner walk.Form, errText, url string) {
 	dlg.SetMinMaxSize(walk.Size{Width: 700, Height: 480}, walk.Size{Width: 700, Height: 480})
 
 	themeAll(dlg, activePalette)
-	a.manualDlg = dlg
+	s.manualDlg = dlg
 	dlg.Run()
-	a.manualDlg = nil
+	s.manualDlg = nil
 }
 
-// closeManualDialog 连接成功后自动关闭推送失败兜底对话框（UI 线程调用）。
-func (a *App) closeManualDialog() {
-	if a.manualDlg != nil {
-		a.manualDlg.Accept()
-		a.manualDlg = nil
+// closeManualDialog 连接成功后自动关闭该会话的推送失败兜底对话框（UI 线程调用）。
+func (a *App) closeManualDialog(s *sessionView) {
+	if s != nil && s.manualDlg != nil {
+		s.manualDlg.Accept()
+		s.manualDlg = nil
 	}
 }
 

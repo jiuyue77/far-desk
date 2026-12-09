@@ -3,6 +3,7 @@
 package capture
 
 import (
+	"fmt"
 	"log"
 	"time"
 )
@@ -15,8 +16,9 @@ const (
 // Manager 采集源管理器：优先 DXGI（Windows 8+），不可用或处于锁屏/安全桌面时
 // 自动回退 GDI，保证「锁屏、RDP 断开」等场景仍能取到画面。
 type Manager struct {
-	dxgi *dxgiCapturer
-	gdi  *Capturer
+	dxgi   *dxgiCapturer
+	gdi    *Capturer
+	target Display
 
 	locked    bool
 	lastFrame time.Time // DXGI 最近一次成功出帧的时间
@@ -24,16 +26,10 @@ type Manager struct {
 }
 
 // NewBest 创建采集源：优先 DXGI，失败（Win7 / 远程会话 / 驱动不支持）回退 GDI。
-func NewBest() (*Manager, error) {
-	m := &Manager{}
-	if c, err := newDXGI(); err == nil {
-		m.dxgi = c
-		m.lastFrame = time.Now()
-		log.Printf("采集源: DXGI Desktop Duplication")
-	} else {
-		log.Printf("DXGI 不可用，使用 GDI 采集: %v", err)
-		m.retryAt = time.Now().Add(dxgiRetryInterval)
-	}
+// target 为要采集的显示器。
+func NewBest(target Display) (*Manager, error) {
+	m := &Manager{target: target}
+	m.openDXGI()
 	if m.dxgi == nil {
 		if err := m.ensureGDI(); err != nil {
 			return nil, err
@@ -41,6 +37,54 @@ func NewBest() (*Manager, error) {
 		log.Printf("采集源: GDI BitBlt")
 	}
 	return m, nil
+}
+
+// openDXGI 尝试使用 DXGI 采集当前目标显示器，失败时记录重试时间。
+func (m *Manager) openDXGI() {
+	c, err := newDXGI(m.target)
+	if err != nil {
+		log.Printf("DXGI 不可用，使用 GDI 采集: %v", err)
+		m.retryAt = time.Now().Add(dxgiRetryInterval)
+		return
+	}
+	m.dxgi = c
+	m.lastFrame = time.Now()
+	log.Printf("采集源: DXGI Desktop Duplication")
+}
+
+// Display 返回当前采集的显示器。
+func (m *Manager) Display() Display { return m.target }
+
+// SetDisplay 切换采集显示器：重建采集器并清空脏块依据。
+// 切换失败时保持原采集源不变，返回错误由调用方决定是否回退主显示器。
+func (m *Manager) SetDisplay(target Display) error {
+	if target.Width <= 0 || target.Height <= 0 {
+		return fmt.Errorf("显示器尺寸非法: %dx%d", target.Width, target.Height)
+	}
+	if SameRect(target, m.target) && (m.dxgi != nil || m.gdi != nil) {
+		return nil
+	}
+	old := m.target
+	m.target = target
+	if m.dxgi != nil {
+		_ = m.dxgi.Close()
+		m.dxgi = nil
+	}
+	if m.gdi != nil {
+		_ = m.gdi.Close()
+		m.gdi = nil
+	}
+	m.retryAt = time.Time{}
+	m.openDXGI()
+	if m.dxgi == nil {
+		if err := m.ensureGDI(); err != nil {
+			m.target = old
+			m.openDXGI()
+			_ = m.ensureGDI()
+			return err
+		}
+	}
+	return nil
 }
 
 // Mode 返回当前实际使用的采集方式（"dxgi" 或 "gdi"）。
@@ -89,7 +133,7 @@ func (m *Manager) Capture() (*Frame, error) {
 	} else if !m.locked && !m.retryAt.IsZero() && time.Now().After(m.retryAt) {
 		// 回退期间定期重试 DXGI：它能直接拿到合成后的桌面，旋转屏不需要软件旋转。
 		m.retryAt = time.Time{}
-		if c, err := newDXGI(); err == nil {
+		if c, err := newDXGI(m.target); err == nil {
 			m.dxgi = c
 			m.lastFrame = time.Now()
 			log.Printf("采集源恢复为 DXGI Desktop Duplication")
@@ -125,7 +169,7 @@ func (m *Manager) ensureGDI() error {
 	if m.gdi != nil {
 		return nil
 	}
-	c, err := New()
+	c, err := New(m.target)
 	if err != nil {
 		return err
 	}

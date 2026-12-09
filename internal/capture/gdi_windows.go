@@ -65,9 +65,10 @@ type Capturer struct {
 	dib      windows.Handle
 	oldDIB   windows.Handle
 
-	w, h  int
-	pix   []byte
-	frame Frame
+	target Display
+	w, h   int
+	pix    []byte
+	frame  Frame
 }
 
 // InitDPI 声明进程 DPI 感知，保证按物理像素采集
@@ -75,8 +76,8 @@ func InitDPI() {
 	_, _, _ = procSetProcessDPIAware.Call()
 }
 
-// New 创建屏幕采集器
-func New() (*Capturer, error) {
+// New 创建屏幕采集器，target 为要采集的显示器（尺寸非法时采主屏）。
+func New(target Display) (*Capturer, error) {
 	InitDPI()
 	screenDC, _, err := procGetDC.Call(0)
 	if screenDC == 0 {
@@ -87,7 +88,7 @@ func New() (*Capturer, error) {
 		_, _, _ = procReleaseDC.Call(0, screenDC)
 		return nil, fmt.Errorf("CreateCompatibleDC 失败: %v", err)
 	}
-	c := &Capturer{screenDC: windows.Handle(screenDC), memDC: windows.Handle(memDC)}
+	c := &Capturer{screenDC: windows.Handle(screenDC), memDC: windows.Handle(memDC), target: target}
 	if err := c.ensureSurface(); err != nil {
 		c.Close()
 		return nil, err
@@ -99,8 +100,11 @@ func New() (*Capturer, error) {
 // 用 DIB 段直接读写像素，避免 GetDIBits 在部分显示驱动（RDP / 虚拟显示）上
 // 返回 0 行的问题；行序为自下而上，采集后统一翻转。
 func (c *Capturer) ensureSurface() error {
-	w := int(screenMetric(smCXScreen))
-	h := int(screenMetric(smCYScreen))
+	w, h := c.target.Width, c.target.Height
+	if w <= 0 || h <= 0 {
+		w = int(screenMetric(smCXScreen))
+		h = int(screenMetric(smCYScreen))
+	}
 	if w <= 0 || h <= 0 {
 		return fmt.Errorf("获取屏幕尺寸失败: %dx%d", w, h)
 	}
@@ -140,14 +144,15 @@ func (c *Capturer) ensureSurface() error {
 	return nil
 }
 
-// Capture 采集当前主屏画面
+// Capture 采集目标显示器的画面。GetDC(NULL) 的坐标覆盖整个虚拟桌面，
+// 多显示器下用显示器矩形的左上角作为 BitBlt 源点即可取到非主屏内容。
 func (c *Capturer) Capture() (*Frame, error) {
 	if err := c.ensureSurface(); err != nil {
 		return nil, err
 	}
 	ret, _, err := procBitBlt.Call(
 		uintptr(c.memDC), 0, 0, uintptr(c.w), uintptr(c.h),
-		uintptr(c.screenDC), 0, 0, srcCopy,
+		uintptr(c.screenDC), uintptr(c.target.Left), uintptr(c.target.Top), srcCopy,
 	)
 	if ret == 0 {
 		return nil, fmt.Errorf("BitBlt 失败: %v", err)
