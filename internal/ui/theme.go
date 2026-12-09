@@ -20,20 +20,23 @@ import (
 
 // themePalette 一套界面配色（walk.Color 为 COLORREF：0x00BBGGRR）。
 type themePalette struct {
-	Dark        bool
-	Bg          walk.Color // 窗口底色
-	Surface     walk.Color // 卡片/表格底色
-	Field       walk.Color // 输入框底色
-	Border      walk.Color // 分隔线/描边
-	Text        walk.Color
-	Dim         walk.Color
-	Accent      walk.Color
-	AccentHover walk.Color
-	AccentText  walk.Color
-	Hover       walk.Color
-	Success     walk.Color // 在线/成功状态
-	VideoBg     walk.Color // 远程画面留边底色
-	Placeholder walk.Color // 无画面提示文字
+	Dark          bool
+	Bg            walk.Color // 窗口底色
+	Surface       walk.Color // 卡片/表格底色
+	Field         walk.Color // 输入框底色
+	Border        walk.Color // 分隔线/描边
+	Text          walk.Color
+	Dim           walk.Color // 次要文字
+	Disabled      walk.Color // 禁用文字与图标
+	Accent        walk.Color
+	AccentHover   walk.Color
+	AccentPressed walk.Color
+	AccentText    walk.Color
+	Hover         walk.Color // 悬停底色
+	Active        walk.Color // 按下底色
+	Success       walk.Color // 在线/成功状态
+	VideoBg       walk.Color // 远程画面留边底色
+	Placeholder   walk.Color // 无画面提示文字
 	// 悬浮工具条覆盖在画面上，保持深色以与任何窗口主题形成层次。
 	BarBg     walk.Color
 	BarBorder walk.Color
@@ -41,48 +44,67 @@ type themePalette struct {
 	BarHover  walk.Color
 }
 
+// 设计令牌：逻辑像素（100% DPI），绘制时按控件 DPI 换算。
+const (
+	fontCaption  = 11 // 辅助文字
+	fontBody     = 12 // 次要正文
+	fontEmphasis = 13 // 正文强调
+	fontTitle    = 14 // 标题
+	fontHeading  = 16 // 大标题
+
+	radiusSmall   = 4 // 标签、勾选框
+	radiusControl = 6 // 按钮、输入框、下拉框
+	radiusCard    = 8 // 卡片、品牌标
+)
+
 func lightPalette() themePalette {
 	return themePalette{
-		Bg:          walk.RGB(0xF4, 0xF5, 0xF7),
-		Surface:     walk.RGB(0xFF, 0xFF, 0xFF),
-		Field:       walk.RGB(0xFF, 0xFF, 0xFF),
-		Border:      walk.RGB(0xE3, 0xE6, 0xEA),
-		Text:        walk.RGB(0x1F, 0x23, 0x29),
-		Dim:         walk.RGB(0x6B, 0x72, 0x80),
-		Accent:      walk.RGB(0x00, 0x71, 0xFF),
-		AccentHover: walk.RGB(0x00, 0x62, 0xE0),
-		AccentText:  walk.RGB(0xFF, 0xFF, 0xFF),
-		Hover:       walk.RGB(0xEA, 0xF2, 0xFF),
-		Success:     walk.RGB(0x16, 0xA3, 0x4A),
-		VideoBg:     walk.RGB(0x0B, 0x0F, 0x16),
-		Placeholder: walk.RGB(0x9C, 0xA3, 0xAF),
-		BarBg:       walk.RGB(0x1B, 0x23, 0x32),
-		BarBorder:   walk.RGB(0x2E, 0x3A, 0x4E),
-		BarText:     walk.RGB(0xE8, 0xEE, 0xF8),
-		BarHover:    walk.RGB(0x26, 0x31, 0x43),
+		Bg:            walk.RGB(0xF5, 0xF6, 0xF8),
+		Surface:       walk.RGB(0xFF, 0xFF, 0xFF),
+		Field:         walk.RGB(0xFF, 0xFF, 0xFF),
+		Border:        walk.RGB(0xE3, 0xE6, 0xEA),
+		Text:          walk.RGB(0x1F, 0x23, 0x29),
+		Dim:           walk.RGB(0x5C, 0x63, 0x70),
+		Disabled:      walk.RGB(0xA8, 0xAE, 0xB8),
+		Accent:        walk.RGB(0x4C, 0x9A, 0xFF),
+		AccentHover:   walk.RGB(0x52, 0xA6, 0xFF),
+		AccentPressed: walk.RGB(0x46, 0x8E, 0xEB),
+		AccentText:    walk.RGB(0xFF, 0xFF, 0xFF),
+		Hover:         walk.RGB(0xF0, 0xF2, 0xF5),
+		Active:        walk.RGB(0xE8, 0xEB, 0xF0),
+		Success:       walk.RGB(0x22, 0xA0, 0x6B),
+		VideoBg:       walk.RGB(0x0B, 0x0F, 0x16),
+		Placeholder:   walk.RGB(0x9C, 0xA3, 0xAF),
+		BarBg:         walk.RGB(0x1B, 0x23, 0x32),
+		BarBorder:     walk.RGB(0x2E, 0x3A, 0x4E),
+		BarText:       walk.RGB(0xE8, 0xEE, 0xF8),
+		BarHover:      walk.RGB(0x26, 0x31, 0x43),
 	}
 }
 
 func darkPalette() themePalette {
 	return themePalette{
-		Dark:        true,
-		Bg:          walk.RGB(0x1B, 0x1D, 0x21),
-		Surface:     walk.RGB(0x24, 0x26, 0x2B),
-		Field:       walk.RGB(0x1F, 0x21, 0x26),
-		Border:      walk.RGB(0x34, 0x37, 0x3D),
-		Text:        walk.RGB(0xE6, 0xE8, 0xEB),
-		Dim:         walk.RGB(0x9C, 0xA3, 0xAF),
-		Accent:      walk.RGB(0x4C, 0x9A, 0xFF),
-		AccentHover: walk.RGB(0x6F, 0xB0, 0xFF),
-		AccentText:  walk.RGB(0xFF, 0xFF, 0xFF),
-		Hover:       walk.RGB(0x2B, 0x2F, 0x36),
-		Success:     walk.RGB(0x22, 0xC5, 0x5E),
-		VideoBg:     walk.RGB(0x0B, 0x0D, 0x10),
-		Placeholder: walk.RGB(0x7C, 0x84, 0x90),
-		BarBg:       walk.RGB(0x1A, 0x23, 0x32),
-		BarBorder:   walk.RGB(0x31, 0x40, 0x5A),
-		BarText:     walk.RGB(0xEA, 0xF1, 0xFB),
-		BarHover:    walk.RGB(0x24, 0x31, 0x46),
+		Dark:          true,
+		Bg:            walk.RGB(0x15, 0x17, 0x1A),
+		Surface:       walk.RGB(0x1E, 0x21, 0x26),
+		Field:         walk.RGB(0x19, 0x1C, 0x20),
+		Border:        walk.RGB(0x2C, 0x30, 0x36),
+		Text:          walk.RGB(0xE6, 0xE8, 0xEB),
+		Dim:           walk.RGB(0xA0, 0xA6, 0xAF),
+		Disabled:      walk.RGB(0x5C, 0x63, 0x6E),
+		Accent:        walk.RGB(0x4C, 0x9A, 0xFF),
+		AccentHover:   walk.RGB(0x52, 0xA6, 0xFF),
+		AccentPressed: walk.RGB(0x46, 0x8E, 0xEB),
+		AccentText:    walk.RGB(0xFF, 0xFF, 0xFF),
+		Hover:         walk.RGB(0x26, 0x2A, 0x30),
+		Active:        walk.RGB(0x2E, 0x33, 0x3B),
+		Success:       walk.RGB(0x22, 0xA0, 0x6B),
+		VideoBg:       walk.RGB(0x0B, 0x0D, 0x10),
+		Placeholder:   walk.RGB(0x7C, 0x84, 0x90),
+		BarBg:         walk.RGB(0x1A, 0x23, 0x32),
+		BarBorder:     walk.RGB(0x31, 0x40, 0x5A),
+		BarText:       walk.RGB(0xEA, 0xF1, 0xFB),
+		BarHover:      walk.RGB(0x24, 0x31, 0x46),
 	}
 }
 
@@ -125,7 +147,7 @@ var (
 	treeNotifyPrev  = map[win.HWND]uintptr{}
 	treeNotifyChild = map[win.HWND]win.HWND{}
 
-	treeSelBg   = walk.RGB(0x00, 0x71, 0xFF)
+	treeSelBg   = walk.RGB(0x4C, 0x9A, 0xFF)
 	treeSelText = walk.RGB(0xFF, 0xFF, 0xFF)
 )
 
@@ -486,6 +508,25 @@ func newFlatButtonStyle(parent walk.Container, text string, primary, overlay boo
 			b.onClick()
 		}
 	})
+	cw.KeyDown().Attach(func(key walk.Key) {
+		if !b.enabled || (key != walk.KeySpace && key != walk.KeyReturn) || b.pressed {
+			return
+		}
+		b.pressed = true
+		cw.Invalidate()
+	})
+	cw.KeyUp().Attach(func(key walk.Key) {
+		if key != walk.KeySpace && key != walk.KeyReturn {
+			return
+		}
+		wasPressed := b.pressed
+		b.pressed = false
+		cw.Invalidate()
+		if wasPressed && b.enabled && b.onClick != nil {
+			b.onClick()
+		}
+	})
+	installFocusRedraw(cw.Handle())
 	return b, nil
 }
 
@@ -561,13 +602,13 @@ func (b *brandWidget) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 
 	logo := 26 * dpi / 96
 	ly := (h - logo) / 2
-	view.FillRoundRect(hdc, 0, ly, logo, logo, 7*dpi/96, uint32(p.Accent), uint32(p.Accent))
+	view.FillRoundRect(hdc, 0, ly, logo, logo, radiusCard*dpi/96, uint32(p.Accent), uint32(p.Accent))
 	drawIcon(hdc, "monitor", 4*dpi/96, ly+4*dpi/96, logo-8*dpi/96, uint32(p.AccentText))
 
 	tx := logo + 8*dpi/96
 	titleH := h * 9 / 16
-	view.DrawTextLeftWeight(hdc, tx, -1, w-tx, titleH+1, 17*dpi/96, "FarDesk", uint32(p.Text), 600)
-	view.DrawTextLeft(hdc, tx, titleH-2*dpi/96, w-tx, h-titleH+2*dpi/96, 10*dpi/96, i18n.T("app.subtitle"), uint32(p.Dim))
+	view.DrawTextLeftWeight(hdc, tx, -1, w-tx, titleH+1, fontHeading*dpi/96, "FarDesk", uint32(p.Text), 600)
+	view.DrawTextLeft(hdc, tx, titleH-2*dpi/96, w-tx, h-titleH+2*dpi/96, fontCaption*dpi/96, i18n.T("app.subtitle"), uint32(p.Dim))
 	return nil
 }
 
@@ -622,7 +663,7 @@ func (s *statusPill) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 
 	textX := cx + dot/2 + 6*dpi/96
 	text := i18n.T("home.stats", "online", fmt.Sprint(s.online), "total", fmt.Sprint(s.total))
-	view.DrawTextLeft(hdc, textX, 0, w-textX-8*dpi/96, h, 12*dpi/96, text, uint32(p.Text))
+	view.DrawTextLeft(hdc, textX, 0, w-textX-8*dpi/96, h, fontBody*dpi/96, text, uint32(p.Text))
 	return nil
 }
 
@@ -708,8 +749,65 @@ func (e *emptyStateView) paint(canvas *walk.Canvas, bounds walk.Rectangle) error
 	view.FillCircle(hdc, bx+badge/2, by+badge/2, badge/2, uint32(p.Accent))
 	drawIcon(hdc, "plus", bx+badge/4, by+badge/4, badge/2, uint32(p.AccentText))
 
-	view.DrawTextCentered(hdc, 0, iy+iconSize+gap, w, textH, 13*dpi/96, e.text, uint32(p.Dim))
+	view.DrawTextCentered(hdc, 0, iy+iconSize+gap, w, textH, fontEmphasis*dpi/96, e.text, uint32(p.Dim))
 	return nil
+}
+
+var (
+	focusPrevMu sync.Mutex
+	focusPrev   = map[win.HWND]uintptr{}
+)
+
+var focusWndProcPtr = syscall.NewCallback(focusWndProc)
+
+// installFocusRedraw 让自绘控件在键盘焦点变化时重绘，用于显示焦点环。
+func installFocusRedraw(hwnd win.HWND) {
+	focusPrevMu.Lock()
+	_, ok := focusPrev[hwnd]
+	focusPrevMu.Unlock()
+	if ok {
+		return
+	}
+	prev := win.SetWindowLongPtr(hwnd, win.GWLP_WNDPROC, focusWndProcPtr)
+	focusPrevMu.Lock()
+	focusPrev[hwnd] = prev
+	focusPrevMu.Unlock()
+}
+
+func focusWndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
+	if msg == win.WM_SETFOCUS || msg == win.WM_KILLFOCUS {
+		win.InvalidateRect(hwnd, nil, false)
+	}
+	focusPrevMu.Lock()
+	prev := focusPrev[hwnd]
+	if msg == win.WM_NCDESTROY {
+		delete(focusPrev, hwnd)
+	}
+	focusPrevMu.Unlock()
+	if prev == 0 {
+		return win.DefWindowProc(hwnd, msg, wParam, lParam)
+	}
+	return win.CallWindowProc(prev, hwnd, msg, wParam, lParam)
+}
+
+// blendColor 把前景色按 alpha 叠到背景色上，得到等效的不透明颜色。
+func blendColor(fg, bg walk.Color, alpha float64) walk.Color {
+	mix := func(f, b byte) byte {
+		return byte(float64(f)*alpha + float64(b)*(1-alpha) + 0.5)
+	}
+	return walk.RGB(
+		mix(byte(fg), byte(bg)),
+		mix(byte(fg>>8), byte(bg>>8)),
+		mix(byte(fg>>16), byte(bg>>16)),
+	)
+}
+
+// drawFocusRing 在控件获得键盘焦点时绘制 2px 焦点环（鼠标点击不显示）。
+func drawFocusRing(hdc windows.Handle, hwnd win.HWND, x, y, w, h, radius int, accent, back walk.Color) {
+	if win.GetFocus() != hwnd {
+		return
+	}
+	view.StrokeRoundRect(hdc, x, y, w, h, radius, 2, uint32(blendColor(accent, back, 0.4)))
 }
 
 // trackHoverAfterMove 光标离开控件后清除悬停态（Walk 未暴露 MouseLeave 事件）。
@@ -769,24 +867,22 @@ func (b *flatButton) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 	}
 	if b.pressed {
 		if b.primary {
-			fill = p.AccentHover
+			fill = p.AccentPressed
 		} else if b.overlay {
 			fill = p.BarHover
 		} else {
-			fill = p.Surface
+			fill = p.Active
 		}
 	}
 	if !b.enabled {
-		fill, border, text = back, p.Border, p.Dim
+		fill, border, text = back, p.Border, p.Disabled
 	}
 
 	view.FillRect(hdc, 0, 0, w, h, uint32(back))
-	radius := 6 * canvas.DPI() / 96
+	radius := radiusControl * canvas.DPI() / 96
 	view.FillRoundRect(hdc, 0, 0, w, h, radius, uint32(fill), uint32(border))
-	size := 14 * canvas.DPI() / 96
-	if size < 12 {
-		size = 12
-	}
+	drawFocusRing(hdc, b.Handle(), 0, 0, w, h, radius, p.Accent, back)
+	size := fontTitle * canvas.DPI() / 96
 	textW := view.TextWidth(hdc, size, b.text)
 	iconSize := b.iconSize
 	if iconSize <= 0 {
@@ -871,11 +967,12 @@ func newFlatCheck(parent walk.Container, text string, checked bool, width int, o
 		b.toggle()
 	})
 	cw.KeyDown().Attach(func(key walk.Key) {
-		if key != walk.KeySpace || !b.enabled {
+		if (key != walk.KeySpace && key != walk.KeyReturn) || !b.enabled {
 			return
 		}
 		b.toggle()
 	})
+	installFocusRedraw(cw.Handle())
 	return b, nil
 }
 
@@ -892,7 +989,8 @@ func (b *flatCheck) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 	cb := b.ClientBoundsPixels()
 	w, h := int(cb.Width), int(cb.Height)
 	hdc := windows.Handle(canvas.HDC())
-	view.FillRect(hdc, 0, 0, w, h, uint32(effectiveBg(b.Parent(), p)))
+	back := effectiveBg(b.Parent(), p)
+	view.FillRect(hdc, 0, 0, w, h, uint32(back))
 
 	dpi := canvas.DPI()
 	box := 18 * dpi / 96
@@ -907,25 +1005,19 @@ func (b *flatCheck) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 		border = p.Accent
 	}
 	if !b.enabled {
-		fill, border = p.Field, p.Dim
+		fill, border = p.Field, p.Disabled
 	}
-	view.FillRoundRect(hdc, x, y, box, box, 4*dpi/96, uint32(fill), uint32(border))
+	view.FillRoundRect(hdc, x, y, box, box, radiusSmall*dpi/96, uint32(fill), uint32(border))
+	drawFocusRing(hdc, b.Handle(), x, y, box, box, radiusSmall*dpi/96, p.Accent, back)
 	if b.checked {
-		size := 12 * dpi / 96
-		if size < 10 {
-			size = 10
-		}
-		view.DrawTextCentered(hdc, x, y, box, box, size, "✓", uint32(p.AccentText))
+		view.DrawTextCentered(hdc, x, y, box, box, fontBody*dpi/96, "✓", uint32(p.AccentText))
 	}
 
 	text := p.Text
 	if !b.enabled {
-		text = p.Dim
+		text = p.Disabled
 	}
-	size := 14 * dpi / 96
-	if size < 12 {
-		size = 12
-	}
+	size := fontTitle * dpi / 96
 	textX := x + box + gap
 	view.DrawTextLeft(hdc, textX, 0, w-textX-2*dpi/96, h, size, b.text, uint32(text))
 	return nil
@@ -1016,6 +1108,7 @@ func newFlatSelect(parent walk.Container, items []string, selected int, onChange
 			s.step(-1)
 		}
 	})
+	installFocusRedraw(cw.Handle())
 	return s, nil
 }
 
@@ -1024,7 +1117,8 @@ func (s *flatSelect) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 	cb := s.ClientBoundsPixels()
 	w, h := int(cb.Width), int(cb.Height)
 	hdc := windows.Handle(canvas.HDC())
-	view.FillRect(hdc, 0, 0, w, h, uint32(effectiveBg(s.Parent(), p)))
+	back := effectiveBg(s.Parent(), p)
+	view.FillRect(hdc, 0, 0, w, h, uint32(back))
 
 	dpi := canvas.DPI()
 	fill, border, text := p.Field, p.Border, p.Text
@@ -1032,16 +1126,14 @@ func (s *flatSelect) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 		border = p.Accent
 	}
 	if !s.enabled {
-		text = p.Dim
+		text = p.Disabled
 	}
-	view.FillRoundRect(hdc, 0, 0, w, h, 6*dpi/96, uint32(fill), uint32(border))
+	view.FillRoundRect(hdc, 0, 0, w, h, radiusControl*dpi/96, uint32(fill), uint32(border))
+	drawFocusRing(hdc, s.Handle(), 0, 0, w, h, radiusControl*dpi/96, p.Accent, back)
 
 	pad := 10 * dpi / 96
 	arrow := 14 * dpi / 96
-	size := 13 * dpi / 96
-	if size < 12 {
-		size = 12
-	}
+	size := fontEmphasis * dpi / 96
 	view.DrawTextLeft(hdc, pad, 0, w-2*pad-arrow, h, size, s.Text(), uint32(text))
 	view.DrawTextCentered(hdc, w-pad-arrow, 0, arrow, h, size, "▾", uint32(p.Dim))
 	return nil

@@ -108,8 +108,8 @@ func TextWidth(hdc windows.Handle, size int, text string) int {
 	if text == "" {
 		return 0
 	}
-	if size < 9 {
-		size = 9
+	if size < 11 {
+		size = 11
 	}
 	font := createUIFont(size, 400)
 	if font == 0 {
@@ -134,8 +134,8 @@ func TextWidth(hdc windows.Handle, size int, text string) int {
 
 // createUIFont 创建与界面文字一致的字体，调用方负责 DeleteObject。
 func createUIFont(size, weight int) uintptr {
-	if size < 9 {
-		size = 9
+	if size < 11 {
+		size = 11
 	}
 	if weight <= 0 {
 		weight = 400
@@ -157,8 +157,8 @@ func drawText(hdc windows.Handle, x, y, w, h, size int, text string, color uint3
 	if text == "" || w <= 0 || h <= 0 {
 		return
 	}
-	if size < 9 {
-		size = 9
+	if size < 11 {
+		size = 11
 	}
 	font := createUIFont(size, weight)
 	if font == 0 {

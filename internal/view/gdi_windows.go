@@ -1,6 +1,7 @@
 //go:build windows
 
-// Package view 主控端 Win32 GDI 绘制原语（图像缩放、光标、圆角矩形、文字）。
+// Package view 主控端 Win32 绘制原语（图像缩放、光标、线条、文字）。
+// 圆角矩形与圆走 gdiplus_windows.go 的抗锯齿路径。
 package view
 
 import (
@@ -16,9 +17,7 @@ const (
 	srcCopy      = 0x00CC0020
 	dibRGBColors = 0
 
-	psSolid   = 0
-	nullBrush = 5
-	nullPen   = 8
+	psSolid = 0
 )
 
 var (
@@ -26,7 +25,6 @@ var (
 	gdi32  = windows.NewLazySystemDLL("gdi32.dll")
 
 	procFillRect          = user32.NewProc("FillRect")
-	procGetStockObject    = gdi32.NewProc("GetStockObject")
 	procSetStretchBltMode = gdi32.NewProc("SetStretchBltMode")
 	procStretchDIBits     = gdi32.NewProc("StretchDIBits")
 	procCreateSolidBrush  = gdi32.NewProc("CreateSolidBrush")
@@ -35,10 +33,8 @@ var (
 	procDeleteObject      = gdi32.NewProc("DeleteObject")
 	procPolygon           = gdi32.NewProc("Polygon")
 	procPolyline          = gdi32.NewProc("Polyline")
-	procRoundRect         = gdi32.NewProc("RoundRect")
 	procMoveToEx          = gdi32.NewProc("MoveToEx")
 	procLineTo            = gdi32.NewProc("LineTo")
-	procEllipse           = gdi32.NewProc("Ellipse")
 )
 
 // Point 客户区坐标点（供折线/图标绘制使用）。
@@ -167,36 +163,6 @@ func drawCursor(hdc windows.Handle, g geom, cx, cy int, visible bool) {
 	_, _, _ = procDeleteObject.Call(pen)
 }
 
-// FillRoundRect 用圆角矩形填充/描边（COLORREF 0x00BBGGRR）。
-func FillRoundRect(hdc windows.Handle, x, y, w, h, radius int, fill, border uint32) {
-	if w <= 0 || h <= 0 {
-		return
-	}
-	if radius < 0 {
-		radius = 0
-	}
-	brush, _, _ := procCreateSolidBrush.Call(uintptr(fill))
-	pen, _, _ := procCreatePen.Call(0, 1, uintptr(border))
-	if brush == 0 || pen == 0 {
-		if brush != 0 {
-			_, _, _ = procDeleteObject.Call(brush)
-		}
-		if pen != 0 {
-			_, _, _ = procDeleteObject.Call(pen)
-		}
-		return
-	}
-	oldBrush, _, _ := procSelectObject.Call(uintptr(hdc), brush)
-	oldPen, _, _ := procSelectObject.Call(uintptr(hdc), pen)
-	_, _, _ = procRoundRect.Call(uintptr(hdc),
-		uintptr(int32(x)), uintptr(int32(y)), uintptr(int32(x+w)), uintptr(int32(y+h)),
-		uintptr(int32(radius*2)), uintptr(int32(radius*2)))
-	_, _, _ = procSelectObject.Call(uintptr(hdc), oldBrush)
-	_, _, _ = procSelectObject.Call(uintptr(hdc), oldPen)
-	_, _, _ = procDeleteObject.Call(brush)
-	_, _, _ = procDeleteObject.Call(pen)
-}
-
 // DrawLine 用指定颜色和线宽绘制直线。
 func DrawLine(hdc windows.Handle, x1, y1, x2, y2, width int, color uint32) {
 	if width < 1 {
@@ -233,80 +199,4 @@ func DrawPolyline(hdc windows.Handle, pts []Point, width int, color uint32) {
 	_, _, _ = procPolyline.Call(uintptr(hdc), uintptr(unsafe.Pointer(&arr[0])), uintptr(len(arr)))
 	_, _, _ = procSelectObject.Call(uintptr(hdc), oldPen)
 	_, _, _ = procDeleteObject.Call(pen)
-}
-
-// FillCircle 填充实心圆。
-func FillCircle(hdc windows.Handle, cx, cy, radius int, color uint32) {
-	if radius <= 0 {
-		return
-	}
-	brush, _, _ := procCreateSolidBrush.Call(uintptr(color))
-	if brush == 0 {
-		return
-	}
-	oldBrush, _, _ := procSelectObject.Call(uintptr(hdc), brush)
-	oldPen, _, _ := procSelectObject.Call(uintptr(hdc), procNullPen())
-	_, _, _ = procEllipse.Call(uintptr(hdc),
-		uintptr(int32(cx-radius)), uintptr(int32(cy-radius)),
-		uintptr(int32(cx+radius)), uintptr(int32(cy+radius)))
-	_, _, _ = procSelectObject.Call(uintptr(hdc), oldPen)
-	_, _, _ = procSelectObject.Call(uintptr(hdc), oldBrush)
-	_, _, _ = procDeleteObject.Call(brush)
-}
-
-// StrokeCircle 绘制圆形描边。
-func StrokeCircle(hdc windows.Handle, cx, cy, radius, width int, color uint32) {
-	if radius <= 0 {
-		return
-	}
-	if width < 1 {
-		width = 1
-	}
-	pen, _, _ := procCreatePen.Call(psSolid, uintptr(width), uintptr(color))
-	if pen == 0 {
-		return
-	}
-	oldBrush, _, _ := procSelectObject.Call(uintptr(hdc), procNullBrush())
-	oldPen, _, _ := procSelectObject.Call(uintptr(hdc), pen)
-	_, _, _ = procEllipse.Call(uintptr(hdc),
-		uintptr(int32(cx-radius)), uintptr(int32(cy-radius)),
-		uintptr(int32(cx+radius)), uintptr(int32(cy+radius)))
-	_, _, _ = procSelectObject.Call(uintptr(hdc), oldPen)
-	_, _, _ = procSelectObject.Call(uintptr(hdc), oldBrush)
-	_, _, _ = procDeleteObject.Call(pen)
-}
-
-// StrokeRoundRect 绘制圆角矩形描边。
-func StrokeRoundRect(hdc windows.Handle, x, y, w, h, radius, width int, color uint32) {
-	if w <= 0 || h <= 0 {
-		return
-	}
-	if radius < 0 {
-		radius = 0
-	}
-	if width < 1 {
-		width = 1
-	}
-	pen, _, _ := procCreatePen.Call(psSolid, uintptr(width), uintptr(color))
-	if pen == 0 {
-		return
-	}
-	oldBrush, _, _ := procSelectObject.Call(uintptr(hdc), procNullBrush())
-	oldPen, _, _ := procSelectObject.Call(uintptr(hdc), pen)
-	_, _, _ = procRoundRect.Call(uintptr(hdc),
-		uintptr(int32(x)), uintptr(int32(y)), uintptr(int32(x+w)), uintptr(int32(y+h)),
-		uintptr(int32(radius*2)), uintptr(int32(radius*2)))
-	_, _, _ = procSelectObject.Call(uintptr(hdc), oldPen)
-	_, _, _ = procSelectObject.Call(uintptr(hdc), oldBrush)
-	_, _, _ = procDeleteObject.Call(pen)
-}
-
-func procNullBrush() uintptr {
-	h, _, _ := procGetStockObject.Call(nullBrush)
-	return h
-}
-
-func procNullPen() uintptr {
-	h, _, _ := procGetStockObject.Call(nullPen)
-	return h
 }
