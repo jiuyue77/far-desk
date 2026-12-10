@@ -308,6 +308,8 @@ func (t *Transfer) send(conns []proto.FrameConn) error {
 			for j := range jobs {
 				payload := encodeChunk(t.ID, j.idx, j.off, j.data)
 				f := &proto.Frame{Chan: proto.ChanFile, Type: proto.FileMsgXferChunk, Payload: payload}
+				// 先按会话限速排队再发送，避免首个分块攒出的突发流量突破合计上限。
+				t.throttle(len(j.data))
 				if err := c.WriteFrame(f); err != nil {
 					select {
 					case errCh <- err:
@@ -316,7 +318,6 @@ func (t *Transfer) send(conns []proto.FrameConn) error {
 					return
 				}
 				t.progress.Add(int64(len(j.data)))
-				t.throttle(len(j.data))
 			}
 		}(c)
 	}

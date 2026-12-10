@@ -159,6 +159,8 @@ func dialogButtons(dlg *walk.Dialog, okText, cancelText string, onOK func()) {
 	hb.SetMargins(walk.Margins{})
 	hb.SetSpacing(10)
 	row.SetLayout(hb)
+	// 底栏固定高度：窗口拉高或内容区收缩时按钮不被纵向拉伸。
+	_ = row.SetMinMaxSize(walk.Size{}, walk.Size{Height: 36})
 	_, _ = walk.NewHSpacer(row)
 	if cancelText != "" {
 		_, _ = newFlatButtonSized(row, cancelText, false, 96, 36, func() { dlg.Cancel() })
@@ -179,6 +181,7 @@ func dialogCloseRow(dlg *walk.Dialog, text string, onClose func()) *flatButton {
 	hb.SetMargins(walk.Margins{})
 	hb.SetSpacing(10)
 	row.SetLayout(hb)
+	_ = row.SetMinMaxSize(walk.Size{}, walk.Size{Height: 36})
 	_, _ = walk.NewHSpacer(row)
 	btn, _ := newFlatButtonSized(row, text, false, 96, 36, onClose)
 	bindDialogKeys(dlg, onClose, onClose)

@@ -5,13 +5,13 @@ import (
 	"time"
 )
 
-// Limiter 会话级令牌桶：同一会话的所有传输共享一个速率上限（KB/s，0 表示不限）。
-// 多路并发传输合计速率不超过设置值。
+// Limiter 会话级限速器：同一会话的所有传输共享一个速率上限（KB/s，0 表示不限）。
+// 采用「按字节预约时间片」的方式串行排队，多路并发时合计速率不超过设置值，
+// 不会出现多个调用方各自并行等待、合计速率翻倍的问题。
 type Limiter struct {
-	mu     sync.Mutex
-	rate   int
-	tokens float64
-	last   time.Time
+	mu   sync.Mutex
+	rate int
+	next time.Time // 下一个可用的发送时间点
 }
 
 // NewLimiter 创建限速器，kbps <= 0 表示不限速。
@@ -33,6 +33,7 @@ func (l *Limiter) SetRate(kbps int) {
 	}
 	l.mu.Lock()
 	l.rate = normalizeRate(kbps)
+	l.next = time.Time{}
 	l.mu.Unlock()
 }
 
@@ -46,7 +47,7 @@ func (l *Limiter) Rate() int {
 	return l.rate
 }
 
-// Wait 按令牌桶等待 n 字节的发送配额；cancel 关闭时立即返回。
+// Wait 预约 n 字节的发送时间片；cancel 关闭时立即返回。
 func (l *Limiter) Wait(n int, cancel <-chan struct{}) {
 	if l == nil || n <= 0 {
 		return
@@ -59,21 +60,16 @@ func (l *Limiter) Wait(n int, cancel <-chan struct{}) {
 	}
 	perSec := float64(rate) * 1024
 	now := time.Now()
-	if l.last.IsZero() {
-		l.last = now
+	start := l.next
+	if start.Before(now) {
+		start = now
 	}
-	l.tokens += now.Sub(l.last).Seconds() * perSec
-	if l.tokens > perSec {
-		l.tokens = perSec
-	}
-	l.last = now
-	l.tokens -= float64(n)
-	wait := time.Duration(0)
-	if l.tokens < 0 {
-		wait = time.Duration(-l.tokens / perSec * float64(time.Second))
-		l.tokens = 0
-	}
+	dur := time.Duration(float64(n) / perSec * float64(time.Second))
+	l.next = start.Add(dur)
+	// 等满自己这批字节的发送时间，短传输也不会靠首块突发突破合计上限。
+	wait := start.Sub(now) + dur
 	l.mu.Unlock()
+
 	for wait > 0 {
 		step := wait
 		if step > 100*time.Millisecond {
