@@ -93,6 +93,9 @@ type sessionView struct {
 	recDone   chan struct{}
 	recActive atomic.Bool
 	recFrame  atomic.Pointer[image.RGBA]
+
+	// privacyOn 目标机隐私屏是否开启（目标机本地屏幕已遮罩）
+	privacyOn atomic.Bool
 }
 
 // newSessionView 创建会话对象与协议会话，画面控件在 createUI 时挂到会话窗口。
@@ -206,6 +209,33 @@ func newSessionView(app *App, dev devmgr.Device) *sessionView {
 			app.ui(func() {
 				if s.isActive() {
 					app.refreshDisplaySelect(s)
+				}
+			})
+		},
+		OnPrivacyResult: func(r proto.PrivacyResult) {
+			// 成功时以目标机实际状态为准；失败时回退按钮，避免显示「已开启」的假象。
+			s.privacyOn.Store(r.OK && r.On)
+			if r.OK {
+				if r.On {
+					s.audit("privacy", "开启隐私屏")
+				} else {
+					s.audit("privacy", "关闭隐私屏")
+				}
+			} else {
+				s.audit("privacy", "隐私屏开启失败: "+r.Message)
+			}
+			app.ui(func() {
+				app.refreshSessionBar()
+				if !s.isActive() {
+					return
+				}
+				switch {
+				case !r.OK:
+					app.setStatus(i18n.T("status.privacyFail", "err", r.Message))
+				case r.On:
+					app.setStatus(i18n.T("status.privacyOn"))
+				default:
+					app.setStatus(i18n.T("status.privacyOff"))
 				}
 			})
 		},
@@ -417,7 +447,7 @@ func (s *sessionView) startConnect(user, pass string) {
 	}
 	viewerAddr := net.JoinHostPort(localIP, fmt.Sprint(app.settings.ListenPort))
 	if app.share != nil {
-		app.share.SetSession(shareKey, viewerAddr, sessPass, app.settings.Transport,
+		app.share.SetSession(s.dev.IP, shareKey, viewerAddr, sessPass, app.settings.Transport,
 			app.settings.FPS, app.settings.EffectiveQuality())
 	}
 
@@ -629,8 +659,8 @@ func (s *sessionView) showDownloadPrompt(title, message string) {
 	}
 }
 
-// manualURL 生成目标机可直接输入的下载地址。
-// 带上本次会话参数 key：多会话并行时下载到的一定是当前会话的配置。
+// manualURL 生成目标机可直接输入的短下载地址（http://IP:端口/d）。
+// 会话参数按下载方 IP 匹配，地址里不再附带随机 key，方便手工输入。
 func (s *sessionView) manualURL() string {
 	app := s.app
 	if app.share == nil {
@@ -645,12 +675,12 @@ func (s *sessionView) manualURL() string {
 	}
 	viewerAddr := net.JoinHostPort(localIP, fmt.Sprint(app.settings.ListenPort))
 	key := s.shareKeyValue()
-	app.share.SetSession(key, viewerAddr, s.sessPassword(), app.settings.Transport,
+	app.share.SetSession(s.dev.IP, key, viewerAddr, s.sessPassword(), app.settings.Transport,
 		app.settings.FPS, app.settings.EffectiveQuality())
 	if _, err := app.share.Ensure(); err != nil {
 		return ""
 	}
-	return app.share.URL(localIP, key)
+	return app.share.URL(localIP)
 }
 
 // markConnected 首次收到会话统计时标记设备已连接，并补发一次会话设置。
@@ -825,6 +855,8 @@ func (s *sessionView) onEnd(d session.Details, err error) {
 	if s.audio != nil {
 		s.audio.Close()
 	}
+	// 受控端断开时会自行撤掉隐私屏，这里同步本地状态。
+	s.privacyOn.Store(false)
 	// 会话结束删除本机剪贴板暂存文件，避免长期残留。
 	xfer.CleanupStaging(0)
 

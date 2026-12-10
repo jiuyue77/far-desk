@@ -4,6 +4,7 @@ package ui
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -134,24 +135,9 @@ var (
 	treeNotifyMu    sync.Mutex
 	treeNotifyPrev  = map[win.HWND]uintptr{}
 	treeNotifyChild = map[win.HWND]win.HWND{}
-	treeByHwnd      = map[win.HWND]*walk.TreeView{}
 
 	treeSelBg   = walk.RGB(0x4C, 0x9A, 0xFF)
 	treeSelText = walk.RGB(0xFF, 0xFF, 0xFF)
-)
-
-// 设备行右侧连接按钮：绘制在树的自绘阶段，动作与状态由 App 注入。
-const (
-	treeButtonWidth  = 72 // 逻辑像素，需容纳英文 Disconnect
-	treeButtonHeight = 22
-	treeButtonMargin = 12
-	tvgnNext         = 1
-	tvgnFirstVisible = 5
-)
-
-var (
-	treeDeviceState func(deviceID string) (connected, connecting bool)
-	treeDeviceClick func(deviceID string)
 )
 
 var treeWndProcPtr = syscall.NewCallback(treeNotifyProc)
@@ -176,7 +162,6 @@ func installTreeFullRowSelect(tv *walk.TreeView) {
 	treeNotifyMu.Lock()
 	_, ok := treeNotifyPrev[h]
 	treeNotifyChild[h] = tv.Handle()
-	treeByHwnd[tv.Handle()] = tv
 	treeNotifyMu.Unlock()
 	if ok {
 		return
@@ -209,12 +194,7 @@ func treeNotifyProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
 					cd.UItemState &^= win.CDIS_SELECTED
 					cd.ClrText = win.COLORREF(treeSelText)
 					cd.ClrTextBk = win.COLORREF(treeSelBg)
-					return win.CDRF_NEWFONT | win.CDRF_NOTIFYPOSTPAINT
-				}
-				return win.CDRF_NOTIFYPOSTPAINT
-			case win.CDDS_ITEMPOSTPAINT:
-				if tv := treeViewFor(nm.HwndFrom); tv != nil {
-					drawTreeRowButton(tv, win.HDC(cd.Hdc), cd.Rc, cd.UItemState&win.CDIS_SELECTED != 0)
+					return win.CDRF_NEWFONT
 				}
 				return win.CDRF_DODEFAULT
 			}
@@ -238,113 +218,6 @@ func setTreeSelectionColors(bg, fg walk.Color) {
 	treeSelBg, treeSelText = bg, fg
 }
 
-// treeViewFor 返回自绘树对应的 Walk 控件。
-func treeViewFor(hwnd win.HWND) *walk.TreeView {
-	treeNotifyMu.Lock()
-	tv := treeByHwnd[hwnd]
-	treeNotifyMu.Unlock()
-	return tv
-}
-
-// treeNodeAtRect 用行矩形反查树节点：Walk 没有暴露条目句柄到模型的映射，
-// 但同一行左侧的命中测试总能取到对应节点。
-func treeNodeAtRect(tv *walk.TreeView, rc win.RECT) *treeNode {
-	if tv == nil {
-		return nil
-	}
-	mid := int(rc.Top) + int(rc.Bottom-rc.Top)/2
-	n, _ := tv.ItemAt(int(rc.Left)+2, mid).(*treeNode)
-	if n == nil || n.device == nil {
-		return nil
-	}
-	return n
-}
-
-// treeRowRectAtY 按纵坐标查找可见行的矩形。
-func treeRowRectAtY(tv *walk.TreeView, y int) (win.RECT, bool) {
-	h := win.HTREEITEM(tv.SendMessage(win.TVM_GETNEXTITEM, tvgnFirstVisible, 0))
-	for h != 0 {
-		var rc win.RECT
-		// TVM_GETITEMRECT 约定：发送前把条目句柄写进 RECT.left。
-		*(*win.HTREEITEM)(unsafe.Pointer(&rc)) = h
-		if tv.SendMessage(win.TVM_GETITEMRECT, 1, uintptr(unsafe.Pointer(&rc))) != 0 {
-			if int32(y) >= rc.Top && int32(y) < rc.Bottom {
-				return rc, true
-			}
-			if int32(y) < rc.Top {
-				break
-			}
-		}
-		h = win.HTREEITEM(tv.SendMessage(win.TVM_GETNEXTITEM, tvgnNext, uintptr(h)))
-	}
-	return win.RECT{}, false
-}
-
-// treeRowButtonHit 判断鼠标是否落在设备行的连接按钮上。
-func treeRowButtonHit(tv *walk.TreeView, x, y int) *treeNode {
-	if tv == nil || treeDeviceClick == nil {
-		return nil
-	}
-	rc, ok := treeRowRectAtY(tv, y)
-	if !ok {
-		return nil
-	}
-	bounds := tv.ClientBoundsPixels()
-	w := walk.IntFrom96DPI(treeButtonWidth, tv.DPI())
-	margin := walk.IntFrom96DPI(treeButtonMargin, tv.DPI())
-	if x < bounds.Width-margin-w {
-		return nil
-	}
-	return treeNodeAtRect(tv, rc)
-}
-
-// drawTreeRowButton 在设备行右侧绘制「连接 / 连接中 / 断开连接」按钮。
-func drawTreeRowButton(tv *walk.TreeView, hdc win.HDC, rc win.RECT, selected bool) {
-	n := treeNodeAtRect(tv, rc)
-	if n == nil || treeDeviceState == nil {
-		return
-	}
-	connected, connecting := treeDeviceState(n.device.ID)
-	p := activePalette
-	var client win.RECT
-	win.GetClientRect(tv.Handle(), &client)
-	dpi := tv.DPI()
-	w := walk.IntFrom96DPI(treeButtonWidth, dpi)
-	h := walk.IntFrom96DPI(treeButtonHeight, dpi)
-	margin := walk.IntFrom96DPI(treeButtonMargin, dpi)
-	x := int(client.Right) - margin - w
-	y := int(rc.Top) + (int(rc.Bottom-rc.Top)-h)/2
-	if x <= int(rc.Left) {
-		return
-	}
-	label := i18n.T("tree.connect")
-	fill, border, fg := p.Field, p.Border, p.Text
-	switch {
-	case connected:
-		label = i18n.T("tree.disconnect")
-		fill, border, fg = p.Accent, p.AccentHover, p.AccentText
-	case connecting:
-		label = i18n.T("tree.connecting")
-		fill, border, fg = p.Surface, p.Border, p.Dim
-	}
-	bg := p.Surface
-	if selected {
-		bg = treeSelBg
-		border = p.AccentText
-		if !connected {
-			fill = p.AccentPressed
-			fg = p.AccentText
-		}
-	}
-	// 先盖住按钮区域可能延伸过来的行文字，再画按钮本体。
-	view.FillRect(windows.Handle(hdc), x-walk.IntFrom96DPI(4, dpi), int(rc.Top),
-		int(rc.Right)-x+walk.IntFrom96DPI(4, dpi), int(rc.Bottom-rc.Top), uint32(bg))
-	view.FillRoundRect(windows.Handle(hdc), x, y, w, h,
-		walk.IntFrom96DPI(4, dpi), uint32(fill), uint32(border))
-	view.DrawTextCentered(windows.Handle(hdc), x, y, w, h,
-		walk.IntFrom96DPI(12, dpi), label, uint32(fg))
-}
-
 // setCueBanner 设置输入框占位文字；与 Walk 默认实现不同，获得焦点时也保持显示。
 func setCueBanner(le *walk.LineEdit, text string) {
 	p, err := syscall.UTF16PtrFromString(text)
@@ -352,6 +225,114 @@ func setCueBanner(le *walk.LineEdit, text string) {
 		return
 	}
 	le.SendMessage(win.EM_SETCUEBANNER, 1, uintptr(unsafe.Pointer(p)))
+}
+
+var (
+	procGetMenu          = windows.NewLazySystemDLL("user32.dll").NewProc("GetMenu")
+	procGetMenuItemRect  = windows.NewLazySystemDLL("user32.dll").NewProc("GetMenuItemRect")
+	procGetMenuStringW   = windows.NewLazySystemDLL("user32.dll").NewProc("GetMenuStringW")
+	procGetWindowDC      = windows.NewLazySystemDLL("user32.dll").NewProc("GetWindowDC")
+	procFillRect         = windows.NewLazySystemDLL("user32.dll").NewProc("FillRect")
+	procCreateSolidBrush = windows.NewLazySystemDLL("gdi32.dll").NewProc("CreateSolidBrush")
+
+	menuBarPrevProc  uintptr
+	menuBarInstalled win.HWND
+	menuBarWndProc   = syscall.NewCallback(darkMenuBarWndProc)
+)
+
+// installDarkMenuBar 接管主窗口过程，在系统绘制非客户区之后补画菜单栏。
+// 系统在深色模式下只把下拉菜单变深，菜单栏仍按浅色绘制，深色界面上会留一条白边。
+func installDarkMenuBar(hwnd win.HWND) {
+	if hwnd == 0 || menuBarInstalled == hwnd || procGetMenu.Find() != nil {
+		return
+	}
+	prev := win.SetWindowLongPtr(hwnd, win.GWLP_WNDPROC, menuBarWndProc)
+	if prev == 0 {
+		return
+	}
+	menuBarPrevProc = prev
+	menuBarInstalled = hwnd
+}
+
+// darkMenuBarWndProc 先交给原窗口过程，再覆盖绘制菜单栏条带与文字。
+func darkMenuBarWndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
+	if menuBarPrevProc == 0 {
+		return win.DefWindowProc(hwnd, msg, wParam, lParam)
+	}
+	ret := win.CallWindowProc(menuBarPrevProc, hwnd, msg, wParam, lParam)
+	if msg == win.WM_NCPAINT {
+		paintDarkMenuBar(hwnd)
+	}
+	return ret
+}
+
+// paintDarkMenuBar 用主题色填充菜单栏并重绘各项文字。
+func paintDarkMenuBar(hwnd win.HWND) {
+	p := activePalette
+	if !p.Dark || procGetMenuItemRect.Find() != nil || procGetWindowDC.Find() != nil {
+		return
+	}
+	hMenu, _, _ := procGetMenu.Call(uintptr(hwnd))
+	if hMenu == 0 {
+		return
+	}
+	count := int(win.GetMenuItemCount(win.HMENU(hMenu)))
+	if count <= 0 {
+		return
+	}
+	var item, wr, cr win.RECT
+	if ok, _, _ := procGetMenuItemRect.Call(uintptr(hwnd), hMenu, 0, uintptr(unsafe.Pointer(&item))); ok == 0 {
+		return
+	}
+	win.GetWindowRect(hwnd, &wr)
+	win.GetClientRect(hwnd, &cr)
+	barH := int(item.Bottom - item.Top)
+	if barH <= 0 || cr.Right <= 0 {
+		return
+	}
+	pt := win.POINT{}
+	win.ClientToScreen(hwnd, &pt)
+	barBottom := int(pt.Y) - int(wr.Top)
+	barTop := barBottom - barH
+	barLeft := int(pt.X) - int(wr.Left)
+	if barTop < 0 {
+		return
+	}
+	hdcRaw, _, _ := procGetWindowDC.Call(uintptr(hwnd))
+	if hdcRaw == 0 {
+		return
+	}
+	hdc := win.HDC(hdcRaw)
+	defer win.ReleaseDC(hwnd, hdc)
+
+	if procCreateSolidBrush.Find() == nil && procFillRect.Find() == nil {
+		if brush, _, _ := procCreateSolidBrush.Call(uintptr(p.Bg)); brush != 0 {
+			rc := win.RECT{
+				Left: int32(barLeft), Top: int32(barTop),
+				Right: int32(barLeft) + cr.Right, Bottom: int32(barBottom),
+			}
+			_, _, _ = procFillRect.Call(uintptr(hdc), uintptr(unsafe.Pointer(&rc)), brush)
+			win.DeleteObject(win.HGDIOBJ(brush))
+		}
+	}
+	fontSize := barH * 11 / 20
+	if fontSize < 10 {
+		fontSize = 10
+	}
+	var buf [128]uint16
+	for i := 0; i < count; i++ {
+		var rc win.RECT
+		if ok, _, _ := procGetMenuItemRect.Call(uintptr(hwnd), hMenu, uintptr(i), uintptr(unsafe.Pointer(&rc))); ok == 0 {
+			continue
+		}
+		n, _, _ := procGetMenuStringW.Call(hMenu, uintptr(i), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), win.MF_BYPOSITION)
+		if n == 0 {
+			continue
+		}
+		label := strings.ReplaceAll(syscall.UTF16ToString(buf[:n]), "&", "")
+		view.DrawTextCentered(windows.Handle(hdcRaw), int(rc.Left)-int(wr.Left), int(rc.Top)-int(wr.Top),
+			int(rc.Right-rc.Left), int(rc.Bottom-rc.Top), fontSize, label, uint32(p.Text))
+	}
 }
 
 // themeBrush 为指定颜色创建实心画刷。
@@ -379,6 +360,7 @@ func (a *App) applyTheme(mode string) {
 		themeAll(a.sessWin, p)
 	}
 	if a.mw != nil {
+		installDarkMenuBar(a.mw.Handle())
 		win.DrawMenuBar(a.mw.Handle())
 	}
 	if a.sessWin != nil {

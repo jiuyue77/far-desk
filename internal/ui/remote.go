@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/lxn/walk"
+	"github.com/lxn/win"
 	"golang.org/x/sys/windows"
 
 	"fardesk/internal/view"
@@ -108,12 +109,25 @@ func (rv *remoteView) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 	}
 	g := view.FitGeom(int(cb.Width), int(cb.Height), img.Rect.Dx(), img.Rect.Dy())
 	g.DrawImage(hdc, img)
-	g.DrawCursor(hdc, cx, cy, vis)
+	// 系统箭头落在视频上时就是指针本身；再叠加绘制的远程光标会因帧率低于
+	// 系统光标刷新率而在移动时出现「两个鼠标」的拖影，此时只保留系统箭头。
+	if !rv.localPointerOnVideo() {
+		g.DrawCursor(hdc, cx, cy, vis)
+	}
 
 	rv.mu.Lock()
 	rv.geom = g
 	rv.mu.Unlock()
 	return nil
+}
+
+// localPointerOnVideo 判断系统鼠标指针当前是否落在视频控件上。
+func (rv *remoteView) localPointerOnVideo() bool {
+	var pt win.POINT
+	if !win.GetCursorPos(&pt) {
+		return false
+	}
+	return win.WindowFromPoint(pt) == rv.Handle()
 }
 
 // setImage 更新待绘制帧（会话协程调用，线程安全）。

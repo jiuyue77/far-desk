@@ -29,6 +29,11 @@ func SupportResident(agentVersion string) bool {
 	return versionAtLeast(agentVersion, 0, 9, 2)
 }
 
+// SupportPrivacy 判断 agent 版本是否支持目标机隐私屏。
+func SupportPrivacy(agentVersion string) bool {
+	return versionAtLeast(agentVersion, 0, 9, 10)
+}
+
 // versionAtLeast 判断 agent 版本是否不低于指定版本，缺失的段按 0 处理。
 func versionAtLeast(agentVersion string, major, minor, patch int) bool {
 	parts := strings.SplitN(strings.TrimSpace(agentVersion), ".", 3)

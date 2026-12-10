@@ -30,6 +30,8 @@ var (
 	preferredModeOnce sync.Once
 	preferredModeProc uintptr
 	flushMenuProc     uintptr
+	// 序号 133：AllowDarkModeForWindow，窗口的菜单栏/非客户区跟随深色。
+	allowDarkProc uintptr
 
 	themeMu   sync.Mutex
 	themeDark bool
@@ -58,6 +60,7 @@ func SetAppDarkMode(dark bool) {
 	preferredModeOnce.Do(func() {
 		preferredModeProc = ordinalProc("uxtheme.dll", 135)
 		flushMenuProc = ordinalProc("uxtheme.dll", 136)
+		allowDarkProc = ordinalProc("uxtheme.dll", 133)
 	})
 	if preferredModeProc != 0 {
 		mode := uintptr(appModeForceLight)
@@ -112,6 +115,14 @@ func themeChild(hwnd windows.HWND, _ uintptr) uintptr {
 func setTheme(hwnd uintptr, dark bool) {
 	if hwnd == 0 || procSetWindowTheme.Find() != nil {
 		return
+	}
+	// 菜单栏由窗口非客户区绘制，不调用该接口时即使进程强制深色也仍是浅色。
+	if allowDarkProc != 0 {
+		v := uintptr(0)
+		if dark {
+			v = 1
+		}
+		_, _, _ = syscall.Syscall(allowDarkProc, 2, hwnd, v, 0)
 	}
 	name := "Explorer"
 	if dark {

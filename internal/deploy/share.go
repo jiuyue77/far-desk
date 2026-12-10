@@ -23,11 +23,13 @@ import (
 // 带本次会话参数的 FarDesk.exe（与主控端同一个 exe，双击即自动连接），
 // 无需任何命令行操作。
 type Share struct {
-	mu      sync.Mutex
-	srv     *http.Server
-	ln      net.Listener
-	port    int
-	cfgs    map[string]agentcfg.Config
+	mu   sync.Mutex
+	srv  *http.Server
+	ln   net.Listener
+	port int
+	cfgs map[string]agentcfg.Config
+	// byIP 按目标机 IP 记住下载参数：目标机用短地址 /d 下载时靠来源 IP 匹配会话。
+	byIP    map[string]agentcfg.Config
 	last    agentcfg.Config
 	hasLast bool
 	amd64   []byte
@@ -37,8 +39,9 @@ type Share struct {
 // NewShare 创建下载服务（首次 Ensure 时才真正监听端口）。
 func NewShare() *Share { return &Share{cfgs: make(map[string]agentcfg.Config)} }
 
-// SetSession 设置某个会话的下载参数；key 用于区分并行会话，URL 通过 ?s=key 选择。
-func (s *Share) SetSession(key, server, password, mode string, fps, quality int) {
+// SetSession 设置某个会话的下载参数。
+// targetIP 用于按下载方 IP 匹配会话，key 保留给下载页的显式链接（?s=key）。
+func (s *Share) SetSession(targetIP, key, server, password, mode string, fps, quality int) {
 	if mode != "udp" && mode != "quic" && mode != "auto" {
 		mode = "tcp"
 	}
@@ -47,7 +50,13 @@ func (s *Share) SetSession(key, server, password, mode string, fps, quality int)
 	if s.cfgs == nil {
 		s.cfgs = make(map[string]agentcfg.Config)
 	}
+	if s.byIP == nil {
+		s.byIP = make(map[string]agentcfg.Config)
+	}
 	s.cfgs[key] = cfg
+	if targetIP != "" {
+		s.byIP[targetIP] = cfg
+	}
 	s.last = cfg
 	s.hasLast = true
 	s.mu.Unlock()
@@ -87,16 +96,13 @@ func (s *Share) Ensure() (int, error) {
 	return s.port, nil
 }
 
-// URL 返回目标机可访问的下载地址；key 为空时使用最近一次会话参数。
-func (s *Share) URL(ip, key string) string {
+// URL 返回目标机可访问的短下载地址：/d 直接下发带本次会话参数的 64 位程序。
+// 会话参数由下载请求的来源 IP 匹配，短地址无需携带随机 key，方便手工输入。
+func (s *Share) URL(ip string) string {
 	s.mu.Lock()
 	port := s.port
 	s.mu.Unlock()
-	link := fmt.Sprintf("http://%s:%d/FarDesk.exe", ip, port)
-	if key != "" {
-		link += "?s=" + url.QueryEscape(key)
-	}
-	return link
+	return fmt.Sprintf("http://%s:%d/d", ip, port)
 }
 
 // Close 停止下载服务。
@@ -139,9 +145,9 @@ func (s *Share) loadAgentsLocked() {
 
 func (s *Share) serve(w http.ResponseWriter, r *http.Request) {
 	switch strings.ToLower(r.URL.Path) {
-	case "/fardesk.exe", "/agent.exe", "/fardesk-agent-amd64.exe":
+	case "/fardesk.exe", "/agent.exe", "/fardesk-agent-amd64.exe", "/d":
 		s.serveAgent(w, r, false)
-	case "/fardesk-x86.exe", "/agent32.exe", "/fardesk-agent-386.exe":
+	case "/fardesk-x86.exe", "/agent32.exe", "/fardesk-agent-386.exe", "/d32":
 		s.serveAgent(w, r, true)
 	case "/", "/index.html":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -161,6 +167,11 @@ func (s *Share) serveAgent(w http.ResponseWriter, r *http.Request, is386 bool) {
 		name = "FarDesk-x86.exe"
 	}
 	cfg, ok := s.cfgs[key]
+	if !ok {
+		// 短地址不带 key：按下载方 IP 找对应会话，多会话并行也能下到正确配置。
+		host, _, _ := net.SplitHostPort(r.RemoteAddr)
+		cfg, ok = s.byIP[host]
+	}
 	if !ok {
 		cfg, ok = s.last, s.hasLast
 	}

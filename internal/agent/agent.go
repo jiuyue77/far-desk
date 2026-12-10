@@ -35,7 +35,7 @@ import (
 	"fardesk/internal/xfer"
 )
 
-const agentVersion = "0.9.9"
+const agentVersion = "0.9.11"
 
 // 当前推流画面尺寸（可能已按主控端要求缩放），输入与光标坐标都以此为基准。
 var (
@@ -426,6 +426,8 @@ func run() {
 	}
 	// 会话结束（进程退出）时删除本机剪贴板暂存文件。
 	defer xfer.CleanupStaging(0)
+	// 会话结束（进程退出/连接断开）时务必关闭隐私屏，避免黑窗残留在目标机。
+	defer SetPrivacyScreen(false)
 
 	// 文件传输旁路连接同样由 agent 反向拨号到主控端数据端口
 	dataAddr := ""
@@ -875,6 +877,16 @@ func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher,
 					default:
 					}
 				}
+				// 收回控制权限时同步撤掉隐私屏，避免目标机停在黑屏无法恢复。
+				if !allowed(proto.PermControl) && PrivacyScreenActive() {
+					go func() {
+						SetPrivacyScreen(false)
+						payload, _ := json.Marshal(proto.PrivacyResult{On: false, OK: true})
+						_ = conn.WriteFrame(&proto.Frame{
+							Chan: proto.ChanCtrl, Type: proto.CtrlPrivacyResult, Payload: payload,
+						})
+					}()
+				}
 			}
 		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlSetRate:
 			if len(f.Payload) >= 4 {
@@ -889,6 +901,25 @@ func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher,
 				case displayCh <- int(f.Payload[0]):
 				default:
 				}
+			}
+		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlSetPrivacy:
+			if len(f.Payload) >= 1 {
+				on := f.Payload[0] != 0
+				// 创建窗口与消息循环耗时不可控，放到独立协程避免阻塞心跳。
+				go func() {
+					ok, msg := false, ""
+					if on && !allowed(proto.PermControl) {
+						msg = "会话权限不足"
+					} else {
+						ok, msg = SetPrivacyScreen(on)
+					}
+					payload, _ := json.Marshal(proto.PrivacyResult{On: on, OK: ok, Message: msg})
+					if err := conn.WriteFrame(&proto.Frame{
+						Chan: proto.ChanCtrl, Type: proto.CtrlPrivacyResult, Payload: payload,
+					}); err != nil {
+						log.Printf("发送隐私屏结果失败: %v", err)
+					}
+				}()
 			}
 		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlSysPrep:
 			// 设置项较多且要执行命令，放到独立协程，避免阻塞输入/心跳。

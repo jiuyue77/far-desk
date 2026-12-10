@@ -339,18 +339,46 @@ func showLocalDialog(owner walk.Form, st agent.UnattendedStatus) (enabled bool, 
 	keyBox.SetMargins(walk.Margins{})
 	keyBox.SetSpacing(8)
 	keyRow.SetLayout(keyBox)
+
+	// 配对密码改用「随机生成 / 自定义」下拉：随机模式输入框只读并自动生成，
+	// 自定义模式才允许手工输入，避免误改输入框导致已配对的主控端连不上。
+	modeSel, _ := newFlatSelect(keyRow,
+		[]string{i18n.T("local.pairKey.random"), i18n.T("local.pairKey.custom")}, 0, nil)
+	_ = modeSel.SetMinMaxSize(walk.Size{Width: 128, Height: 30}, walk.Size{Width: 128, Height: 30})
 	keyEdit, _ := newFieldEdit(keyRow)
+	if frame, ok := keyEdit.Parent().(walk.Widget); ok {
+		_ = keyBox.SetStretchFactor(frame, 1)
+	}
+	_ = keyEdit.SetToolTipText(i18n.T("local.pairKey.tip"))
+	regenBtn, _ := newFlatButtonSized(keyRow, i18n.T("local.pairKey.regen"), false, 34, 30, func() {
+		keyEdit.SetText(agent.NewPairKey())
+	})
+	modeIdx := 1
 	keyText := st.PairKey
 	if keyText == "" {
+		modeIdx = 0
 		keyText = agent.NewPairKey()
 	}
+	modeSel.SetCurrentIndex(modeIdx)
 	keyEdit.SetText(keyText)
-	_ = keyEdit.SetToolTipText(i18n.T("local.pairKey.tip"))
-	if btn, err := newFlatButtonSized(keyRow, i18n.T("local.random"), false, 92, 30, func() {
-		keyEdit.SetText(agent.NewPairKey())
-	}); err == nil {
-		_ = btn
+	applyKeyMode := func(regenerate bool) {
+		if modeSel.CurrentIndex() == 0 {
+			if regenerate {
+				keyEdit.SetText(agent.NewPairKey())
+			}
+			_ = keyEdit.SetReadOnly(true)
+			if regenBtn != nil {
+				regenBtn.SetActive(true)
+			}
+			return
+		}
+		_ = keyEdit.SetReadOnly(false)
+		if regenBtn != nil {
+			regenBtn.SetActive(false)
+		}
 	}
+	modeSel.SetOnChange(func(int) { applyKeyMode(true) })
+	applyKeyMode(false)
 
 	portEdit, _ := newFieldEdit(fieldStack(card, i18n.T("local.port")))
 	p := st.Port

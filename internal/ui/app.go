@@ -42,7 +42,7 @@ import (
 )
 
 // Version 主控端版本
-const Version = "0.9.9"
+const Version = "0.9.11"
 
 // tbButton 按钮条中的按钮与其对应菜单动作。
 type tbButton struct {
@@ -123,6 +123,7 @@ type App struct {
 	btnQualityUp         *flatButton
 	btnCombo             *flatButton
 	btnAudio             *flatButton
+	btnPrivacy           *flatButton
 	displaySel           *flatSelect
 	btnFullscreen        *flatButton
 	btnSessionSettings   *flatButton
@@ -404,9 +405,6 @@ func (a *App) buildWindow() error {
 	}
 	a.treeView = tv
 	a.tree = newDeviceTree()
-	// 行内连接按钮：状态查询与点击动作由 App 提供。
-	treeDeviceState = a.deviceConnectionState
-	treeDeviceClick = a.toggleDeviceConnect
 	if err := tv.SetModel(a.tree); err != nil {
 		return err
 	}
@@ -620,6 +618,11 @@ func (a *App) buildSessionWindow() error {
 	if a.btnAudio, err = newOverlayButtonSized(sessBar, audioLabel, 92, 32, a.toggleAudio); err != nil {
 		return err
 	}
+	if a.btnPrivacy, err = newOverlayButtonSized(sessBar, i18n.T("session.privacy.off"),
+		92, 32, a.togglePrivacy); err != nil {
+		return err
+	}
+	_ = a.btnPrivacy.SetToolTipText(i18n.T("session.privacy.tip"))
 	// 传输/显示控制与会话操作分隔。
 	if _, err = newBarDivider(sessBar); err != nil {
 		return err
@@ -1437,14 +1440,6 @@ func (a *App) buildTreeMenu() {
 	a.treeView.SetContextMenu(menu)
 
 	a.treeView.MouseDown().Attach(func(x, y int, button walk.MouseButton) {
-		if button == walk.LeftButton {
-			// 设备行右侧是「连接/断开连接」按钮，点击后不再走默认的选中逻辑。
-			if n := treeRowButtonHit(a.treeView, x, y); n != nil {
-				_ = a.treeView.SetCurrentItem(n)
-				a.toggleDeviceConnect(n.device.ID)
-			}
-			return
-		}
 		if button != walk.RightButton {
 			return
 		}
@@ -1492,6 +1487,9 @@ func (a *App) retranslate() {
 	}
 	if a.btnSessionFiles != nil {
 		a.btnSessionFiles.SetText(i18n.T("session.files"))
+	}
+	if a.btnPrivacy != nil {
+		_ = a.btnPrivacy.SetToolTipText(i18n.T("session.privacy.tip"))
 	}
 	if a.btnCancelXfer != nil {
 		a.btnCancelXfer.SetText(i18n.T("session.cancelXfer"))
@@ -2221,6 +2219,27 @@ func (a *App) toggleAudio() {
 	a.refreshSessionBar()
 }
 
+// togglePrivacy 开关目标机隐私屏：受控端本地屏幕显示遮罩，
+// 主控端画面不受影响（遮罩窗已从屏幕捕获中排除）。
+func (a *App) togglePrivacy() {
+	s := a.activeSession()
+	if s == nil || !s.viewer.IsActive() {
+		return
+	}
+	if !s.hasPerm(proto.PermControl) {
+		a.setStatus(i18n.T("status.noPermission"))
+		return
+	}
+	if !proto.SupportPrivacy(s.detailsSnapshot().Agent) {
+		a.setStatus(i18n.T("status.privacyUnsupported"))
+		return
+	}
+	// 先按用户意图切换按钮，目标机执行失败时由结果回调回退。
+	s.privacyOn.Store(!s.privacyOn.Load())
+	s.viewer.SetRemotePrivacy(s.privacyOn.Load())
+	a.refreshSessionBar()
+}
+
 // refreshSessionBar 刷新会话工具条文字与可用状态。
 func (a *App) refreshSessionBar() {
 	if a.btnQualityDown == nil {
@@ -2236,6 +2255,15 @@ func (a *App) refreshSessionBar() {
 		a.btnAudio.SetText(i18n.T("session.audio.off"))
 	}
 	a.btnAudio.SetActive(active && s != nil && s.hasPerm(proto.PermAudio))
+	if a.btnPrivacy != nil {
+		if s != nil && s.privacyOn.Load() {
+			a.btnPrivacy.SetText(i18n.T("session.privacy.on"))
+		} else {
+			a.btnPrivacy.SetText(i18n.T("session.privacy.off"))
+		}
+		a.btnPrivacy.SetActive(active && s != nil && s.hasPerm(proto.PermControl) &&
+			proto.SupportPrivacy(s.detailsSnapshot().Agent))
+	}
 	a.btnSessionSettings.SetActive(active)
 	a.btnSessionFiles.SetActive(active && s != nil && s.hasPerm(proto.PermFiles))
 	a.btnSessionDisconnect.SetActive(active)
@@ -2441,40 +2469,6 @@ func (a *App) connectDevice(target devmgr.Device) {
 	}
 	sv := a.addSession(target)
 	sv.startConnect(user, pass)
-}
-
-// deviceConnectionState 返回设备当前会话状态，供设备树行内按钮绘制。
-func (a *App) deviceConnectionState(id string) (connected, connecting bool) {
-	s := a.sessionOfDevice(id)
-	if s == nil {
-		return false, false
-	}
-	s.connMu.Lock()
-	defer s.connMu.Unlock()
-	return s.viewer.IsActive(), s.connecting
-}
-
-// toggleDeviceConnect 设备树行内按钮：已有会话则断开，否则发起连接。
-func (a *App) toggleDeviceConnect(id string) {
-	if s := a.sessionOfDevice(id); s != nil {
-		s.connMu.Lock()
-		connecting := s.connecting
-		s.connMu.Unlock()
-		// 连接中不响应，避免重复点击取消或叠加推送。
-		if connecting {
-			return
-		}
-		s.close()
-		return
-	}
-	dev := a.deviceByID(id)
-	if dev == nil {
-		return
-	}
-	if n := a.tree.devices[id]; n != nil {
-		_ = a.treeView.SetCurrentItem(n)
-	}
-	a.connectDevice(*dev)
 }
 
 // deviceByID 按 ID 从设备库快照中取设备。

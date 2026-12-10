@@ -76,6 +76,8 @@ type Viewer struct {
 	OnAudioFormat func(rate, channels, bits int)
 	// OnAudioPCM 收到一段远端 PCM16 数据
 	OnAudioPCM func(pcm []byte)
+	// OnPrivacyResult 收到受控端隐私屏开关结果
+	OnPrivacyResult func(proto.PrivacyResult)
 
 	// Inbox 待发送的输入/剪贴板帧；由调用方初始化。无会话时写入会被丢弃。
 	Inbox chan *proto.Frame
@@ -211,6 +213,11 @@ func (v *Viewer) readLoop(c proto.FrameConn, st *connStats) error {
 				var d proto.Displays
 				if json.Unmarshal(f.Payload, &d) == nil && v.OnDisplays != nil {
 					v.OnDisplays(d)
+				}
+			case proto.CtrlPrivacyResult:
+				var r proto.PrivacyResult
+				if json.Unmarshal(f.Payload, &r) == nil && v.OnPrivacyResult != nil {
+					v.OnPrivacyResult(r)
 				}
 			}
 		case proto.ChanVideo:
@@ -388,6 +395,18 @@ func (v *Viewer) SetRemoteAudio(on bool) {
 		b = 1
 	}
 	v.sendCtrl(proto.CtrlSetAudio, []byte{b})
+}
+
+// SetRemotePrivacy 请求受控端开启/关闭隐私屏（目标机本地屏幕遮罩）。
+func (v *Viewer) SetRemotePrivacy(on bool) {
+	if !v.active.Load() {
+		return
+	}
+	b := byte(0)
+	if on {
+		b = 1
+	}
+	v.sendCtrl(proto.CtrlSetPrivacy, []byte{b})
 }
 
 // SetRemoteResolution 请求受控端按目标分辨率等比缩放推流，0,0 表示恢复原始分辨率。
