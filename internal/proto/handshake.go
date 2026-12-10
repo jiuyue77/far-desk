@@ -24,6 +24,11 @@ func SupportMultiDisplay(agentVersion string) bool {
 	return versionAtLeast(agentVersion, 0, 9, 1)
 }
 
+// SupportResident 判断 agent 版本是否支持常驻模式标记（HELLO.resident）与固定配对密码。
+func SupportResident(agentVersion string) bool {
+	return versionAtLeast(agentVersion, 0, 9, 2)
+}
+
 // versionAtLeast 判断 agent 版本是否不低于指定版本，缺失的段按 0 处理。
 func versionAtLeast(agentVersion string, major, minor, patch int) bool {
 	parts := strings.SplitN(strings.TrimSpace(agentVersion), ".", 3)

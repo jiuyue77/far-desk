@@ -41,7 +41,7 @@ import (
 )
 
 // Version 主控端版本
-const Version = "0.9.2"
+const Version = "0.9.3"
 
 // tbButton 按钮条中的按钮与其对应菜单动作。
 type tbButton struct {
@@ -1619,8 +1619,15 @@ func (a *App) acceptConn(c proto.FrameConn) {
 	}
 	if err := proto.ServerHandshake(c, password, cfg); err != nil {
 		a.auth.fail(ip)
+		detail := err.Error()
+		// 0.9.2 之前的 agent 没有 resident 标记，常驻模式只会用固定密码回连，
+		// 这里给出明确升级提示，避免用户误判为密码错误。
+		if !hello.Resident && !proto.SupportResident(hello.Agent) {
+			detail += "（agent 版本 " + hello.Agent + " 过旧，常驻模式需 0.9.2+）"
+			a.notifyAgentTooOld(sv, hello.Agent)
+		}
 		_ = audit.Append(audit.Event{
-			Type: "authFail", IP: ip, Hostname: hello.Hostname, Detail: err.Error(),
+			Type: "authFail", IP: ip, Hostname: hello.Hostname, Detail: detail,
 		})
 		log.Printf("握手失败（%s）: %v", c.RemoteAddr(), err)
 		_ = c.Close()
@@ -1637,6 +1644,15 @@ func (a *App) acceptConn(c proto.FrameConn) {
 			log.Printf("会话结束（%s）: %v", sv.name(), err)
 		}
 	}()
+}
+
+// notifyAgentTooOld 在会话信息栏提示旧版 agent 无法完成常驻模式认证。
+func (a *App) notifyAgentTooOld(sv *sessionView, ver string) {
+	a.ui(func() {
+		if a.activeSession() == sv {
+			a.setStatus(i18n.T("status.agentTooOld", "ver", ver))
+		}
+	})
 }
 
 // hasSession 会话是否仍在标签列表中（握手期间用户可能已关闭标签）。

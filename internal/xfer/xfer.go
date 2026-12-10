@@ -70,10 +70,7 @@ type Transfer struct {
 	connsMu    sync.Mutex
 	conns      []proto.FrameConn
 
-	rateKBps   atomic.Int64
-	rateMu     sync.Mutex
-	rateTokens float64
-	rateLast   time.Time
+	limiter *Limiter
 }
 
 // NewToken 生成随机传输令牌
@@ -108,6 +105,7 @@ func NewWithChan(id uint32, token string, role Role, files []proto.XferFile, str
 		starts:     make([]int64, len(files)),
 		startsDone: make(chan struct{}),
 		cancelCh:   make(chan struct{}),
+		limiter:    NewLimiter(0),
 	}
 	for _, f := range files {
 		t.total += f.Size
@@ -185,50 +183,25 @@ func (t *Transfer) Attach(c proto.FrameConn) {
 // Done 传输结束信号
 func (t *Transfer) Done() <-chan struct{} { return t.done }
 
-// SetRateLimit 设置发送方向限速（KB/s），0 表示不限速；传输过程中可随时调整。
+// SetRateLimit 设置本次传输的限速（KB/s），0 表示不限速；未共享限速器时使用独立令牌桶。
 func (t *Transfer) SetRateLimit(kbps int) {
-	if kbps < 0 {
-		kbps = 0
-	}
-	t.rateKBps.Store(int64(kbps))
-}
-
-// throttle 按令牌桶限制多路并发发送的合计速率；取消时能及时退出等待。
-func (t *Transfer) throttle(n int) {
-	rate := t.rateKBps.Load()
-	if rate <= 0 || n <= 0 {
+	if t.limiter == nil {
+		t.limiter = NewLimiter(kbps)
 		return
 	}
-	perSec := float64(rate) * 1024
-	t.rateMu.Lock()
-	now := time.Now()
-	if t.rateLast.IsZero() {
-		t.rateLast = now
+	t.limiter.SetRate(kbps)
+}
+
+// SetLimiter 使用会话级共享限速器：多路并发传输合计不超过同一速率。
+func (t *Transfer) SetLimiter(l *Limiter) {
+	if l != nil {
+		t.limiter = l
 	}
-	t.rateTokens += now.Sub(t.rateLast).Seconds() * perSec
-	if t.rateTokens > perSec {
-		t.rateTokens = perSec
-	}
-	t.rateLast = now
-	t.rateTokens -= float64(n)
-	wait := time.Duration(0)
-	if t.rateTokens < 0 {
-		wait = time.Duration(-t.rateTokens / perSec * float64(time.Second))
-		t.rateTokens = 0
-	}
-	t.rateMu.Unlock()
-	for wait > 0 {
-		step := wait
-		if step > 100*time.Millisecond {
-			step = 100 * time.Millisecond
-		}
-		select {
-		case <-t.cancelCh:
-			return
-		case <-time.After(step):
-		}
-		wait -= step
-	}
+}
+
+// throttle 按会话级令牌桶限制发送速率；取消时能及时退出等待。
+func (t *Transfer) throttle(n int) {
+	t.limiter.Wait(n, t.cancelCh)
 }
 
 // Wait 阻塞到传输结束

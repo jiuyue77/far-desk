@@ -160,7 +160,7 @@ func runTransfer(conn proto.FrameConn, b proto.FileXferBegin, dataAddr string, c
 
 	connCh := make(chan proto.FrameConn, streams)
 	t := xfer.NewWithChan(b.ID, b.Token, role, files, streams, connCh)
-	t.SetRateLimit(int(sessionRate.Load()))
+	t.SetLimiter(sessionLimiter)
 	registerXfer(t)
 	defer unregisterXfer(b.ID)
 

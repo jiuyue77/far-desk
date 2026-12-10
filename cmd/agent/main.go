@@ -35,7 +35,7 @@ import (
 	"fardesk/internal/xfer"
 )
 
-const agentVersion = "0.9.2"
+const agentVersion = "0.9.3"
 
 // 当前推流画面尺寸（可能已按主控端要求缩放），输入与光标坐标都以此为基准。
 var (
@@ -47,6 +47,8 @@ var (
 	sessionPerms atomic.Uint32
 	// sessionRate 文件传输限速（KB/s），0 表示不限速。
 	sessionRate atomic.Int64
+	// sessionLimiter 会话级共享限速器：所有传输通道共用，避免多路并发突破总限速。
+	sessionLimiter = xfer.NewLimiter(0)
 )
 
 // allowed 判断当前会话是否具备某项权限。
@@ -344,6 +346,7 @@ func main() {
 		sessionPerms.Store(info.Perm & proto.PermAll)
 	}
 	sessionRate.Store(int64(info.RateKBps))
+	sessionLimiter.SetRate(info.RateKBps)
 	log.Printf("会话权限: 0x%x，传输限速: %d KB/s", sessionPerms.Load(), sessionRate.Load())
 	// 密码校验通过后再由目标机确认本次连接，避免未认证连接触发弹窗。
 	if !approveConnection(*approve, *server) {
@@ -806,6 +809,7 @@ func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher,
 			if len(f.Payload) >= 4 {
 				rate := int64(binary.BigEndian.Uint32(f.Payload[:4]))
 				sessionRate.Store(rate)
+				sessionLimiter.SetRate(int(rate))
 				log.Printf("传输限速已更新: %d KB/s", rate)
 			}
 		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlSetDisplay:

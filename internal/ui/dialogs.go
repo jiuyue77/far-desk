@@ -42,6 +42,8 @@ func newDialogScaffoldForm(owner walk.Form, title string, width, height int, res
 		return nil, nil
 	}
 	dlg.SetTitle(title)
+	// 小屏/高缩放下把期望尺寸收缩到工作区内，避免对话框底部超出屏幕。
+	width, height = fitDialogSize(dlg, width, height)
 	// Walk 的 Dialog.Show 会用内容最小尺寸覆盖 SetSize，因此通过最小尺寸约束对话框大小。
 	_ = dlg.SetMinMaxSize(walk.Size{Width: width, Height: height}, walk.Size{})
 	vb := walk.NewVBoxLayout()
@@ -359,13 +361,24 @@ func showCredentials(owner walk.Form, ip, user string) (string, string, bool) {
 
 // showSettings 设置对话框。
 func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
-	dlg, _ := newDialogScaffold(owner, i18n.T("settings.title"), 460, 730)
+	dlg, vb := newDialogScaffold(owner, i18n.T("settings.title"), 460, 730)
 	if dlg == nil {
 		return in, false
 	}
+	// 内容放进滚动视图：小屏或高缩放下对话框被压缩时仍可滚动，不会截断底部按钮。
+	var content walk.Container = dlg
+	if sv, err := walk.NewScrollView(dlg); err == nil {
+		sv.SetScrollbars(false, true)
+		inner := walk.NewVBoxLayout()
+		inner.SetMargins(walk.Margins{})
+		inner.SetSpacing(10)
+		_ = sv.SetLayout(inner)
+		_ = vb.SetStretchFactor(sv, 1)
+		content = sv
+	}
 
 	// 通用
-	general := sectionCard(dlg, i18n.T("settings.general"))
+	general := sectionCard(content, i18n.T("settings.general"))
 	langCell, themeCell := fieldPair(general, i18n.T("settings.language"), i18n.T("settings.theme"))
 	langCombo, _ := newFlatSelect(langCell, nil, 0, nil)
 	langs := i18n.Languages()
@@ -388,7 +401,7 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	cleanChk, _ := newFlatCheck(general, i18n.T("settings.autoCleanup"), in.AutoCleanup, 380, nil)
 
 	// 连接
-	conn := sectionCard(dlg, i18n.T("settings.connection"))
+	conn := sectionCard(content, i18n.T("settings.connection"))
 	listenCell, dataCell := fieldPair(conn, i18n.T("settings.listenPort"), i18n.T("settings.dataPort"))
 	listenEdit, _ := newFieldEdit(listenCell)
 	listenEdit.SetText(strconv.Itoa(in.ListenPort))
@@ -437,7 +450,7 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	conflictCombo.SetCurrentIndex(conflictIdx)
 
 	// 显示
-	disp := sectionCard(dlg, i18n.T("settings.display"))
+	disp := sectionCard(content, i18n.T("settings.display"))
 	fpsCell, modeCell := fieldPair(disp, i18n.T("settings.fps"), i18n.T("settings.qualityMode"))
 	fpsCombo, _ := newFlatSelect(fpsCell, nil, 0, nil)
 	fpsCombo.SetItems([]string{"30", "60"})
@@ -471,7 +484,7 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 
 	audioChk, _ := newFlatCheck(disp, i18n.T("settings.audio"), in.AudioEnabled, 380, nil)
 
-	clip := sectionCard(dlg, i18n.T("settings.clipboard"))
+	clip := sectionCard(content, i18n.T("settings.clipboard"))
 	clipTextChk, _ := newFlatCheck(clip, i18n.T("settings.clipboard.text"), in.ClipTextEnabled, 380, nil)
 	clipFilesChk, _ := newFlatCheck(clip, i18n.T("settings.clipboard.files"), in.ClipFilesEnabled, 380, nil)
 	clipImageChk, _ := newFlatCheck(clip, i18n.T("settings.clipboard.image"), in.ClipImageEnabled, 380, nil)

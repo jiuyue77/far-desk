@@ -125,6 +125,7 @@
   "combo.ctrlEsc": "Ctrl+Esc 开始菜单",
   "combo.sasSent": "已发送 Ctrl+Alt+Del（受目标机软件 SAS 策略限制）",
   "status.noPermission": "当前会话未授予该权限，可在会话设置中开启",
+  "status.agentTooOld": "对方 agent 版本过旧（{ver}），常驻模式请升级到 0.9.2 及以上",
   "session.settings.permissions": "权限",
   "session.perm.control": "允许键鼠控制",
   "session.perm.clipboard": "允许剪贴板同步",

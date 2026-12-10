@@ -138,6 +138,7 @@ func showFiles(owner walk.Form, sv *sessionView, title string, restoreFPS int) {
 	for i := 0; i < 2; i++ {
 		job := filectl.New(sv.viewer)
 		job.SetConflict(sv.files.Conflict())
+		job.SetReservations(sv.reservations)
 		d.workers = append(d.workers, job)
 		sv.addFileSink(job)
 	}

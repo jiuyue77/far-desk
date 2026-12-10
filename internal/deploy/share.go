@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,27 +22,33 @@ import (
 // Share 主控端内网下载服务：自动推送失败时，目标机可用浏览器直接下载
 // 带本次会话参数的 agent.exe（双击即可连接），无需任何命令行操作。
 type Share struct {
-	mu     sync.Mutex
-	srv    *http.Server
-	ln     net.Listener
-	port   int
-	cfg    agentcfg.Config
-	cfgSet bool
-	amd64  []byte
-	i386   []byte
+	mu      sync.Mutex
+	srv     *http.Server
+	ln      net.Listener
+	port    int
+	cfgs    map[string]agentcfg.Config
+	last    agentcfg.Config
+	hasLast bool
+	amd64   []byte
+	i386    []byte
 }
 
 // NewShare 创建下载服务（首次 Ensure 时才真正监听端口）。
-func NewShare() *Share { return &Share{} }
+func NewShare() *Share { return &Share{cfgs: make(map[string]agentcfg.Config)} }
 
-// SetSession 设置下载文件内嵌的连接参数。
-func (s *Share) SetSession(server, password, mode string, fps, quality int) {
+// SetSession 设置某个会话的下载参数；key 用于区分并行会话，URL 通过 ?s=key 选择。
+func (s *Share) SetSession(key, server, password, mode string, fps, quality int) {
 	if mode != "udp" && mode != "quic" && mode != "auto" {
 		mode = "tcp"
 	}
+	cfg := agentcfg.Config{Server: server, Password: password, Mode: mode, FPS: fps, Quality: quality}
 	s.mu.Lock()
-	s.cfg = agentcfg.Config{Server: server, Password: password, Mode: mode, FPS: fps, Quality: quality}
-	s.cfgSet = true
+	if s.cfgs == nil {
+		s.cfgs = make(map[string]agentcfg.Config)
+	}
+	s.cfgs[key] = cfg
+	s.last = cfg
+	s.hasLast = true
 	s.mu.Unlock()
 }
 
@@ -79,11 +86,16 @@ func (s *Share) Ensure() (int, error) {
 	return s.port, nil
 }
 
-// URL 返回目标机可访问的下载地址。
-func (s *Share) URL(ip string) string {
+// URL 返回目标机可访问的下载地址；key 为空时使用最近一次会话参数。
+func (s *Share) URL(ip, key string) string {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return fmt.Sprintf("http://%s:%d/agent.exe", ip, s.port)
+	port := s.port
+	s.mu.Unlock()
+	link := fmt.Sprintf("http://%s:%d/agent.exe", ip, port)
+	if key != "" {
+		link += "?s=" + url.QueryEscape(key)
+	}
+	return link
 }
 
 // Close 停止下载服务。
@@ -122,18 +134,19 @@ func (s *Share) loadAgentsLocked() {
 func (s *Share) serve(w http.ResponseWriter, r *http.Request) {
 	switch strings.ToLower(r.URL.Path) {
 	case "/agent.exe", "/fardesk-agent-amd64.exe":
-		s.serveAgent(w, false)
+		s.serveAgent(w, r, false)
 	case "/agent32.exe", "/fardesk-agent-386.exe":
-		s.serveAgent(w, true)
+		s.serveAgent(w, r, true)
 	case "/", "/index.html":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = io.WriteString(w, sharePage)
+		_, _ = io.WriteString(w, sharePageHTML(r.URL.Query().Get("s")))
 	default:
 		http.NotFound(w, r)
 	}
 }
 
-func (s *Share) serveAgent(w http.ResponseWriter, is386 bool) {
+func (s *Share) serveAgent(w http.ResponseWriter, r *http.Request, is386 bool) {
+	key := r.URL.Query().Get("s")
 	s.mu.Lock()
 	data := s.amd64
 	name := "agent.exe"
@@ -141,13 +154,16 @@ func (s *Share) serveAgent(w http.ResponseWriter, is386 bool) {
 		data = s.i386
 		name = "agent32.exe"
 	}
-	cfg, set := s.cfg, s.cfgSet
+	cfg, ok := s.cfgs[key]
+	if !ok {
+		cfg, ok = s.last, s.hasLast
+	}
 	s.mu.Unlock()
 	if len(data) == 0 {
 		http.Error(w, "agent 不可用", http.StatusNotFound)
 		return
 	}
-	if set {
+	if ok {
 		data = agentcfg.Append(data, cfg)
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
@@ -155,6 +171,16 @@ func (s *Share) serveAgent(w http.ResponseWriter, is386 bool) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Length", fmt.Sprint(len(data)))
 	_, _ = w.Write(data)
+}
+
+// sharePageHTML 生成下载页并把会话参数带进下载链接，避免多会话时下错配置。
+func sharePageHTML(key string) string {
+	suffix := ""
+	if key != "" {
+		suffix = "?s=" + url.QueryEscape(key)
+	}
+	page := strings.ReplaceAll(sharePage, "{{AGENT64}}", "/agent.exe"+suffix)
+	return strings.ReplaceAll(page, "{{AGENT32}}", "/agent32.exe"+suffix)
 }
 
 // sharePage 目标机浏览器打开下载地址时看到的说明页。
@@ -182,8 +208,8 @@ const sharePage = `<!doctype html>
 <div class="card">
   <h1>FarDesk 受控端</h1>
   <p>下载后直接双击运行，无需安装、无需输入地址或密码，会自动连回主控端。</p>
-  <a class="btn" href="/agent.exe">下载 agent.exe（64 位）</a>
-  <p class="alt">32 位系统请下载 <a href="/agent32.exe">agent32.exe</a></p>
+  <a class="btn" href="{{AGENT64}}">下载 agent.exe（64 位）</a>
+  <p class="alt">32 位系统请下载 <a href="{{AGENT32}}">agent32.exe</a></p>
   <p class="tip">若 Windows 提示「已保护你的电脑」，点「更多信息」→「仍要运行」。
   运行后可在受控端窗口查看连接状态与日志。</p>
 </div>

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"fardesk/internal/proto"
+	"fardesk/internal/xfer"
 )
 
 // Details 连接详情（技术方案 §7.6）
@@ -82,6 +83,9 @@ type Viewer struct {
 	active atomic.Bool
 	// RateKBps 本端发送文件时的限速（KB/s），由主控端设置。
 	RateKBps atomic.Int64
+	// rateLimiter 会话级共享限速器：所有并发传输共用，0 表示不限速。
+	rateOnce    sync.Once
+	rateLimiter *xfer.Limiter
 }
 
 type agentStats struct {
@@ -452,11 +456,21 @@ func (v *Viewer) SetRemotePerms(bits uint32) {
 }
 
 // SetRateLimit 设置本端发送文件时的限速（KB/s），0 表示不限。
+// 同一会话的所有并发传输共享该速率。
 func (v *Viewer) SetRateLimit(kbps int) {
 	if kbps < 0 {
 		kbps = 0
 	}
 	v.RateKBps.Store(int64(kbps))
+	v.sharedLimiter().SetRate(kbps)
+}
+
+// sharedLimiter 返回会话级共享限速器（惰性创建）。
+func (v *Viewer) sharedLimiter() *xfer.Limiter {
+	v.rateOnce.Do(func() {
+		v.rateLimiter = xfer.NewLimiter(int(v.RateKBps.Load()))
+	})
+	return v.rateLimiter
 }
 
 // SetRemoteRate 设置受控端发送文件时的限速（KB/s），0 表示不限。

@@ -39,6 +39,8 @@ type sessionView struct {
 	user, pass string
 	// sessPass 本次会话的临时连接密码：推送/下载的 agent 使用，常驻 agent 仍用固定配对密码
 	sessPass string
+	// shareKey 会话下载参数标识：多会话并行时下载地址用它区分各自的配置
+	shareKey string
 	agents   []string
 
 	permMu sync.Mutex
@@ -47,6 +49,9 @@ type sessionView struct {
 	viewer *session.Viewer
 	files  *filectl.Client
 	audio  *audio.Player
+
+	// reservations 会话级目标路径预留：2 路并发下载同名文件时后一路自动改名。
+	reservations *xfer.Reservations
 
 	// fileSinks 文件通道消息的多个接收者：文件面板的两个并发通道各用一个客户端。
 	sinkMu    sync.Mutex
@@ -191,6 +196,8 @@ func newSessionView(app *App, dev devmgr.Device) *sessionView {
 		},
 	}
 	s.files = filectl.New(s.viewer)
+	s.reservations = xfer.NewReservations()
+	s.files.SetReservations(s.reservations)
 	s.viewer.OnFile = s.onFileFrame
 	s.fileSinks = append(s.fileSinks, s.files)
 	s.audio = audio.NewPlayer()
@@ -253,6 +260,13 @@ func (s *sessionView) sessPassword() string {
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
 	return s.sessPass
+}
+
+// shareKeyValue 返回本会话的下载参数标识（多会话并行时隔离下载配置）。
+func (s *sessionView) shareKeyValue() string {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	return s.shareKey
 }
 
 // audit 记录一条本会话的审计事件。
@@ -367,7 +381,10 @@ func (s *sessionView) startConnect(user, pass string) {
 	s.connMu.Lock()
 	s.user, s.pass = user, pass
 	s.sessPass = randomPassword()
+	// shareKey 仅用于区分并行会话的下载参数，不承担认证作用。
+	s.shareKey = xfer.NewToken()[:12]
 	sessPass := s.sessPass
+	shareKey := s.shareKey
 	s.connecting = true
 	s.connMarked = false
 	s.synced = false
@@ -387,7 +404,7 @@ func (s *sessionView) startConnect(user, pass string) {
 	}
 	viewerAddr := net.JoinHostPort(localIP, fmt.Sprint(app.settings.ListenPort))
 	if app.share != nil {
-		app.share.SetSession(viewerAddr, sessPass, app.settings.Transport,
+		app.share.SetSession(shareKey, viewerAddr, sessPass, app.settings.Transport,
 			app.settings.FPS, app.settings.EffectiveQuality())
 	}
 
@@ -514,10 +531,11 @@ func (s *sessionView) showManual(cause error) {
 			localIP = deploy.LocalIPv4()
 		}
 		viewerAddr := net.JoinHostPort(localIP, fmt.Sprint(app.settings.ListenPort))
-		app.share.SetSession(viewerAddr, s.sessPassword(), app.settings.Transport,
+		key := s.shareKeyValue()
+		app.share.SetSession(key, viewerAddr, s.sessPassword(), app.settings.Transport,
 			app.settings.FPS, app.settings.EffectiveQuality())
 		if _, err := app.share.Ensure(); err == nil && localIP != "" {
-			url = app.share.URL(localIP)
+			url = app.share.URL(localIP, key)
 		}
 	}
 	if url == "" {

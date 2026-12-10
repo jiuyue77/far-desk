@@ -66,6 +66,9 @@ type Client struct {
 	conflictMu sync.Mutex
 	conflict   string
 
+	// res 会话级目标路径预留表：并发下载同名文件时避免两路写同一目标。
+	res *xfer.Reservations
+
 	id      atomic.Uint32
 	closed  chan struct{}
 	closeMu sync.Once
@@ -81,6 +84,11 @@ func (c *Client) SetConflict(policy string) {
 	c.conflictMu.Lock()
 	c.conflict = policy
 	c.conflictMu.Unlock()
+}
+
+// SetReservations 设置会话级目标路径预留表，2 路并发下载同名文件时避免写同一目标。
+func (c *Client) SetReservations(r *xfer.Reservations) {
+	c.res = r
 }
 
 // Conflict 返回当前冲突策略。
@@ -334,11 +342,16 @@ func (c *Client) pull(sources []string, targetDir string, fn ProgressFunc) (Prog
 		return Progress{}, nil, err
 	}
 	// 下载方向由本端决定同名处理：改名/跳过/覆盖后再协商续传偏移。
-	ready.Files = xfer.ApplyConflict(ready.Files, c.Conflict())
-	if c.Conflict() == "overwrite" {
+	policy := c.Conflict()
+	ready.Files = xfer.ApplyConflictWith(ready.Files, policy, c.res)
+	if policy == "rename" {
+		// 传输结束后释放路径预留，后续任务可复用同名目标。
+		defer c.res.ReleaseFiles(ready.Files)
+	}
+	if policy == "overwrite" {
 		xfer.RemoveExisting(ready.Files)
 	}
-	if c.Conflict() == "skip" {
+	if policy == "skip" {
 		// 跳过项仍会由对端发来数据（接收端直接丢弃），把期望大小归零，
 		// 避免总进度因跳过项永远到不了 100%。
 		for i := range ready.Files {

@@ -390,11 +390,15 @@ func themeWidget(w walk.Window, p themePalette) {
 		c.SetBackground(themeBrush(p.Bg))
 	case *walk.GroupBox:
 		c.SetBackground(themeBrush(effectiveBg(c, p)))
+	case *walk.ProgressBar:
+		// 进度条按主题着色，避免深色界面里出现亮色系统底槽。
+		win.SendMessage(c.Handle(), win.PBM_SETBKCOLOR, 0, uintptr(p.Field))
+		win.SendMessage(c.Handle(), win.PBM_SETBARCOLOR, 0, uintptr(p.Accent))
 	default:
-		// 原生按钮/下拉框/复选框/进度条自行绘制，跳过以免破坏系统主题。
+		// 原生按钮/下拉框/复选框自行绘制，跳过以免破坏系统主题。
 		switch w.(type) {
 		case *walk.PushButton, *walk.ComboBox, *walk.CheckBox, *walk.RadioButton,
-			*walk.ProgressBar, *walk.StatusBar:
+			*walk.StatusBar:
 			return
 		}
 		if wb, ok := w.(interface{ SetBackground(walk.Brush) }); ok {

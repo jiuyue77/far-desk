@@ -125,6 +125,7 @@
   "combo.ctrlEsc": "Ctrl+Esc Start menu",
   "combo.sasSent": "Ctrl+Alt+Del sent (subject to the remote software SAS policy)",
   "status.noPermission": "This session does not have that permission; enable it in session settings",
+  "status.agentTooOld": "Agent {ver} is too old for resident mode; upgrade to 0.9.2 or later",
   "session.settings.permissions": "Permissions",
   "session.perm.control": "Allow keyboard/mouse control",
   "session.perm.clipboard": "Allow clipboard sync",
