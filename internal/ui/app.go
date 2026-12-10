@@ -2445,9 +2445,9 @@ func (a *App) connectDevice(target devmgr.Device) {
 			pass = p
 		}
 	} else {
-		pass, err := a.devices.Credential(target)
-		if err != nil {
-			pass = ""
+		// 这里必须给外层 pass 赋值；用 := 会遮蔽它，导致推送始终拿到空密码。
+		if p, cerr := a.devices.Credential(target); cerr == nil {
+			pass = p
 		}
 		user = target.AdminUser
 		// 空密码也是有效凭据：设备里标记过 EmptyPassword 就不再重复弹框要密码。
