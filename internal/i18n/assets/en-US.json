@@ -228,6 +228,7 @@
   "connect.manual.copied": "Copied",
   "connect.manual.hint": "If the address does not open, make sure both computers are on the same subnet and allow the download port in the firewall.",
   "connect.timeout": "Timed out waiting for the agent",
+  "connect.slowAgent": "The agent is starting slowly; still waiting for reconnection… (close the tab to cancel)",
   "connect.cancel": "Connection cancelled",
   "connect.savedCred": "Reusing saved Remote Desktop credential ({user})",
 

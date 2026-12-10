@@ -112,6 +112,11 @@ func Push(t Target, opt Options) (Result, error) {
 
 	res := Result{Agents: agents}
 
+	// 清理历史版本遗留的固定名称服务/任务，避免旧定义挡住本次启动。
+	_, _ = sc(ip, "stop", svcName)
+	_, _ = sc(ip, "delete", svcName)
+	deleteTask(ip, t.User, t.Password, taskName)
+
 	if err := connectSMB(ip, t.User, t.Password); err != nil {
 		// 只有「认证已通过但无权限」才值得自动修策略：修策略本身也要走 SMB/SCM。
 		// 密码错误或空密码被策略禁止时，远程连修复命令都发不出去，直接给出可照做的提示。
@@ -451,6 +456,7 @@ func errnoText(code uint32) string {
 
 // runTask 通过 schtasks 在目标机创建交互式任务并立即运行，成功后删除任务定义。
 func runTask(ip, user, password, exePath, args string) error {
+	name := taskName + "-" + randSuffix()
 	taskUser := user
 	if taskUser != "" && !strings.Contains(taskUser, `\`) && !strings.Contains(taskUser, "@") {
 		taskUser = `.\` + taskUser
@@ -458,7 +464,7 @@ func runTask(ip, user, password, exePath, args string) error {
 
 	createArgs := []string{
 		"/create", "/s", ip,
-		"/tn", taskName,
+		"/tn", name,
 		"/tr", `"` + exePath + `" ` + args,
 		"/sc", "once", "/st", "23:59",
 		"/it", "/rl", "HIGHEST", "/f",
@@ -474,22 +480,22 @@ func runTask(ip, user, password, exePath, args string) error {
 		return fmt.Errorf("创建计划任务失败: %w（%s）", err, out)
 	}
 
-	runArgs := []string{"/run", "/s", ip, "/tn", taskName}
+	runArgs := []string{"/run", "/s", ip, "/tn", name}
 	if user != "" {
 		runArgs = append(runArgs, "/u", user, "/p", password)
 	}
 	if out, err := schtasks(runArgs...); err != nil {
-		deleteTask(ip, user, password)
+		deleteTask(ip, user, password, name)
 		return fmt.Errorf("启动计划任务失败: %w（%s）", err, out)
 	}
 
 	// 任务已启动，立即删除定义
-	deleteTask(ip, user, password)
+	deleteTask(ip, user, password, name)
 	return nil
 }
 
-func deleteTask(ip, user, password string) {
-	args := []string{"/delete", "/s", ip, "/tn", taskName, "/f"}
+func deleteTask(ip, user, password, name string) {
+	args := []string{"/delete", "/s", ip, "/tn", name, "/f"}
 	if user != "" {
 		args = append(args, "/u", user, "/p", password)
 	}
@@ -502,18 +508,21 @@ func deleteTask(ip, user, password string) {
 // 服务进程若是 cmd 的子进程，CreateProcessAsUser 会固定返回 Access is denied，
 // 导致 agent 无法进入用户会话。服务以 SYSTEM 运行在 Session 0，
 // agent 随后把自身提升到登录用户的交互式会话（锁屏时也能采集）。
+// 服务名每次唯一：旧版本固定名一旦残留（删除被拒），会让后续推送永远建不了服务。
 func runService(ip, exePath, args string) error {
-	_, _ = sc(ip, "delete", svcName)
+	name := svcName + "-" + randSuffix()
+	_, _ = sc(ip, "delete", name)
 	binPath := `"` + exePath + `" ` + args
-	out, err := sc(ip, "create", svcName, "binPath=", binPath, "start=", "demand")
+	out, err := sc(ip, "create", name, "binPath=", binPath, "start=", "demand")
 	if err != nil {
 		return fmt.Errorf("创建临时服务失败: %w（%s）", err, out)
 	}
 	// agent 不实现服务控制处理器，SCM 会报启动超时；进程已经被拉起，忽略该错误。
-	go func() { _, _ = sc(ip, "start", svcName) }()
+	go func() { _, _ = sc(ip, "start", name) }()
 	go func() {
 		time.Sleep(25 * time.Second)
-		_, _ = sc(ip, "delete", svcName)
+		_, _ = sc(ip, "stop", name)
+		_, _ = sc(ip, "delete", name)
 	}()
 	return nil
 }

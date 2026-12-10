@@ -228,6 +228,7 @@
   "connect.manual.copied": "已复制",
   "connect.manual.hint": "打不开请确认两台机器在同一网段，并允许防火墙放行下载端口。",
   "connect.timeout": "等待受控端回连超时",
+  "connect.slowAgent": "受控端启动较慢，仍在等待回连…（可关闭标签取消）",
   "connect.cancel": "已取消连接",
   "connect.savedCred": "已复用本机保存的远程桌面凭据（{user}）",
 

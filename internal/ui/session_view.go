@@ -495,7 +495,10 @@ func (s *sessionView) startConnect(user, pass string) {
 			}
 			return
 		}
-		deadline := time.Now().Add(20 * time.Second)
+		// 目标机服务启动/杀软扫描可能很慢（实测可达 2 分钟）。
+		// 超时只提示，不能把 connecting 置 false：否则迟到的 agent 会被 matchSession
+		// 当成「未知来源」拒绝，表现为一直卡在「正在连接」。
+		deadline := time.Now().Add(45 * time.Second)
 		for time.Now().Before(deadline) {
 			if s.viewer.IsActive() || app.closing.Load() {
 				return
@@ -504,17 +507,9 @@ func (s *sessionView) startConnect(user, pass string) {
 		}
 		if !s.viewer.IsActive() {
 			app.ui(func() {
-				s.connMu.Lock()
-				still := s.connecting
-				s.connecting = false
-				s.connMu.Unlock()
-				if !still {
-					return
+				if s.isActive() {
+					app.setStatus(i18n.T("connect.slowAgent"))
 				}
-				app.setStatus(i18n.T("connect.timeout"))
-				s.updateTab()
-				app.updateActions()
-				app.removeSession(s)
 			})
 		}
 	}()
