@@ -565,7 +565,8 @@ func runTask(ip, user, password, exePath, args string) error {
 		// 空密码也要显式传 /rp ""：省略该参数时 schtasks 会转为交互式索要密码。
 		createArgs = append(createArgs, "/ru", taskUser, "/rp", password)
 	}
-	if out, err := schtasksTimed(10*time.Second, createArgs...); err != nil {
+	// 慢速目标机的任务计划 RPC 同样可能超过 10 秒，创建与启动都留足 30 秒。
+	if out, err := schtasksTimed(30*time.Second, createArgs...); err != nil {
 		return fmt.Errorf("创建计划任务失败: %w（%s）", err, out)
 	}
 
@@ -573,7 +574,7 @@ func runTask(ip, user, password, exePath, args string) error {
 	if user != "" {
 		runArgs = append(runArgs, "/u", user, "/p", password)
 	}
-	if out, err := schtasksTimed(8*time.Second, runArgs...); err != nil {
+	if out, err := schtasksTimed(30*time.Second, runArgs...); err != nil {
 		deleteTask(ip, user, password, name)
 		return fmt.Errorf("启动计划任务失败: %w（%s）", err, out)
 	}
@@ -618,8 +619,10 @@ func runService(ip, exePath, args string) error {
 	return nil
 }
 
+// sc 用于受控端部署的服务操作。慢速目标机的 SCM 单次调用实测可达 20 秒以上，
+// 6 秒会让推送必然失败；界面在等待 20 秒时仍会弹出下载提示，放宽超时不影响提示时机。
 func sc(ip string, args ...string) (string, error) {
-	return scTimed(6*time.Second, ip, args...)
+	return scTimed(35*time.Second, ip, args...)
 }
 
 // scQuick 用于临时服务的停止/删除：服务可能卡在停止状态，只等 3 秒。
