@@ -179,9 +179,11 @@ func Push(t Target, opt Options) (Result, error) {
 		}
 	}
 
-	// agent 读取后会立即删除密码文件，这里再兜底删一次。
+	// agent 读取后会立即删除密码文件，这里只做兜底清理。
+	// 目标机繁忙或 SCM 排队时服务启动可能超过 20 秒，过早删除会让 agent 报「缺少连接密码」，
+	// 因此留足 120 秒。
 	go func() {
-		time.Sleep(20 * time.Second)
+		time.Sleep(120 * time.Second)
 		_ = os.Remove(filepath.Join(remoteDir, keyName))
 	}()
 
