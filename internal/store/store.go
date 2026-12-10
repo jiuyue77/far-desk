@@ -101,6 +101,8 @@ type Settings struct {
 	Conflict string `json:"conflict"`
 	// InstallDir 受控端在目标机的安装/落地目录，默认 D:\app
 	InstallDir string `json:"installDir"`
+	// EncoderMode 视频编码方式：auto（默认，H.264/H.265 硬件优先，失败回退）/ jpeg（强制 JPEG）
+	EncoderMode string `json:"encoderMode"`
 }
 
 // DefaultSettings 返回默认设置
@@ -127,6 +129,7 @@ func DefaultSettings() Settings {
 		ApprovalRequired: true,
 		Conflict:         "rename",
 		InstallDir:       `D:\app`,
+		EncoderMode:      "auto",
 	}
 }
 
@@ -228,6 +231,11 @@ func LoadSettings() Settings {
 	case "rename", "overwrite", "skip":
 	default:
 		s.Conflict = "rename"
+	}
+	switch s.EncoderMode {
+	case "auto", "jpeg":
+	default:
+		s.EncoderMode = "auto"
 	}
 	s.InstallDir = NormalizeInstallDir(s.InstallDir)
 	return s

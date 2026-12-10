@@ -30,12 +30,13 @@ import (
 	"fardesk/internal/clipboard"
 	"fardesk/internal/encode"
 	"fardesk/internal/input"
+	"fardesk/internal/mf"
 	"fardesk/internal/proto"
 	"fardesk/internal/transport"
 	"fardesk/internal/xfer"
 )
 
-const agentVersion = "1.0.0"
+const agentVersion = "1.1.0"
 
 // 当前推流画面尺寸（可能已按主控端要求缩放），输入与光标坐标都以此为基准。
 var (
@@ -453,6 +454,10 @@ func run() {
 	sendDisplays(conn, cap.Display())
 
 	enc := encode.New(*tile)
+	// hw 为 H.264/H.265 编码器；plan 是按主控端解码能力排好的候选，planIdx<0 表示用 JPEG。
+	hw := &hwStream{}
+	var plan []encoderChoice
+	planIdx := -1
 	// 自适应调节：随采集/编码/发送耗时在画质与帧率之间动态取舍。
 	adaptCtl := adapt.New(*quality, *fps)
 	st := &agentStats{last: time.Now()}
@@ -469,6 +474,28 @@ func run() {
 	resizeCh := make(chan [2]int, 1)
 	// displayCh 接收采集显示器切换（多显示器目标机）。
 	displayCh := make(chan int, 1)
+	// encoderCh 接收主控端的编码方式选择：[mode, 解码能力掩码]。
+	encoderCh := make(chan [2]byte, 1)
+	defer hw.close()
+	// sendEncoderInfo 把最终采用的编码方式回报主控端（同时用于通知回退到 JPEG）。
+	sendEncoderInfo := func(codec, reason string, hardware bool, w, h, bitrate int) {
+		payload, _ := json.Marshal(proto.EncoderInfo{
+			Codec: codec, Hardware: hardware, Width: w, Height: h, Bitrate: bitrate, Reason: reason,
+		})
+		if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanCtrl, Type: proto.CtrlEncoderInfo, Payload: payload}); err != nil {
+			log.Printf("发送编码器信息失败: %v", err)
+		}
+	}
+	// sendStreamConfig 告知主控端接下来是 Annex-B 码流而不是 JPEG 瓦片。
+	sendStreamConfig := func(codec string, w, h int) {
+		payload := make([]byte, 5)
+		payload[0] = mf.CodecID(codec)
+		binary.BigEndian.PutUint16(payload[1:3], uint16(w))
+		binary.BigEndian.PutUint16(payload[3:5], uint16(h))
+		if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanVideo, Type: proto.VideoStreamConfig, Payload: payload}); err != nil {
+			log.Printf("发送码流配置失败: %v", err)
+		}
+	}
 	go func() {
 		// 该协程里的 panic 不会经过 main 的 recover，必须自己兜住，
 		// 否则进程会带着一条看不到的 stderr 直接退出（表现为「连上就断」）。
@@ -481,7 +508,7 @@ func run() {
 				}
 			}
 		}()
-		readCtrl(conn, done, clipW, dataAddr, fpsCh, qualityCh, audioCh, resizeCh, displayCh)
+		readCtrl(conn, done, clipW, dataAddr, fpsCh, qualityCh, audioCh, resizeCh, displayCh, encoderCh)
 	}()
 
 	// 光标位置独立上报：16ms（约 60Hz）采样、变化即发，不经过采集/编码主循环。
@@ -669,7 +696,7 @@ func run() {
 		case q := <-qualityCh:
 			adaptCtl.SetBaseQuality(q)
 			forceFull = true
-			log.Printf("基础画质调整为 JPEG %d", adaptCtl.Quality())
+			log.Printf("基础画质调整为 %d", adaptCtl.Quality())
 
 		case rs := <-resizeCh:
 			targetW, targetH = rs[0], rs[1]
@@ -683,6 +710,26 @@ func run() {
 
 		case idx := <-displayCh:
 			applyDisplay(capture.FindDisplay(idx))
+
+		case req := <-encoderCh:
+			if req[0] == 0 {
+				plan, planIdx = nil, -1
+				hw.close()
+				forceFull = true
+				log.Printf("主控端选择 JPEG 编码，已关闭 H.264/H.265 码流")
+				sendEncoderInfo("jpeg", "主控端选择 JPEG", false, 0, 0, 0)
+				continue
+			}
+			plan, planIdx = encoderPlan(req[1]), 0
+			hw.close()
+			forceFull = true
+			if len(plan) == 0 {
+				plan, planIdx = nil, -1
+				log.Printf("主控端解码能力掩码 0x%x 与可用编码器不匹配，继续 JPEG", req[1])
+				sendEncoderInfo("jpeg", "没有可用的编码器", false, 0, 0, 0)
+			} else {
+				log.Printf("主控端请求自动编码（解码掩码 0x%x），候选 %d 档", req[1], len(plan))
+			}
 
 		case <-frameTicker.C:
 			tick := time.Now()
@@ -712,8 +759,12 @@ func run() {
 				continue
 			}
 			if forceFull {
-				// 尺寸/质量变化后丢弃脏块历史，下一帧必须完整发送。
+				// 尺寸/质量变化后丢弃脏块历史，下一帧必须完整发送；
+				// 码流模式下重建编码器可同时应用新尺寸并产出关键帧。
 				enc = encode.New(*tile)
+				if hw.opened() {
+					hw.close()
+				}
 				forceFull = false
 			}
 			if targetW > 0 && targetH > 0 {
@@ -721,6 +772,81 @@ func run() {
 			}
 			streamW.Store(int32(frame.Width))
 			streamH.Store(int32(frame.Height))
+
+			// 按候选顺序启用 H.264/H.265 编码；尺寸变化时重建。
+			if planIdx >= 0 && planIdx < len(plan) {
+				c := plan[planIdx]
+				w2, h2 := frame.Width&^1, frame.Height&^1
+				switch {
+				case w2 < 16 || h2 < 16:
+					log.Printf("画面尺寸 %dx%d 过小，放弃码流编码", frame.Width, frame.Height)
+					plan, planIdx = nil, -1
+					sendEncoderInfo("jpeg", "画面尺寸过小", false, 0, 0, 0)
+				case !hw.opened() || hw.choice != c || hw.w != w2 || hw.h != h2:
+					if err := hw.open(c, w2, h2, curFPS, adaptCtl.Quality()); err != nil {
+						log.Printf("打开 %s 编码器失败: %v", c.codec, err)
+						planIdx++
+						if planIdx >= len(plan) {
+							plan, planIdx = nil, -1
+							sendEncoderInfo("jpeg", "编码器不可用: "+err.Error(), false, 0, 0, 0)
+						}
+					} else {
+						sendStreamConfig(c.codec, w2, h2)
+						sendEncoderInfo(c.codec, "", c.hardware, w2, h2, hw.enc.Bitrate())
+						log.Printf("启用 %s 编码（硬件=%v）：%dx%d，目标码率 %d kbps",
+							c.codec, c.hardware, w2, h2, hw.enc.Bitrate()/1024)
+					}
+				}
+			}
+			if hw.opened() {
+				start := time.Now()
+				chunks, key, err := hw.encode(frame)
+				encDur := time.Since(start)
+				if err != nil {
+					log.Printf("%s 编码失败，切换到下一档: %v", hw.choice.codec, err)
+					hw.close()
+					planIdx++
+					forceFull = true
+					if planIdx >= len(plan) {
+						plan, planIdx = nil, -1
+						sendEncoderInfo("jpeg", "编码失败: "+err.Error(), false, 0, 0, 0)
+					}
+					continue
+				}
+				if len(chunks) == 0 {
+					continue // 编码器还在缓冲，下一拍再取
+				}
+				writeStart := time.Now()
+				size := 0
+				for _, c := range chunks {
+					payload := make([]byte, 1+len(c))
+					if key {
+						payload[0] = 1
+					}
+					copy(payload[1:], c)
+					if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanVideo, Type: proto.VideoStreamChunk, Payload: payload}); err != nil {
+						log.Printf("发送码流失败: %v", err)
+						return
+					}
+					size += len(payload)
+				}
+				writeDur := time.Since(writeStart)
+				st.frame(size, len(chunks), encDur, capDur)
+				if !fpsLogged {
+					fpsLogged = true
+					log.Printf("首帧码流已发送 %dx%d，%d 块，采集 %.1f ms，编码 %.1f ms",
+						hw.w, hw.h, len(chunks),
+						float64(capDur)/float64(time.Millisecond), float64(encDur)/float64(time.Millisecond))
+				}
+				if !paused {
+					adaptCtl.Observe(encDur+writeDur, time.Second/time.Duration(curFPS))
+					if adaptCtl.FPS() != curFPS {
+						applyFPS(adaptCtl.FPS())
+						log.Printf("自适应调整采集帧率 -> %d fps", curFPS)
+					}
+				}
+				continue
+			}
 
 			start := time.Now()
 			begin, tiles, err := enc.Encode(frame, adaptCtl.Quality())
@@ -775,7 +901,7 @@ func run() {
 				Mode     string  `json:"mode"`
 			}{
 				FPS: snap.fps, KBps: snap.kbps, EncodeMS: snap.encodeMS,
-				Drops: snap.drops, Quality: adaptCtl.Quality(), Mode: "JPEG",
+				Drops: snap.drops, Quality: adaptCtl.Quality(), Mode: hw.modeText(),
 			})
 			if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanCtrl, Type: proto.CtrlStats, Payload: payload}); err != nil {
 				log.Printf("发送统计失败: %v", err)
@@ -822,7 +948,8 @@ func run() {
 }
 
 func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher, dataAddr string,
-	fpsCh, qualityCh chan<- int, audioCh chan<- bool, resizeCh chan<- [2]int, displayCh chan<- int) {
+	fpsCh, qualityCh chan<- int, audioCh chan<- bool, resizeCh chan<- [2]int, displayCh chan<- int,
+	encoderCh chan<- [2]byte) {
 	for {
 		f, err := conn.ReadFrame()
 		if err != nil {
@@ -856,6 +983,13 @@ func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher,
 					int(binary.BigEndian.Uint16(f.Payload[0:2])),
 					int(binary.BigEndian.Uint16(f.Payload[2:4])),
 				}:
+				default:
+				}
+			}
+		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlSetEncoder:
+			if len(f.Payload) >= 2 {
+				select {
+				case encoderCh <- [2]byte{f.Payload[0], f.Payload[1]}:
 				default:
 				}
 			}

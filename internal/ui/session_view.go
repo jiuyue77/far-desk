@@ -249,6 +249,18 @@ func newSessionView(app *App, dev devmgr.Device) *sessionView {
 				}
 			})
 		},
+		OnEncoderInfo: func(info proto.EncoderInfo) {
+			// 只在自动模式下提示回退：用户主动选 JPEG 时受控端也会回报 jpeg，属正常结果。
+			if info.Codec != "jpeg" || info.Reason == "" || app.settings.EncoderMode != "auto" {
+				return
+			}
+			msg := i18n.T("status.encoderFallback", "reason", info.Reason)
+			app.ui(func() {
+				if s.isActive() {
+					app.setStatus(msg)
+				}
+			})
+		},
 	}
 	s.files = filectl.New(s.viewer)
 	s.reservations = xfer.NewReservations()
@@ -761,6 +773,7 @@ func (s *sessionView) syncControls() {
 	s.viewer.SetRemoteAudio(s.audioOn.Load() && s.isActive() && s.hasPerm(proto.PermAudio))
 	s.viewer.SetRemoteFPS(app.settings.FPS)
 	s.viewer.SetRemoteResolution(store.ResolutionSize(app.settings.Resolution))
+	s.viewer.SetRemoteEncoder(app.settings.EncoderMode)
 	s.files.SetConflict(app.settings.Conflict)
 	s.viewer.SetRateLimit(app.settings.RateKBps)
 	s.viewer.SetRemoteRate(app.settings.RateKBps)

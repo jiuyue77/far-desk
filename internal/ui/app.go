@@ -42,7 +42,7 @@ import (
 )
 
 // Version 主控端版本
-const Version = "1.0.0"
+const Version = "1.1.0"
 
 // tbButton 按钮条中的按钮与其对应菜单动作。
 type tbButton struct {
@@ -2715,6 +2715,7 @@ func (a *App) openSettings() {
 	if s := a.activeSession(); s != nil {
 		s.viewer.SetRateLimit(out.RateKBps)
 		s.viewer.SetRemoteRate(out.RateKBps)
+		s.viewer.SetRemoteEncoder(out.EncoderMode)
 		if s.files != nil {
 			s.files.SetConflict(out.Conflict)
 		}

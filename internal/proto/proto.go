@@ -59,16 +59,35 @@ const (
 	CtrlPrivacyResult uint8 = 22 // agent → viewer，JSON PrivacyResult：隐私屏开关结果
 	CtrlTool          uint8 = 23 // viewer → agent，JSON ToolRequest：远程工具箱操作
 	CtrlToolResult    uint8 = 24 // agent → viewer，JSON ToolResponse：工具箱执行结果
+	CtrlSetEncoder    uint8 = 25 // viewer → agent，mode(1) decoders(1)：0=JPEG 1=自动，decoders 为解码能力掩码
+	CtrlEncoderInfo   uint8 = 26 // agent → viewer，JSON EncoderInfo：最终采用的编码方式
 )
 
 // DefaultControlPort 无人值守受控端默认控制端口（直连入口，与主控端监听端口区分）。
 const DefaultControlPort = 48733
 
 // video 通道消息类型
+//
+//	VideoFrameBegin   : JPEG 分块帧头
+//	VideoFrameTile    : JPEG 瓦片
+//	VideoStreamConfig : codec(1) w(2) h(2)，切换到 H.264/H.265 码流
+//	VideoStreamChunk  : flags(1) + Annex-B 数据；flags bit0=关键帧
 const (
-	VideoFrameBegin uint8 = 1
-	VideoFrameTile  uint8 = 2
+	VideoFrameBegin   uint8 = 1
+	VideoFrameTile    uint8 = 2
+	VideoStreamConfig uint8 = 3
+	VideoStreamChunk  uint8 = 4
 )
+
+// EncoderInfo 受控端编码方式切换结果，Codec 为 h264 / hevc / jpeg。
+type EncoderInfo struct {
+	Codec    string `json:"codec"`
+	Hardware bool   `json:"hardware"`
+	Width    int    `json:"width,omitempty"`
+	Height   int    `json:"height,omitempty"`
+	Bitrate  int    `json:"bitrate,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+}
 
 // input 通道消息类型（viewer → agent）
 //

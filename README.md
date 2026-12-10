@@ -10,6 +10,7 @@
 - **Windows 7 ~ 11 全版本**（含家庭版）：不依赖 RDP 服务端
 - **传输**：三种承载 **TCP / UDP / QUIC** + `auto`（QUIC → UDP → TCP）。主控端同时监听 TCP、QUIC（同端口）与可靠 UDP（主控端口 + 2）；agent 可在 `-mode` 或受控端界面选择，默认 `tcp` 保证 Win7 可用。可靠 UDP 带 ACK/重传/按序交付与 AES-256-GCM 加密，QUIC 走 TLS 1.3
 - **分块脏区 JPEG 编码**：画面静止时零带宽，有变化立即满帧率发帧
+- **H.264/H.265 码流编码（1.1.0）**：受控端优先用 Media Foundation 硬件编码，按主控端解码能力自动选 H.264/H.265；硬件不可用时依次回退软件 H.264 与 JPEG，设置页「视频编码」可强制 JPEG
 - **帧率可调**（默认 30fps，可选 60）、画质基础质量 90，静态文本清晰
 - **连接详情**：连接中实时显示协议/分辨率/帧率/码率/RTT/时长，并在本地保留连接历史（见「连接详情」）
 - **鼠标键盘控制 + 文本剪贴板双向同步**（M2）
@@ -39,6 +40,7 @@ far-desk/
 │   ├── capture/           # 屏幕采集：DXGI Desktop Duplication + GDI 回退（M5）+ 光标位置
 │   ├── adapt/             # 画质/帧率自适应控制器（M5）
 │   ├── encode/            # 32×32 分块脏区 + JPEG
+│   ├── mf/                # Media Foundation 编解码封装：硬件/软件 H.264、H.265、NV12 转换（1.1.0）
 │   ├── input/             # SendInput 鼠标键盘注入（M2）
 │   ├── clipboard/         # 剪贴板文本读写 + 序号轮询监听（M2）
 │   ├── history/           # 连接历史 connections.json（M2）

@@ -39,6 +39,11 @@ func SupportTools(agentVersion string) bool {
 	return versionAtLeast(agentVersion, 1, 0, 0)
 }
 
+// SupportHardwareCodec 判断 agent 版本是否支持 H.264/H.265 硬件编码推流。
+func SupportHardwareCodec(agentVersion string) bool {
+	return versionAtLeast(agentVersion, 1, 1, 0)
+}
+
 // versionAtLeast 判断 agent 版本是否不低于指定版本，缺失的段按 0 处理。
 func versionAtLeast(agentVersion string, major, minor, patch int) bool {
 	parts := strings.SplitN(strings.TrimSpace(agentVersion), ".", 3)

@@ -513,7 +513,7 @@ func showCredentials(owner walk.Form, ip, user string) (string, string, bool) {
 
 // showSettings 设置对话框。
 func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
-	dlg, vb := newDialogScaffold(owner, i18n.T("settings.title"), 460, 730)
+	dlg, vb := newDialogScaffold(owner, i18n.T("settings.title"), 460, 778)
 	if dlg == nil {
 		return in, false
 	}
@@ -634,6 +634,20 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	qualityEdit, _ := newFieldEdit(fieldStack(disp, i18n.T("settings.quality")))
 	qualityEdit.SetText(strconv.Itoa(in.Quality))
 
+	// 视频编码：自动优先硬件 H.264/H.265，失败逐级回退；JPEG 作为兼容性兜底。
+	encoderValues := []string{"auto", "jpeg"}
+	encoderCombo, _ := newFlatSelect(fieldStack(disp, i18n.T("settings.encoder")), nil, 0, nil)
+	encoderCombo.SetItems([]string{
+		i18n.T("settings.encoder.auto"),
+		i18n.T("settings.encoder.jpeg"),
+	})
+	encoderIdx := 0
+	if in.EncoderMode == "jpeg" {
+		encoderIdx = 1
+	}
+	encoderCombo.SetCurrentIndex(encoderIdx)
+	encoderCombo.SetToolTipText(i18n.T("settings.encoder.tip"))
+
 	maxEdit, _ := newFieldEdit(fieldStack(conn, i18n.T("settings.maxSessions")))
 	maxEdit.SetText(strconv.Itoa(in.MaxSessions))
 
@@ -694,6 +708,9 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 		}
 		if i := modeCombo.CurrentIndex(); i >= 0 && i < len(modes) {
 			out.QualityMode = modes[i]
+		}
+		if i := encoderCombo.CurrentIndex(); i >= 0 && i < len(encoderValues) {
+			out.EncoderMode = encoderValues[i]
 		}
 		out.SaveCredential = saveChk.Checked()
 		out.AutoCleanup = cleanChk.Checked()

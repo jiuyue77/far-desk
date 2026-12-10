@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"fardesk/internal/mf"
 	"fardesk/internal/proto"
 	"fardesk/internal/xfer"
 )
@@ -80,6 +81,8 @@ type Viewer struct {
 	OnPrivacyResult func(proto.PrivacyResult)
 	// OnToolResult 收到远程工具箱操作结果
 	OnToolResult func(proto.ToolResponse)
+	// OnEncoderInfo 收到受控端编码方式切换结果（含回退到 JPEG 的原因）
+	OnEncoderInfo func(proto.EncoderInfo)
 
 	// Inbox 待发送的输入/剪贴板帧；由调用方初始化。无会话时写入会被丢弃。
 	Inbox chan *proto.Frame
@@ -92,6 +95,17 @@ type Viewer struct {
 	// rateLimiter 会话级共享限速器：所有并发传输共用，0 表示不限速。
 	rateOnce    sync.Once
 	rateLimiter *xfer.Limiter
+
+	// agentVer 受控端版本，用于能力判断（SetRemoteEncoder）。
+	agentVer string
+	// decMask 本机解码能力：bit0=H.264，bit1=H.265。
+	decMask uint8
+	// dec 当前 H.264/H.265 码流的解码器；JPEG 路径为 nil。
+	dec *mf.Decoder
+	// streamCodec 当前码流编码名，空表示 JPEG 瓦片。
+	streamCodec string
+	// needKey 切换码流后要等到关键帧才开始解码，避免花屏。
+	needKey bool
 }
 
 type agentStats struct {
@@ -149,6 +163,8 @@ func (v *Viewer) Handle(c proto.FrameConn, hello *proto.Hello) error {
 		Started:    started,
 	}
 	st := &connStats{started: started, last: started}
+	v.agentVer = hello.Agent
+	v.decMask = localDecoderMask()
 
 	v.drainInbox()
 	done := make(chan struct{})
@@ -164,6 +180,7 @@ func (v *Viewer) Handle(c proto.FrameConn, hello *proto.Hello) error {
 	}()
 
 	err := v.readLoop(c, st)
+	v.closeDecoder()
 	close(done)
 	wg.Wait()
 	// 先清活动标记再回调 OnEnd：自动重连依赖「会话已结束」这一状态。
@@ -226,6 +243,17 @@ func (v *Viewer) readLoop(c proto.FrameConn, st *connStats) error {
 				if json.Unmarshal(f.Payload, &r) == nil && v.OnToolResult != nil {
 					v.OnToolResult(r)
 				}
+			case proto.CtrlEncoderInfo:
+				var info proto.EncoderInfo
+				if json.Unmarshal(f.Payload, &info) == nil {
+					if info.Codec == "jpeg" {
+						v.closeDecoder()
+					}
+					log.Printf("受控端编码方式: %s（硬件=%v）%s", info.Codec, info.Hardware, info.Reason)
+					if v.OnEncoderInfo != nil {
+						v.OnEncoderInfo(info)
+					}
+				}
 			}
 		case proto.ChanVideo:
 			switch f.Type {
@@ -266,6 +294,10 @@ func (v *Viewer) readLoop(c proto.FrameConn, st *connStats) error {
 						v.OnFrame(canvas)
 					}
 				}
+			case proto.VideoStreamConfig:
+				v.applyStreamConfig(f.Payload)
+			case proto.VideoStreamChunk:
+				v.decodeChunk(st, f.Payload)
 			}
 		case proto.ChanCursor:
 			if f.Type == proto.CursorPos && len(f.Payload) >= 5 && v.OnCursor != nil {
@@ -525,6 +557,101 @@ func (v *Viewer) SetRemoteRate(kbps int) {
 	buf := make([]byte, 4)
 	binary.BigEndian.PutUint32(buf, uint32(kbps))
 	v.sendCtrl(proto.CtrlSetRate, buf)
+}
+
+// SetRemoteEncoder 请求受控端使用自动编码（硬件 H.264/H.265 优先）或强制 JPEG。
+// 旧受控端不支持该指令，直接忽略。
+func (v *Viewer) SetRemoteEncoder(mode string) {
+	if !v.active.Load() || !proto.SupportHardwareCodec(v.agentVer) {
+		return
+	}
+	m := uint8(1)
+	if mode == "jpeg" {
+		m = 0
+	}
+	v.sendCtrl(proto.CtrlSetEncoder, []byte{m, v.decMask})
+}
+
+// localDecoderMask 探测本机可用的解码器，供受控端选择码流格式。
+func localDecoderMask() uint8 {
+	var mask uint8
+	for _, c := range mf.ProbeDecoders() {
+		switch c {
+		case "h264":
+			mask |= 1
+		case "hevc":
+			mask |= 2
+		}
+	}
+	return mask
+}
+
+// applyStreamConfig 受控端切换码流格式：重建解码器并等待关键帧。
+func (v *Viewer) applyStreamConfig(p []byte) {
+	if len(p) < 5 {
+		return
+	}
+	codec := mf.CodecName(p[0])
+	w := int(binary.BigEndian.Uint16(p[1:3]))
+	h := int(binary.BigEndian.Uint16(p[3:5]))
+	v.closeDecoder()
+	if codec == "" || w < 16 || h < 16 {
+		v.requestJPEG("码流配置非法")
+		return
+	}
+	dec, err := mf.OpenDecoder(codec, w, h, nil)
+	if err != nil {
+		log.Printf("打开 %s 解码器失败: %v", codec, err)
+		v.requestJPEG(err.Error())
+		return
+	}
+	v.dec, v.streamCodec, v.needKey = dec, codec, true
+	log.Printf("受控端切换为 %s 码流：%dx%d", codec, w, h)
+}
+
+// decodeChunk 解码一块 Annex-B 码流，解出画面后按原有渲染路径回调。
+func (v *Viewer) decodeChunk(st *connStats, p []byte) {
+	if v.dec == nil || len(p) < 2 {
+		return
+	}
+	key := p[0]&1 != 0
+	if v.needKey && !key {
+		return
+	}
+	if key {
+		v.needKey = false
+	}
+	img, err := v.dec.Decode(p[1:], key)
+	if err != nil {
+		log.Printf("解码 %s 码流失败: %v", v.streamCodec, err)
+		v.closeDecoder()
+		v.requestJPEG(err.Error())
+		return
+	}
+	if img == nil {
+		return
+	}
+	st.addFrame(img.Rect.Dx(), img.Rect.Dy())
+	if v.OnFrame != nil {
+		v.OnFrame(img)
+	}
+}
+
+func (v *Viewer) closeDecoder() {
+	if v.dec != nil {
+		v.dec.Close()
+		v.dec = nil
+	}
+	v.streamCodec = ""
+	v.needKey = false
+}
+
+// requestJPEG 通知受控端回退 JPEG，并声明本机不再解码码流。
+func (v *Viewer) requestJPEG(reason string) {
+	if v.OnEncoderInfo != nil {
+		v.OnEncoderInfo(proto.EncoderInfo{Codec: "jpeg", Reason: reason})
+	}
+	v.sendCtrl(proto.CtrlSetEncoder, []byte{0, 0})
 }
 
 // sendCtrl 直接写控制帧，避免输入队列拥塞时丢失画质/音频设置。
