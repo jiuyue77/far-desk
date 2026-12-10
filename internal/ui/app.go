@@ -42,7 +42,7 @@ import (
 )
 
 // Version 主控端版本
-const Version = "0.9.11"
+const Version = "1.0.0"
 
 // tbButton 按钮条中的按钮与其对应菜单动作。
 type tbButton struct {
@@ -128,13 +128,13 @@ type App struct {
 	btnFullscreen        *flatButton
 	btnSessionSettings   *flatButton
 	btnSessionFiles      *flatButton
+	btnToolbox           *flatButton
 	btnRecord            *flatButton
 	btnCancelXfer        *flatButton
 	btnSessionDisconnect *flatButton
 	btnBarHide           *flatButton
 	btnToolbarShow       *flatButton
 	qualityIdx           int
-	audioOn              bool
 	barX, barY           int  // 悬浮工具条在视频容器内的像素坐标
 	barPlaced            bool // 用户是否手动拖动过工具条
 	barHidden            bool // 本次会话是否隐藏了工具条
@@ -158,6 +158,8 @@ type App struct {
 	clipSignal  chan struct{}
 	clipMu      sync.Mutex
 	clipPending func()
+	// toolbox 当前打开的远程工具箱；模态对话框，同时最多一个。
+	toolbox *toolboxDialog
 	// xferBusy 是否有拖拽上传/剪贴板同步在传输中（控制“取消传输”按钮）。
 	xferBusy atomic.Bool
 }
@@ -223,7 +225,6 @@ func (a *App) initSession() error {
 	a.dataHub = session.NewDataHub()
 
 	a.qualityIdx = qualityModeIndex(a.settings.QualityMode)
-	a.audioOn = a.settings.AudioEnabled
 	return nil
 }
 
@@ -602,7 +603,7 @@ func (a *App) buildSessionWindow() error {
 	_ = a.btnFullscreen.SetToolTipText(i18n.T("session.fullscreen.tip"))
 
 	audioLabel := i18n.T("session.audio.off")
-	if a.audioOn {
+	if a.settings.AudioEnabled {
 		audioLabel = i18n.T("session.audio.on")
 	}
 	if a.btnQualityDown, err = newOverlayButtonSized(sessBar, i18n.T("session.quality.down"),
@@ -635,6 +636,11 @@ func (a *App) buildSessionWindow() error {
 		68, 32, a.openFiles); err != nil {
 		return err
 	}
+	if a.btnToolbox, err = newOverlayButtonSized(sessBar, i18n.T("session.toolbox"),
+		68, 32, a.openToolbox); err != nil {
+		return err
+	}
+	_ = a.btnToolbox.SetToolTipText(i18n.T("session.toolbox.tip"))
 	if a.btnRecord, err = newOverlayButtonSized(sessBar, i18n.T("session.record"),
 		76, 32, a.toggleSessionRecording); err != nil {
 		return err
@@ -870,12 +876,9 @@ func (a *App) activateSession(s *sessionView) {
 		}
 	}
 	if prev != nil && prev != s {
-		prev.updateAudio(false, a.audioOn)
+		prev.updateAudio(false, prev.audioOn.Load())
 	}
-	if a.settings.AudioEnabled {
-		a.audioOn = true
-	}
-	s.updateAudio(true, a.audioOn && s.hasPerm(proto.PermAudio))
+	s.updateAudio(true, s.audioOn.Load() && s.hasPerm(proto.PermAudio))
 	if a.sessBar != nil {
 		_ = a.sessBar.BringToTop()
 		a.setSessionBarVisible(!a.barHidden)
@@ -1379,6 +1382,7 @@ func (a *App) buildMenu() {
 	add(fileMenu, a.actImport)
 	a.actExport = newAction("menu.file.export", a.exportDevices)
 	add(fileMenu, a.actExport)
+	add(fileMenu, newAction("menu.file.playback", a.openPlayback))
 	add(fileMenu, walk.NewSeparatorAction())
 	a.actSettings = newAction("menu.file.settings", a.openSettings)
 	add(fileMenu, a.actSettings)
@@ -1487,6 +1491,10 @@ func (a *App) retranslate() {
 	}
 	if a.btnSessionFiles != nil {
 		a.btnSessionFiles.SetText(i18n.T("session.files"))
+	}
+	if a.btnToolbox != nil {
+		a.btnToolbox.SetText(i18n.T("session.toolbox"))
+		_ = a.btnToolbox.SetToolTipText(i18n.T("session.toolbox.tip"))
 	}
 	if a.btnPrivacy != nil {
 		_ = a.btnPrivacy.SetToolTipText(i18n.T("session.privacy.tip"))
@@ -2210,12 +2218,10 @@ func (a *App) toggleAudio() {
 		a.setStatus(i18n.T("status.noPermission"))
 		return
 	}
-	a.audioOn = !a.audioOn
-	a.settings.AudioEnabled = a.audioOn
-	s.viewer.SetRemoteAudio(a.audioOn)
-	if err := store.SaveSettings(a.settings); err != nil {
-		log.Printf("保存声音设置失败: %v", err)
-	}
+	// 只在当前会话内切换，不覆盖「新会话默认开启声音」的设置。
+	on := !s.audioOn.Load()
+	s.audioOn.Store(on)
+	s.viewer.SetRemoteAudio(on)
 	a.refreshSessionBar()
 }
 
@@ -2249,7 +2255,7 @@ func (a *App) refreshSessionBar() {
 	active := s != nil && s.viewer.IsActive()
 	a.btnQualityDown.SetActive(active)
 	a.btnQualityUp.SetActive(active)
-	if a.audioOn {
+	if s != nil && s.audioOn.Load() {
 		a.btnAudio.SetText(i18n.T("session.audio.on"))
 	} else {
 		a.btnAudio.SetText(i18n.T("session.audio.off"))
@@ -2266,6 +2272,10 @@ func (a *App) refreshSessionBar() {
 	}
 	a.btnSessionSettings.SetActive(active)
 	a.btnSessionFiles.SetActive(active && s != nil && s.hasPerm(proto.PermFiles))
+	if a.btnToolbox != nil {
+		a.btnToolbox.SetActive(active && s != nil && s.hasPerm(proto.PermControl) &&
+			proto.SupportTools(s.detailsSnapshot().Agent))
+	}
 	a.btnSessionDisconnect.SetActive(active)
 	if a.btnRecord != nil {
 		a.btnRecord.SetActive(active)
@@ -2683,6 +2693,7 @@ func (a *App) openSettings() {
 	themeChanged := out.Theme != a.settings.Theme
 	portChanged := out.ListenPort != a.settings.ListenPort || out.DataPort != a.settings.DataPort
 	probeChanged := out.ProbeIntervalSec != a.settings.ProbeIntervalSec
+	audioChanged := out.AudioEnabled != a.settings.AudioEnabled
 	a.settings = out
 	if err := store.SaveSettings(out); err != nil {
 		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
@@ -2706,6 +2717,12 @@ func (a *App) openSettings() {
 		s.viewer.SetRemoteRate(out.RateKBps)
 		if s.files != nil {
 			s.files.SetConflict(out.Conflict)
+		}
+		// 默认声音开关变化时，同步到当前会话，避免设置看起来没生效。
+		if audioChanged {
+			s.audioOn.Store(out.AudioEnabled)
+			s.viewer.SetRemoteAudio(out.AudioEnabled && s.hasPerm(proto.PermAudio))
+			a.refreshSessionBar()
 		}
 	}
 }

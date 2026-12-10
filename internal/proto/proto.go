@@ -57,6 +57,8 @@ const (
 	CtrlDirectResult  uint8 = 20 // 无人值守受控端 → viewer，JSON DirectResult：是否已拉起会话
 	CtrlSetPrivacy    uint8 = 21 // viewer → agent，on(1)：开启/关闭目标机隐私屏
 	CtrlPrivacyResult uint8 = 22 // agent → viewer，JSON PrivacyResult：隐私屏开关结果
+	CtrlTool          uint8 = 23 // viewer → agent，JSON ToolRequest：远程工具箱操作
+	CtrlToolResult    uint8 = 24 // agent → viewer，JSON ToolResponse：工具箱执行结果
 )
 
 // DefaultControlPort 无人值守受控端默认控制端口（直连入口，与主控端监听端口区分）。

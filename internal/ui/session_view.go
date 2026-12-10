@@ -96,11 +96,14 @@ type sessionView struct {
 
 	// privacyOn 目标机隐私屏是否开启（目标机本地屏幕已遮罩）
 	privacyOn atomic.Bool
+	// audioOn 本会话是否转发受控端声音；初值取自设置里的默认开关，会话内切换互不影响
+	audioOn atomic.Bool
 }
 
 // newSessionView 创建会话对象与协议会话，画面控件在 createUI 时挂到会话窗口。
 func newSessionView(app *App, dev devmgr.Device) *sessionView {
 	s := &sessionView{app: app, dev: dev, perm: app.settings.PermMask & proto.PermAll}
+	s.audioOn.Store(app.settings.AudioEnabled)
 	s.viewer = &session.Viewer{
 		Hub:   app.dataHub,
 		Inbox: make(chan *proto.Frame, 256),
@@ -185,7 +188,7 @@ func newSessionView(app *App, dev devmgr.Device) *sessionView {
 					if !s.isActive() {
 						return
 					}
-					app.audioOn = false
+					s.audioOn.Store(false)
 					app.refreshSessionBar()
 					app.setStatus(msg)
 				})
@@ -236,6 +239,13 @@ func newSessionView(app *App, dev devmgr.Device) *sessionView {
 					app.setStatus(i18n.T("status.privacyOn"))
 				default:
 					app.setStatus(i18n.T("status.privacyOff"))
+				}
+			})
+		},
+		OnToolResult: func(r proto.ToolResponse) {
+			app.ui(func() {
+				if tb := app.toolbox; tb != nil && tb.s == s {
+					tb.onResult(r)
 				}
 			})
 		},
@@ -748,7 +758,7 @@ func (s *sessionView) syncControls() {
 
 	app := s.app
 	s.viewer.SetRemoteQuality(app.settings.EffectiveQuality())
-	s.viewer.SetRemoteAudio(app.audioOn && s.isActive() && s.hasPerm(proto.PermAudio))
+	s.viewer.SetRemoteAudio(s.audioOn.Load() && s.isActive() && s.hasPerm(proto.PermAudio))
 	s.viewer.SetRemoteFPS(app.settings.FPS)
 	s.viewer.SetRemoteResolution(store.ResolutionSize(app.settings.Resolution))
 	s.files.SetConflict(app.settings.Conflict)

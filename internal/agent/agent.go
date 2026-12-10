@@ -35,7 +35,7 @@ import (
 	"fardesk/internal/xfer"
 )
 
-const agentVersion = "0.9.11"
+const agentVersion = "1.0.0"
 
 // 当前推流画面尺寸（可能已按主控端要求缩放），输入与光标坐标都以此为基准。
 var (
@@ -932,6 +932,8 @@ func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher,
 					log.Printf("发送目标机设置结果失败: %v", err)
 				}
 			}()
+		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlTool:
+			handleToolRequest(conn, f.Payload)
 		case f.Chan == proto.ChanInput:
 			handleInput(f)
 		case f.Chan == proto.ChanClip && f.Type == proto.ClipText:

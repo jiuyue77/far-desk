@@ -78,6 +78,8 @@ type Viewer struct {
 	OnAudioPCM func(pcm []byte)
 	// OnPrivacyResult 收到受控端隐私屏开关结果
 	OnPrivacyResult func(proto.PrivacyResult)
+	// OnToolResult 收到远程工具箱操作结果
+	OnToolResult func(proto.ToolResponse)
 
 	// Inbox 待发送的输入/剪贴板帧；由调用方初始化。无会话时写入会被丢弃。
 	Inbox chan *proto.Frame
@@ -218,6 +220,11 @@ func (v *Viewer) readLoop(c proto.FrameConn, st *connStats) error {
 				var r proto.PrivacyResult
 				if json.Unmarshal(f.Payload, &r) == nil && v.OnPrivacyResult != nil {
 					v.OnPrivacyResult(r)
+				}
+			case proto.CtrlToolResult:
+				var r proto.ToolResponse
+				if json.Unmarshal(f.Payload, &r) == nil && v.OnToolResult != nil {
+					v.OnToolResult(r)
 				}
 			}
 		case proto.ChanVideo:
@@ -407,6 +414,18 @@ func (v *Viewer) SetRemotePrivacy(on bool) {
 		b = 1
 	}
 	v.sendCtrl(proto.CtrlSetPrivacy, []byte{b})
+}
+
+// SendTool 发送远程工具箱操作请求，结果通过 OnToolResult 回调返回。
+func (v *Viewer) SendTool(req proto.ToolRequest) {
+	if !v.active.Load() {
+		return
+	}
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return
+	}
+	v.sendCtrl(proto.CtrlTool, payload)
 }
 
 // SetRemoteResolution 请求受控端按目标分辨率等比缩放推流，0,0 表示恢复原始分辨率。
