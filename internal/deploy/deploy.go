@@ -144,7 +144,8 @@ func Push(t Target, opt Options) (Result, error) {
 		return Result{}, fmt.Errorf("本地缺少 %s 架构的 agent 程序", arch)
 	}
 	// 清理历史推送残留（仍在运行的文件被系统锁定，删除失败直接忽略）。
-	if stale, gerr := filepath.Glob(filepath.Join(remoteDir, "fardesk-agent-*.exe")); gerr == nil {
+	// 同时覆盖拷贝中断留下的 .tmp，避免长期堆积。
+	if stale, gerr := filepath.Glob(filepath.Join(remoteDir, "fardesk-agent-*")); gerr == nil {
 		for _, p := range stale {
 			_ = os.Remove(p)
 		}
