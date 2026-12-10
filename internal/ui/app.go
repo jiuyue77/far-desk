@@ -42,7 +42,7 @@ import (
 )
 
 // Version 主控端版本
-const Version = "0.9.8"
+const Version = "0.9.9"
 
 // tbButton 按钮条中的按钮与其对应菜单动作。
 type tbButton struct {
@@ -127,6 +127,7 @@ type App struct {
 	btnFullscreen        *flatButton
 	btnSessionSettings   *flatButton
 	btnSessionFiles      *flatButton
+	btnRecord            *flatButton
 	btnCancelXfer        *flatButton
 	btnSessionDisconnect *flatButton
 	btnBarHide           *flatButton
@@ -138,12 +139,14 @@ type App struct {
 	barHidden            bool // 本次会话是否隐藏了工具条
 
 	// 全屏：切换前保存窗口样式与位置，退出时原样还原
-	fullscreen  bool
-	fsStyle     uintptr
-	fsExStyle   uintptr
-	fsPlace     win.WINDOWPLACEMENT
-	fsMaximized bool
-	fsBarTimer  *time.Timer
+	fullscreen     bool
+	fsStyle        uintptr
+	fsExStyle      uintptr
+	fsPlace        win.WINDOWPLACEMENT
+	fsMaximized    bool
+	fsBarWasHidden bool
+	fsBarTimer     *time.Timer
+	fsSettleTimer  *time.Timer
 
 	stopProbe chan struct{}
 	closing   atomic.Bool
@@ -629,6 +632,11 @@ func (a *App) buildSessionWindow() error {
 		68, 32, a.openFiles); err != nil {
 		return err
 	}
+	if a.btnRecord, err = newOverlayButtonSized(sessBar, i18n.T("session.record"),
+		76, 32, a.toggleSessionRecording); err != nil {
+		return err
+	}
+	_ = a.btnRecord.SetToolTipText(i18n.T("session.record.tip"))
 	if a.btnCancelXfer, err = newOverlayButtonSized(sessBar, i18n.T("session.cancelXfer"),
 		92, 32, a.cancelTransfer); err != nil {
 		return err
@@ -786,6 +794,8 @@ func (a *App) removeSession(s *sessionView) {
 	}
 	a.sessions = append(a.sessions[:idx], a.sessions[idx+1:]...)
 	wasActive := a.activeS == s
+	// 会话结束时先停掉录制，已录内容照常落盘。
+	s.stopRecording()
 	if wasActive {
 		a.activeS = nil
 		if len(a.sessions) > 0 {
@@ -1122,6 +1132,10 @@ func (a *App) layoutSessionVideo() {
 		return
 	}
 	cb := a.stage.ClientBoundsPixels()
+	// stage 尺寸异常（布局尚未应用/被隐藏）时退回窗口客户区，避免画面被裁成 0。
+	if (cb.Width <= 0 || cb.Height <= 0) && a.sessWin != nil {
+		cb = a.sessWin.ClientBoundsPixels()
+	}
 	if s := a.activeSession(); s != nil && s.remote != nil && cb.Width > 0 && cb.Height > 0 {
 		if s.video != nil {
 			_ = s.video.SetBoundsPixels(walk.Rectangle{Width: cb.Width, Height: cb.Height})
@@ -1294,6 +1308,10 @@ func (a *App) setSessionBarVisible(visible bool) {
 	a.barHidden = !visible
 	if a.sessBar != nil {
 		a.sessBar.SetVisible(visible)
+		// 画面控件创建晚于工具条，重新显示时必须提到最上层，否则会被画面盖住。
+		if visible {
+			a.sessBar.BringToTop()
+		}
 	}
 	if visible {
 		a.layoutSessionVideo()
@@ -1313,6 +1331,7 @@ func (a *App) hideSessionWindow() {
 	if a.fullscreen {
 		a.setSessionFullscreen(false)
 	}
+	a.stopFullscreenSettleTimer()
 	if a.sessWin != nil {
 		a.sessWin.SetVisible(false)
 	}
@@ -1490,6 +1509,14 @@ func (a *App) retranslate() {
 			a.btnFullscreen.SetText(i18n.T("session.fullscreen"))
 		}
 		_ = a.btnFullscreen.SetToolTipText(i18n.T("session.fullscreen.tip"))
+	}
+	if a.btnRecord != nil {
+		if s := a.activeSession(); s != nil && s.isRecording() {
+			a.btnRecord.SetText(i18n.T("session.record.stop"))
+		} else {
+			a.btnRecord.SetText(i18n.T("session.record"))
+		}
+		_ = a.btnRecord.SetToolTipText(i18n.T("session.record.tip"))
 	}
 	if a.btnToolbarShow != nil {
 		a.btnToolbarShow.SetText(i18n.T("session.toolbar.show"))
@@ -2212,6 +2239,14 @@ func (a *App) refreshSessionBar() {
 	a.btnSessionSettings.SetActive(active)
 	a.btnSessionFiles.SetActive(active && s != nil && s.hasPerm(proto.PermFiles))
 	a.btnSessionDisconnect.SetActive(active)
+	if a.btnRecord != nil {
+		a.btnRecord.SetActive(active)
+		if s != nil && s.isRecording() {
+			a.btnRecord.SetText(i18n.T("session.record.stop"))
+		} else {
+			a.btnRecord.SetText(i18n.T("session.record"))
+		}
+	}
 	if a.btnFullscreen != nil {
 		a.btnFullscreen.SetActive(s != nil)
 		if a.fullscreen {

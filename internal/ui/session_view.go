@@ -86,6 +86,13 @@ type sessionView struct {
 	restarting atomic.Bool
 	reconnect  atomic.Int32
 	xferBusy   atomic.Bool
+
+	// 录制：recActive 供 UI 查询，recFrame 保存最新一帧供采样协程编码。
+	recMu     sync.Mutex
+	recStop   chan struct{}
+	recDone   chan struct{}
+	recActive atomic.Bool
+	recFrame  atomic.Pointer[image.RGBA]
 }
 
 // newSessionView 创建会话对象与协议会话，画面控件在 createUI 时挂到会话窗口。
@@ -103,6 +110,9 @@ func newSessionView(app *App, dev devmgr.Device) *sessionView {
 			s.lastFrame.Store(time.Now().UnixNano())
 			if s.remote != nil {
 				s.remote.setImage(img)
+			}
+			if s.recActive.Load() {
+				s.recFrame.Store(img)
 			}
 		},
 		OnCursor: func(x, y int, visible bool) {
