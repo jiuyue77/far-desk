@@ -513,7 +513,7 @@ func showCredentials(owner walk.Form, ip, user string) (string, string, bool) {
 
 // showSettings 设置对话框。
 func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
-	dlg, vb := newDialogScaffold(owner, i18n.T("settings.title"), 460, 778)
+	dlg, vb := newDialogScaffold(owner, i18n.T("settings.title"), 460, 730)
 	if dlg == nil {
 		return in, false
 	}
@@ -631,12 +631,14 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	}
 	modeCombo.SetCurrentIndex(modeIdx)
 
-	qualityEdit, _ := newFieldEdit(fieldStack(disp, i18n.T("settings.quality")))
+	// 基础画质与视频编码同排，避免显示卡片多出一整行把声音开关挤出可视区。
+	qualityCell, encoderCell := fieldPair(disp, i18n.T("settings.quality"), i18n.T("settings.encoder"))
+	qualityEdit, _ := newFieldEdit(qualityCell)
 	qualityEdit.SetText(strconv.Itoa(in.Quality))
 
 	// 视频编码：自动优先硬件 H.264/H.265，失败逐级回退；JPEG 作为兼容性兜底。
 	encoderValues := []string{"auto", "jpeg"}
-	encoderCombo, _ := newFlatSelect(fieldStack(disp, i18n.T("settings.encoder")), nil, 0, nil)
+	encoderCombo, _ := newFlatSelect(encoderCell, nil, 0, nil)
 	encoderCombo.SetItems([]string{
 		i18n.T("settings.encoder.auto"),
 		i18n.T("settings.encoder.jpeg"),

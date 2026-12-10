@@ -305,7 +305,7 @@
   "settings.quality.smooth": "流畅",
   "settings.quality": "基础画质（JPEG 50-95）",
   "settings.encoder": "视频编码",
-  "settings.encoder.auto": "自动（H.264/H.265 硬件优先，失败回退）",
+  "settings.encoder.auto": "自动（硬件优先）",
   "settings.encoder.jpeg": "JPEG（兼容性最好）",
   "settings.encoder.tip": "自动模式需要受控端 1.1.0 及以上，仅对新会话生效；硬件编码不可用时先回退软件 H.264，仍失败则回退 JPEG。",
   "status.encoderFallback": "视频编码已回退 JPEG：{reason}",
