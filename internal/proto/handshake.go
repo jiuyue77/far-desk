@@ -56,12 +56,19 @@ type Hello struct {
 	Hostname  string `json:"hostname"`
 	Agent     string `json:"agent"`
 	Transport string `json:"transport"`
+	// Resident 由登录自启动/手工安装的常驻 agent 置位，主控端据此用固定配对密码校验
+	Resident bool `json:"resident,omitempty"`
 }
 
 // SessionInfo 握手成功后下发的会话参数
 type SessionInfo struct {
 	Proto    int `json:"proto"`
 	DataPort int `json:"dataPort,omitempty"` // 文件传输旁路数据端口（agent 反向拨号）
+	// Perm 会话权限位；PermSet 为 false 表示旧主控端未携带，agent 按全部允许处理
+	Perm    uint32 `json:"perm,omitempty"`
+	PermSet bool   `json:"permSet,omitempty"`
+	// RateKBps 传输限速（KB/s），0 表示不限速
+	RateKBps int `json:"rateKBps,omitempty"`
 }
 
 func authMAC(password string, nonce []byte) []byte {
@@ -92,7 +99,7 @@ func ReadHello(c FrameConn) (*Hello, error) {
 }
 
 // ServerHandshake 在 ReadHello 之后下发挑战并校验应答，成功时下发会话参数。
-func ServerHandshake(c FrameConn, password string, dataPort int) error {
+func ServerHandshake(c FrameConn, password string, cfg SessionInfo) error {
 	nonce := make([]byte, nonceSize)
 	if _, err := rand.Read(nonce); err != nil {
 		return err
@@ -113,7 +120,8 @@ func ServerHandshake(c FrameConn, password string, dataPort int) error {
 		return fmt.Errorf("连接密码错误")
 	}
 
-	info, _ := json.Marshal(SessionInfo{Proto: ProtocolVersion, DataPort: dataPort})
+	cfg.Proto = ProtocolVersion
+	info, _ := json.Marshal(cfg)
 	if err := c.WriteFrame(&Frame{Chan: ChanCtrl, Type: CtrlOK, Payload: info}); err != nil {
 		return fmt.Errorf("发送 OK 失败: %w", err)
 	}

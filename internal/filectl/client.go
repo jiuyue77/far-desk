@@ -36,6 +36,8 @@ type Progress struct {
 	Total     int64
 	SpeedMBps float64
 	Percent   float64
+	// RemainingSec 预计剩余秒数（速度为 0 时为 0）
+	RemainingSec float64
 }
 
 // ProgressFunc 传输进度回调（在调用方协程中触发）
@@ -60,9 +62,35 @@ type Client struct {
 	// xferMu 串行化所有传输：同一时刻只跑一个任务，避免响应通道互相挤占。
 	xferMu sync.Mutex
 
+	// conflictMu 保护同名冲突策略（rename / overwrite / skip）。
+	conflictMu sync.Mutex
+	conflict   string
+
 	id      atomic.Uint32
 	closed  chan struct{}
 	closeMu sync.Once
+}
+
+// SetConflict 设置同名冲突策略：rename（默认）/ overwrite / skip。
+func (c *Client) SetConflict(policy string) {
+	switch policy {
+	case "rename", "overwrite", "skip":
+	default:
+		policy = "rename"
+	}
+	c.conflictMu.Lock()
+	c.conflict = policy
+	c.conflictMu.Unlock()
+}
+
+// Conflict 返回当前冲突策略。
+func (c *Client) Conflict() string {
+	c.conflictMu.Lock()
+	defer c.conflictMu.Unlock()
+	if c.conflict == "" {
+		return "rename"
+	}
+	return c.conflict
 }
 
 // New 创建客户端并启动事件分发协程。
@@ -130,8 +158,10 @@ func (c *Client) loop() {
 func (c *Client) nextID() uint32 { return c.id.Add(1) }
 
 // expect 预留某个响应类型的接收通道。
+// 通道留足缓冲：多客户端并发时每个客户端都会收到全部 file 通道消息，
+// 按类型单槽缓冲会在「他人消息先到、自己的后到」时把自己的消息挤掉。
 func (c *Client) expect(want uint8) (chan []byte, func(), error) {
-	ch := make(chan []byte, 1)
+	ch := make(chan []byte, 32)
 	c.mu.Lock()
 	if c.pending[want] != nil {
 		c.mu.Unlock()
@@ -303,6 +333,20 @@ func (c *Client) pull(sources []string, targetDir string, fn ProgressFunc) (Prog
 	if err != nil {
 		return Progress{}, nil, err
 	}
+	// 下载方向由本端决定同名处理：改名/跳过/覆盖后再协商续传偏移。
+	ready.Files = xfer.ApplyConflict(ready.Files, c.Conflict())
+	if c.Conflict() == "overwrite" {
+		xfer.RemoveExisting(ready.Files)
+	}
+	if c.Conflict() == "skip" {
+		// 跳过项仍会由对端发来数据（接收端直接丢弃），把期望大小归零，
+		// 避免总进度因跳过项永远到不了 100%。
+		for i := range ready.Files {
+			if ready.Files[i].Skip {
+				ready.Files[i].Size = 0
+			}
+		}
+	}
 	// 下载方向 viewer 是接收方：扫描本地已存在文件，把续传偏移告知 agent。
 	starts := xfer.ExistingStarts(ready.Files)
 	_ = c.send(proto.FileMsgXferResume, proto.FileXferResume{ID: id, Starts: starts})
@@ -376,6 +420,7 @@ func (c *Client) push(files []proto.XferFile, direction string, fn ProgressFunc)
 		Token:     token,
 		Streams:   Streams,
 		Files:     files,
+		Conflict:  c.Conflict(),
 	}
 	// 上传方向 agent 是接收方，会先回传续传偏移再回 Ready，需提前预留接收通道。
 	resumeCh, releaseResume, err := c.expect(proto.FileMsgXferResume)
@@ -398,9 +443,9 @@ func (c *Client) push(files []proto.XferFile, direction string, fn ProgressFunc)
 	defer release()
 
 	t := c.sess.NewTransfer(id, token, xfer.RoleSend, ready.Files, Streams, ch)
-	if payload, ok := c.waitOr(resumeCh, 2*time.Second); ok {
+	if payload, ok := c.waitID(resumeCh, id, 2*time.Second); ok {
 		var resume proto.FileXferResume
-		if json.Unmarshal(payload, &resume) == nil && resume.ID == id {
+		if json.Unmarshal(payload, &resume) == nil {
 			t.SetStarts(resume.Starts)
 		}
 	}
@@ -409,19 +454,13 @@ func (c *Client) push(files []proto.XferFile, direction string, fn ProgressFunc)
 		return progress, xerr
 	}
 
-	timer := time.NewTimer(30 * time.Second)
-	defer timer.Stop()
-	select {
-	case payload := <-endCh:
+	if payload, ok := c.waitID(endCh, id, 30*time.Second); ok {
 		var end proto.FileXferEnd
-		if json.Unmarshal(payload, &end) == nil && end.ID == id && !end.OK {
+		if json.Unmarshal(payload, &end) == nil && !end.OK {
 			return progress, errors.New(end.Err)
 		}
-	case <-timer.C:
-		// 数据已发完，远端结果未回不影响主流程
-	case <-c.closed:
-		return progress, ErrNoSession
 	}
+	// 数据已发完，远端结果未回不影响主流程。
 	return progress, nil
 }
 
@@ -432,6 +471,27 @@ func (c *Client) CancelTransfer() {
 	c.mu.Unlock()
 	if t != nil {
 		t.Cancel()
+	}
+}
+
+// waitID 等待指定类型且 JSON 中 id 匹配的消息；并发传输时用于丢弃其它会话/任务的消息。
+func (c *Client) waitID(ch chan []byte, id uint32, timeout time.Duration) ([]byte, bool) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case payload := <-ch:
+			var head struct {
+				ID uint32 `json:"id"`
+			}
+			if json.Unmarshal(payload, &head) == nil && head.ID == id {
+				return payload, true
+			}
+		case <-timer.C:
+			return nil, false
+		case <-c.closed:
+			return nil, false
+		}
 	}
 }
 
@@ -449,10 +509,10 @@ func (c *Client) negotiate(begin proto.FileXferBegin) (proto.FileXferReady, chan
 		c.sess.DropToken(begin.Token)
 		return proto.FileXferReady{}, nil, err
 	}
-	payload, err := c.wait(readyCh, 20*time.Second)
-	if err != nil {
+	payload, ok := c.waitID(readyCh, begin.ID, 20*time.Second)
+	if !ok {
 		c.sess.DropToken(begin.Token)
-		return proto.FileXferReady{}, nil, err
+		return proto.FileXferReady{}, nil, fmt.Errorf("等待传输协商结果超时")
 	}
 	var ready proto.FileXferReady
 	if err := json.Unmarshal(payload, &ready); err != nil {
@@ -507,6 +567,9 @@ func snapshot(t *xfer.Transfer) Progress {
 	}
 	if p.Total > 0 {
 		p.Percent = float64(p.Done) / float64(p.Total) * 100
+	}
+	if p.SpeedMBps > 0 && p.Total > p.Done {
+		p.RemainingSec = float64(p.Total-p.Done) / (p.SpeedMBps * 1024 * 1024)
 	}
 	return p
 }

@@ -45,7 +45,19 @@ var (
 	procSendInput       = user32.NewProc("SendInput")
 	procGetSystemMetric = user32.NewProc("GetSystemMetrics")
 	procMapVirtualKey   = user32.NewProc("MapVirtualKeyW")
+
+	sasDLL    = windows.NewLazySystemDLL("sas.dll")
+	procSASFn = sasDLL.NewProc("SendSAS")
 )
+
+// SendSAS 触发 Ctrl+Alt+Del。调用无返回值，目标机策略 SoftwareSASGeneration
+// 禁止软件 SAS 时不会有任何效果，由调用方在日志中记录。
+func SendSAS() {
+	if err := procSASFn.Find(); err != nil {
+		return
+	}
+	_, _, _ = procSASFn.Call(1)
+}
 
 type mouseInput struct {
 	dx, dy      int32

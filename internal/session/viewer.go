@@ -80,6 +80,8 @@ type Viewer struct {
 	connMu sync.Mutex
 	conn   proto.FrameConn
 	active atomic.Bool
+	// RateKBps 本端发送文件时的限速（KB/s），由主控端设置。
+	RateKBps atomic.Int64
 }
 
 type agentStats struct {
@@ -439,6 +441,35 @@ func (v *Viewer) SetRemoteDisplay(index int) {
 		index = 255
 	}
 	v.sendCtrl(proto.CtrlSetDisplay, []byte{byte(index)})
+}
+
+// SetRemotePerms 运行时收回或恢复受控端权限（agent 端强制生效）。
+func (v *Viewer) SetRemotePerms(bits uint32) {
+	if !v.active.Load() {
+		return
+	}
+	v.sendCtrl(proto.CtrlSetPerms, []byte{byte(bits & proto.PermAll)})
+}
+
+// SetRateLimit 设置本端发送文件时的限速（KB/s），0 表示不限。
+func (v *Viewer) SetRateLimit(kbps int) {
+	if kbps < 0 {
+		kbps = 0
+	}
+	v.RateKBps.Store(int64(kbps))
+}
+
+// SetRemoteRate 设置受控端发送文件时的限速（KB/s），0 表示不限。
+func (v *Viewer) SetRemoteRate(kbps int) {
+	if !v.active.Load() {
+		return
+	}
+	if kbps < 0 {
+		kbps = 0
+	}
+	buf := make([]byte, 4)
+	binary.BigEndian.PutUint32(buf, uint32(kbps))
+	v.sendCtrl(proto.CtrlSetRate, buf)
 }
 
 // sendCtrl 直接写控制帧，避免输入队列拥塞时丢失画质/音频设置。

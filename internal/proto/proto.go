@@ -51,6 +51,8 @@ const (
 	CtrlSetResolution uint8 = 14 // viewer → agent，w(2) h(2)：输出分辨率，0 0 表示原始分辨率
 	CtrlDisplays      uint8 = 15 // agent → viewer，JSON：显示器列表与当前采集目标
 	CtrlSetDisplay    uint8 = 16 // viewer → agent，index(1)：切换采集显示器
+	CtrlSetPerms      uint8 = 17 // viewer → agent，bits(1)：运行时收回/恢复会话权限
+	CtrlSetRate       uint8 = 18 // viewer → agent，KB/s(4)：文件传输限速，0 表示不限
 )
 
 // video 通道消息类型
@@ -65,11 +67,13 @@ const (
 //	MouseButton : button(1) down(1) x(2) y(2)    button: 0=左 1=右 2=中
 //	MouseWheel  : delta(2, 有符号) x(2) y(2)
 //	Key         : vk(2) down(1) extended(1)
+//	SAS         : 空负载，目标机触发 Ctrl+Alt+Del
 const (
 	InputMouseMove   uint8 = 1
 	InputMouseButton uint8 = 2
 	InputMouseWheel  uint8 = 3
 	InputKey         uint8 = 4
+	InputSAS         uint8 = 5
 )
 
 // clip 通道消息类型

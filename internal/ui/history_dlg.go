@@ -9,6 +9,7 @@ import (
 
 	"github.com/lxn/walk"
 
+	"fardesk/internal/audit"
 	"fardesk/internal/history"
 	"fardesk/internal/i18n"
 )
@@ -125,6 +126,28 @@ func showHistory(owner walk.Form) {
 			return
 		}
 		load()
+	})
+	_, _ = newFlatButtonSized(btnRow, i18n.T("history.exportAudit"), false, 110, 32, func() {
+		fd := &walk.FileDialog{
+			Title:       i18n.T("history.exportAudit"),
+			Filter:      "JSON Lines (*.jsonl)|*.jsonl|所有文件 (*.*)|*.*",
+			FilePath:    "fardesk-audit.jsonl",
+			FilterIndex: 1,
+		}
+		ok, err := fd.ShowSave(dlg)
+		if err != nil {
+			walk.MsgBox(dlg, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
+			return
+		}
+		if !ok {
+			return
+		}
+		if err := audit.Export(fd.FilePath); err != nil {
+			walk.MsgBox(dlg, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
+			return
+		}
+		walk.MsgBox(dlg, i18n.T("history.title"),
+			i18n.T("history.exportAudit.done", "path", fd.FilePath), walk.MsgBoxIconInformation|walk.MsgBoxOK)
 	})
 	_, _ = walk.NewHSpacer(btnRow)
 	_, _ = newFlatButtonSized(btnRow, i18n.T("common.close"), false, 96, 36, func() { dlg.Cancel() })

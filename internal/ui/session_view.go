@@ -17,6 +17,7 @@ import (
 	"github.com/lxn/walk"
 
 	"fardesk/internal/audio"
+	"fardesk/internal/audit"
 	"fardesk/internal/clipboard"
 	"fardesk/internal/deploy"
 	"fardesk/internal/devmgr"
@@ -36,11 +37,20 @@ type sessionView struct {
 
 	dev        devmgr.Device
 	user, pass string
-	agents     []string
+	// sessPass 本次会话的临时连接密码：推送/下载的 agent 使用，常驻 agent 仍用固定配对密码
+	sessPass string
+	agents   []string
+
+	permMu sync.Mutex
+	perm   uint32
 
 	viewer *session.Viewer
 	files  *filectl.Client
 	audio  *audio.Player
+
+	// fileSinks 文件通道消息的多个接收者：文件面板的两个并发通道各用一个客户端。
+	sinkMu    sync.Mutex
+	fileSinks []*filectl.Client
 
 	video  *walk.Composite
 	remote *remoteView
@@ -70,7 +80,7 @@ type sessionView struct {
 
 // newSessionView 创建会话对象与协议会话，画面控件在 createUI 时挂到会话窗口。
 func newSessionView(app *App, dev devmgr.Device) *sessionView {
-	s := &sessionView{app: app, dev: dev}
+	s := &sessionView{app: app, dev: dev, perm: app.settings.PermMask & proto.PermAll}
 	s.viewer = &session.Viewer{
 		Hub:   app.dataHub,
 		Inbox: make(chan *proto.Frame, 256),
@@ -91,7 +101,7 @@ func newSessionView(app *App, dev devmgr.Device) *sessionView {
 			}
 		},
 		OnClipboard: func(text string) {
-			if !s.isActive() || !app.settings.ClipTextEnabled {
+			if !s.isActive() || !s.hasPerm(proto.PermClipboard) || !app.settings.ClipTextEnabled {
 				return
 			}
 			var err error
@@ -105,7 +115,8 @@ func newSessionView(app *App, dev devmgr.Device) *sessionView {
 			}
 		},
 		OnClipImage: func(png []byte) {
-			if !s.isActive() || !app.settings.ClipImageEnabled || len(png) > clipboard.MaxImageBytes {
+			if !s.isActive() || !s.hasPerm(proto.PermClipboard) ||
+				!app.settings.ClipImageEnabled || len(png) > clipboard.MaxImageBytes {
 				return
 			}
 			if err := clipboard.WriteImage(png); err == nil {
@@ -113,13 +124,13 @@ func newSessionView(app *App, dev devmgr.Device) *sessionView {
 			}
 		},
 		OnClipFiles: func(offer proto.ClipFiles) {
-			if !s.isActive() || !app.settings.ClipFilesEnabled {
+			if !s.isActive() || !s.hasPerm(proto.PermFiles) || !app.settings.ClipFilesEnabled {
 				return
 			}
 			app.enqueueClip(func() { s.pullClipboardFiles(offer) })
 		},
 		OnClipEmpty: func() {
-			if !s.isActive() {
+			if !s.isActive() || !s.hasPerm(proto.PermClipboard) {
 				return
 			}
 			if err := clipboard.Clear(); err == nil {
@@ -180,9 +191,40 @@ func newSessionView(app *App, dev devmgr.Device) *sessionView {
 		},
 	}
 	s.files = filectl.New(s.viewer)
-	s.viewer.OnFile = s.files.OnFrame
+	s.viewer.OnFile = s.onFileFrame
+	s.fileSinks = append(s.fileSinks, s.files)
 	s.audio = audio.NewPlayer()
 	return s
+}
+
+// onFileFrame 把文件通道消息分发给所有文件客户端；各客户端按传输 ID 过滤自己的响应。
+func (s *sessionView) onFileFrame(typ uint8, payload []byte) {
+	s.sinkMu.Lock()
+	sinks := append([]*filectl.Client(nil), s.fileSinks...)
+	s.sinkMu.Unlock()
+	for _, c := range sinks {
+		c.OnFrame(typ, payload)
+	}
+}
+
+// addFileSink 注册一个文件客户端（文件面板并发传输用）。
+func (s *sessionView) addFileSink(c *filectl.Client) {
+	s.sinkMu.Lock()
+	s.fileSinks = append(s.fileSinks, c)
+	s.sinkMu.Unlock()
+}
+
+// removeFileSink 注销并关闭文件客户端。
+func (s *sessionView) removeFileSink(c *filectl.Client) {
+	s.sinkMu.Lock()
+	for i, item := range s.fileSinks {
+		if item == c {
+			s.fileSinks = append(s.fileSinks[:i], s.fileSinks[i+1:]...)
+			break
+		}
+	}
+	s.sinkMu.Unlock()
+	c.Close()
 }
 
 // createUI 在会话窗口的视频区创建属于该会话的画面控件。
@@ -206,8 +248,54 @@ func (s *sessionView) createUI(stage *walk.Composite) error {
 	return nil
 }
 
+// sessPassword 返回本会话临时连接密码（推送/下载的 agent 使用）。
+func (s *sessionView) sessPassword() string {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	return s.sessPass
+}
+
+// audit 记录一条本会话的审计事件。
+func (s *sessionView) audit(typ, detail string) {
+	s.connMu.Lock()
+	dev := s.dev
+	s.connMu.Unlock()
+	_ = audit.Append(audit.Event{
+		Type: typ, Device: dev.Name, Hostname: dev.Hostname, IP: dev.IP, Detail: detail,
+	})
+}
+
 // isActive 该会话是否为当前标签页。
 func (s *sessionView) isActive() bool { return s.app.activeSession() == s }
+
+// permSnapshot 返回本会话当前权限位。
+func (s *sessionView) permSnapshot() uint32 {
+	s.permMu.Lock()
+	defer s.permMu.Unlock()
+	return s.perm
+}
+
+// hasPerm 判断本会话是否具备某项权限。
+func (s *sessionView) hasPerm(bit uint32) bool { return s.permSnapshot()&bit != 0 }
+
+// setPerm 运行时调整权限并下发受控端；收回声音权限时同时停止音频转发。
+func (s *sessionView) setPerm(bits uint32) {
+	bits &= proto.PermAll
+	s.permMu.Lock()
+	s.perm = bits
+	s.permMu.Unlock()
+	s.viewer.SetRemotePerms(bits)
+	if bits&proto.PermAudio == 0 {
+		s.viewer.SetRemoteAudio(false)
+	}
+	s.audit("permission", fmt.Sprintf("权限更新为 0x%x", bits))
+	s.app.ui(func() {
+		if s.isActive() {
+			s.app.refreshSessionBar()
+			s.app.updateSessionInfo()
+		}
+	})
+}
 
 // name 会话显示名：优先设备名称，其次 IP。
 func (s *sessionView) name() string {
@@ -278,6 +366,8 @@ func (s *sessionView) startConnect(user, pass string) {
 
 	s.connMu.Lock()
 	s.user, s.pass = user, pass
+	s.sessPass = randomPassword()
+	sessPass := s.sessPass
 	s.connecting = true
 	s.connMarked = false
 	s.synced = false
@@ -297,18 +387,22 @@ func (s *sessionView) startConnect(user, pass string) {
 	}
 	viewerAddr := net.JoinHostPort(localIP, fmt.Sprint(app.settings.ListenPort))
 	if app.share != nil {
-		app.share.SetSession(viewerAddr, app.settings.PairKey, app.settings.Transport,
+		app.share.SetSession(viewerAddr, sessPass, app.settings.Transport,
 			app.settings.FPS, app.settings.EffectiveQuality())
 	}
 
 	opts := deploy.Options{
 		LocalIP:  localIP,
 		Port:     app.settings.ListenPort,
-		Password: app.settings.PairKey,
+		Password: sessPass,
 		FPS:      app.settings.FPS,
 		Quality:  app.settings.EffectiveQuality(),
 		Mode:     app.settings.Transport,
 		AgentDir: agentDir,
+		Approval: "ask",
+	}
+	if !app.settings.ApprovalRequired {
+		opts.Approval = "always"
 	}
 
 	go func() {
@@ -420,7 +514,7 @@ func (s *sessionView) showManual(cause error) {
 			localIP = deploy.LocalIPv4()
 		}
 		viewerAddr := net.JoinHostPort(localIP, fmt.Sprint(app.settings.ListenPort))
-		app.share.SetSession(viewerAddr, app.settings.PairKey, app.settings.Transport,
+		app.share.SetSession(viewerAddr, s.sessPassword(), app.settings.Transport,
 			app.settings.FPS, app.settings.EffectiveQuality())
 		if _, err := app.share.Ensure(); err == nil && localIP != "" {
 			url = app.share.URL(localIP)
@@ -464,6 +558,7 @@ func (s *sessionView) markConnected() {
 	}
 
 	app.devices.MarkConnected(dev.ID)
+	s.audit("connect", fmt.Sprintf("协议 %s，权限 0x%x", s.detailsSnapshot().Protocol, s.permSnapshot()))
 	app.ui(func() {
 		app.refreshTree()
 		app.updateActions()
@@ -497,9 +592,12 @@ func (s *sessionView) syncControls() {
 
 	app := s.app
 	s.viewer.SetRemoteQuality(app.settings.EffectiveQuality())
-	s.viewer.SetRemoteAudio(app.audioOn && s.isActive())
+	s.viewer.SetRemoteAudio(app.audioOn && s.isActive() && s.hasPerm(proto.PermAudio))
 	s.viewer.SetRemoteFPS(app.settings.FPS)
 	s.viewer.SetRemoteResolution(store.ResolutionSize(app.settings.Resolution))
+	s.files.SetConflict(app.settings.Conflict)
+	s.viewer.SetRateLimit(app.settings.RateKBps)
+	s.viewer.SetRemoteRate(app.settings.RateKBps)
 	s.connMu.Lock()
 	displayIndex := s.dev.DisplayIndex
 	s.connMu.Unlock()
@@ -609,6 +707,7 @@ func (s *sessionView) onEnd(d session.Details, err error) {
 
 	reason := reasonOf(err)
 	log.Printf("会话结束（%s）：%v", reason, err)
+	s.audit("disconnect", fmt.Sprintf("%s，时长 %s", reason, d.Duration.Truncate(time.Second)))
 	rec := history.Record{
 		DeviceID:    dev.ID,
 		Name:        d.Hostname,
@@ -749,7 +848,7 @@ func (s *sessionView) fileClipboardSupported() bool {
 
 // pushClipboardFiles 把本机复制的文件传到目标机剪贴板暂存目录。
 func (s *sessionView) pushClipboardFiles(paths []string) {
-	if !s.viewer.IsActive() || !s.isActive() {
+	if !s.viewer.IsActive() || !s.isActive() || !s.hasPerm(proto.PermFiles) {
 		return
 	}
 	app := s.app
@@ -758,14 +857,16 @@ func (s *sessionView) pushClipboardFiles(paths []string) {
 	app.statusf("status.clipSyncing", "n", fmt.Sprint(len(paths)))
 	if _, err := s.files.PushClipboard(paths, nil); err != nil {
 		app.statusf("status.clipFailed", "err", err.Error())
+		s.audit("clipboard", "上传失败: "+err.Error())
 		return
 	}
+	s.audit("clipboard", fmt.Sprintf("上传 %d 个文件到目标机剪贴板", len(paths)))
 	app.statusf("status.clipDone")
 }
 
 // pullClipboardFiles 把目标机复制的文件拉到本地暂存目录并写入剪贴板。
 func (s *sessionView) pullClipboardFiles(offer proto.ClipFiles) {
-	if !s.viewer.IsActive() || !s.isActive() || len(offer.Files) == 0 {
+	if !s.viewer.IsActive() || !s.isActive() || !s.hasPerm(proto.PermFiles) || len(offer.Files) == 0 {
 		return
 	}
 	app := s.app
@@ -786,6 +887,7 @@ func (s *sessionView) pullClipboardFiles(offer proto.ClipFiles) {
 		return
 	}
 	app.clip.Mark()
+	s.audit("clipboard", fmt.Sprintf("从目标机取回 %d 个文件", len(paths)))
 	app.statusf("status.clipDoneLocal")
 }
 
@@ -803,6 +905,10 @@ func (s *sessionView) dropUpload(paths []string) {
 		app.statusf("status.agentOld")
 		return
 	}
+	if !s.hasPerm(proto.PermFiles) {
+		app.statusf("status.noPermission")
+		return
+	}
 	go func() {
 		app.setXferBusy(s, true)
 		defer app.setXferBusy(s, false)
@@ -813,8 +919,10 @@ func (s *sessionView) dropUpload(paths []string) {
 		})
 		if err != nil {
 			app.statusf("status.dropFailed", "err", err.Error())
+			s.audit("file", "拖拽上传失败: "+err.Error())
 			return
 		}
+		s.audit("file", fmt.Sprintf("拖拽上传 %d 项完成", len(paths)))
 		app.statusf("status.dropDone")
 	}()
 }
@@ -835,6 +943,9 @@ const (
 )
 
 func (s *sessionView) sendMouseMove(x, y int) {
+	if !s.hasPerm(proto.PermControl) {
+		return
+	}
 	buf := make([]byte, 4)
 	binary.BigEndian.PutUint16(buf[0:2], uint16(x))
 	binary.BigEndian.PutUint16(buf[2:4], uint16(y))
@@ -842,6 +953,9 @@ func (s *sessionView) sendMouseMove(x, y int) {
 }
 
 func (s *sessionView) sendMouseButton(x, y, button int, down bool) {
+	if !s.hasPerm(proto.PermControl) {
+		return
+	}
 	buf := make([]byte, 6)
 	buf[0] = byte(button)
 	if down {
@@ -853,6 +967,9 @@ func (s *sessionView) sendMouseButton(x, y, button int, down bool) {
 }
 
 func (s *sessionView) sendMouseWheel(x, y, delta int) {
+	if !s.hasPerm(proto.PermControl) {
+		return
+	}
 	buf := make([]byte, 6)
 	binary.BigEndian.PutUint16(buf[0:2], uint16(int16(delta)))
 	binary.BigEndian.PutUint16(buf[2:4], uint16(x))
@@ -861,6 +978,9 @@ func (s *sessionView) sendMouseWheel(x, y, delta int) {
 }
 
 func (s *sessionView) sendKey(vk uint32, down bool) {
+	if !s.hasPerm(proto.PermControl) {
+		return
+	}
 	buf := make([]byte, 4)
 	binary.BigEndian.PutUint16(buf[0:2], uint16(vk))
 	if down {
@@ -870,4 +990,37 @@ func (s *sessionView) sendKey(vk uint32, down bool) {
 		buf[3] = 1
 	}
 	s.viewer.Send(&proto.Frame{Chan: proto.ChanInput, Type: proto.InputKey, Payload: buf})
+}
+
+// 组合键使用的虚拟键码
+const (
+	vkShift   = 0x10
+	vkControl = 0x11
+	vkMenu    = 0x12 // Alt
+	vkTab     = 0x09
+	vkEscape  = 0x1B
+	vkLWin    = 0x5B
+	vkF4      = 0x73
+	vkL       = 0x4C
+)
+
+// sendCombo 依次按下组合键再逆序释放；Ctrl+Alt+Del 走 SendSAS。
+func (s *sessionView) sendCombo(keys ...uint32) {
+	if !s.hasPerm(proto.PermControl) {
+		return
+	}
+	for _, k := range keys {
+		s.sendKey(k, true)
+	}
+	for i := len(keys) - 1; i >= 0; i-- {
+		s.sendKey(keys[i], false)
+	}
+}
+
+// sendSAS 请求目标机触发 Ctrl+Alt+Del。
+func (s *sessionView) sendSAS() {
+	if !s.hasPerm(proto.PermControl) {
+		return
+	}
+	s.viewer.Send(&proto.Frame{Chan: proto.ChanInput, Type: proto.InputSAS})
 }

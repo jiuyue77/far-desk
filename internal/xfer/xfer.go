@@ -69,6 +69,11 @@ type Transfer struct {
 	cancelOnce sync.Once
 	connsMu    sync.Mutex
 	conns      []proto.FrameConn
+
+	rateKBps   atomic.Int64
+	rateMu     sync.Mutex
+	rateTokens float64
+	rateLast   time.Time
 }
 
 // NewToken 生成随机传输令牌
@@ -152,6 +157,9 @@ func (t *Transfer) startOf(idx int) int64 {
 func ExistingStarts(files []proto.XferFile) []int64 {
 	out := make([]int64, len(files))
 	for i, f := range files {
+		if f.Skip {
+			continue
+		}
 		st, err := os.Stat(f.Target)
 		if err != nil || st.IsDir() {
 			continue
@@ -176,6 +184,52 @@ func (t *Transfer) Attach(c proto.FrameConn) {
 
 // Done 传输结束信号
 func (t *Transfer) Done() <-chan struct{} { return t.done }
+
+// SetRateLimit 设置发送方向限速（KB/s），0 表示不限速；传输过程中可随时调整。
+func (t *Transfer) SetRateLimit(kbps int) {
+	if kbps < 0 {
+		kbps = 0
+	}
+	t.rateKBps.Store(int64(kbps))
+}
+
+// throttle 按令牌桶限制多路并发发送的合计速率；取消时能及时退出等待。
+func (t *Transfer) throttle(n int) {
+	rate := t.rateKBps.Load()
+	if rate <= 0 || n <= 0 {
+		return
+	}
+	perSec := float64(rate) * 1024
+	t.rateMu.Lock()
+	now := time.Now()
+	if t.rateLast.IsZero() {
+		t.rateLast = now
+	}
+	t.rateTokens += now.Sub(t.rateLast).Seconds() * perSec
+	if t.rateTokens > perSec {
+		t.rateTokens = perSec
+	}
+	t.rateLast = now
+	t.rateTokens -= float64(n)
+	wait := time.Duration(0)
+	if t.rateTokens < 0 {
+		wait = time.Duration(-t.rateTokens / perSec * float64(time.Second))
+		t.rateTokens = 0
+	}
+	t.rateMu.Unlock()
+	for wait > 0 {
+		step := wait
+		if step > 100*time.Millisecond {
+			step = 100 * time.Millisecond
+		}
+		select {
+		case <-t.cancelCh:
+			return
+		case <-time.After(step):
+		}
+		wait -= step
+	}
+}
 
 // Wait 阻塞到传输结束
 func (t *Transfer) Wait() error {
@@ -289,6 +343,7 @@ func (t *Transfer) send(conns []proto.FrameConn) error {
 					return
 				}
 				t.progress.Add(int64(len(j.data)))
+				t.throttle(len(j.data))
 			}
 		}(c)
 	}
@@ -308,7 +363,7 @@ func (t *Transfer) send(conns []proto.FrameConn) error {
 func (t *Transfer) produce(jobs chan<- chunkJob, errCh <-chan error) error {
 	buf := make([]byte, ChunkSize)
 	for idx, f := range t.Files {
-		if f.Dir {
+		if f.Dir || f.Skip {
 			continue
 		}
 		fh, err := os.Open(f.Source)
@@ -368,6 +423,9 @@ func (t *Transfer) receive(conns []proto.FrameConn) error {
 				t.closeFiles(files)
 				return fmt.Errorf("创建目录 %s 失败: %w", f.Target, err)
 			}
+			continue
+		}
+		if f.Skip {
 			continue
 		}
 		if st, err := os.Stat(f.Target); err == nil && st.Size() > f.Size {
@@ -447,7 +505,7 @@ func (t *Transfer) receive(conns []proto.FrameConn) error {
 	default:
 	}
 	for _, f := range t.Files {
-		if f.Dir {
+		if f.Dir || f.Skip {
 			continue
 		}
 		st, err := os.Stat(f.Target)

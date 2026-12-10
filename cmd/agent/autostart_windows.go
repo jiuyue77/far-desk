@@ -45,7 +45,7 @@ func installAutostart(server, pass, mode string, fps, quality int) (string, erro
 		return "", err
 	}
 	vbs := filepath.Join(startup, "FarDeskAgent.vbs")
-	script := fmt.Sprintf("Set sh = CreateObject(\"WScript.Shell\")\r\nsh.Run \"\"\"%s\"\" -c %s -pass %s -fps %d -quality %d -mode %s\", 0, False\r\n",
+	script := fmt.Sprintf("Set sh = CreateObject(\"WScript.Shell\")\r\nsh.Run \"\"\"%s\"\" -c %s -pass %s -fps %d -quality %d -mode %s -resident\", 0, False\r\n",
 		dest, server, pass, fps, quality, mode)
 	if err := os.WriteFile(vbs, []byte(script), 0o644); err != nil {
 		return "", err

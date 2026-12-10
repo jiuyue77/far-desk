@@ -359,7 +359,7 @@ func showCredentials(owner walk.Form, ip, user string) (string, string, bool) {
 
 // showSettings 设置对话框。
 func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
-	dlg, _ := newDialogScaffold(owner, i18n.T("settings.title"), 460, 640)
+	dlg, _ := newDialogScaffold(owner, i18n.T("settings.title"), 460, 730)
 	if dlg == nil {
 		return in, false
 	}
@@ -415,6 +415,27 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	transportCombo.SetCurrentIndex(transportIdx)
 	transportCombo.SetToolTipText(i18n.T("settings.transport.tip"))
 
+	// 安全与传输：连接审批、传输限速、同名冲突策略。
+	approvalChk, _ := newFlatCheck(conn, i18n.T("settings.approval"), in.ApprovalRequired, 380, nil)
+	rateCell, conflictCell := fieldPair(conn, i18n.T("settings.rateLimit"), i18n.T("settings.conflict"))
+	rateEdit, _ := newFieldEdit(rateCell)
+	rateEdit.SetText(strconv.Itoa(in.RateKBps))
+	rateEdit.SetToolTipText(i18n.T("settings.rateLimit.tip"))
+	conflictCombo, _ := newFlatSelect(conflictCell, nil, 0, nil)
+	conflicts := []string{"rename", "overwrite", "skip"}
+	conflictCombo.SetItems([]string{
+		i18n.T("settings.conflict.rename"),
+		i18n.T("settings.conflict.overwrite"),
+		i18n.T("settings.conflict.skip"),
+	})
+	conflictIdx := 0
+	for i, v := range conflicts {
+		if v == in.Conflict {
+			conflictIdx = i
+		}
+	}
+	conflictCombo.SetCurrentIndex(conflictIdx)
+
 	// 显示
 	disp := sectionCard(dlg, i18n.T("settings.display"))
 	fpsCell, modeCell := fieldPair(disp, i18n.T("settings.fps"), i18n.T("settings.qualityMode"))
@@ -463,6 +484,7 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 		probe, e3 := strconv.Atoi(strings.TrimSpace(probeEdit.Text()))
 		quality, e4 := strconv.Atoi(strings.TrimSpace(qualityEdit.Text()))
 		maxSessions, e5 := strconv.Atoi(strings.TrimSpace(maxEdit.Text()))
+		rate, e6 := strconv.Atoi(strings.TrimSpace(rateEdit.Text()))
 		switch {
 		case e1 != nil || e2 != nil || listenPort < 1 || listenPort > 65535 || dataPort < 1 || dataPort > 65535:
 			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("settings.err.port"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
@@ -476,6 +498,9 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 		case e5 != nil || maxSessions < 1 || maxSessions > 8:
 			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("settings.err.sessions"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
 			return
+		case e6 != nil || rate < 0 || rate > 1<<20:
+			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("settings.err.rate"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+			return
 		}
 		if i := langCombo.CurrentIndex(); i >= 0 && i < len(langs) {
 			out.Language = langs[i]
@@ -488,6 +513,11 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 		}
 		out.Quality = quality
 		out.MaxSessions = maxSessions
+		out.RateKBps = rate
+		out.ApprovalRequired = approvalChk.Checked()
+		if i := conflictCombo.CurrentIndex(); i >= 0 && i < len(conflicts) {
+			out.Conflict = conflicts[i]
+		}
 		if fpsCombo.CurrentIndex() == 1 {
 			out.FPS = 60
 		} else {
@@ -515,7 +545,7 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 
 // showSessionSettings 远程会话内的视频设置：分辨率 / 视频质量 / 采集帧率 / 视频偏好。
 func showSessionSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
-	dlg, _ := newDialogScaffold(owner, i18n.T("session.settings.title"), 420, 280)
+	dlg, _ := newDialogScaffold(owner, i18n.T("session.settings.title"), 420, 470)
 	if dlg == nil {
 		return in, false
 	}
@@ -583,6 +613,17 @@ func showSessionSettings(owner walk.Form, in store.Settings) (store.Settings, bo
 	// 说明放在分辨率下拉框的提示里，避免长文本在窄对话框中截断。
 	resCombo.SetToolTipText(i18n.T("session.settings.tip"))
 
+	// 权限矩阵：收回后 agent 端立即停止对应通道，并作为后续会话默认值。
+	permCard := sectionCard(dlg, i18n.T("session.settings.permissions"))
+	controlChk, _ := newFlatCheck(permCard, i18n.T("session.perm.control"),
+		in.PermMask&proto.PermControl != 0, 380, nil)
+	clipChk, _ := newFlatCheck(permCard, i18n.T("session.perm.clipboard"),
+		in.PermMask&proto.PermClipboard != 0, 380, nil)
+	filesChk, _ := newFlatCheck(permCard, i18n.T("session.perm.files"),
+		in.PermMask&proto.PermFiles != 0, 380, nil)
+	audioChk, _ := newFlatCheck(permCard, i18n.T("session.perm.audio"),
+		in.PermMask&proto.PermAudio != 0, 380, nil)
+
 	out := in
 	confirmed := false
 	dialogButtons(dlg, i18n.T("common.ok"), i18n.T("common.cancel"), func() {
@@ -600,6 +641,20 @@ func showSessionSettings(owner walk.Form, in store.Settings) (store.Settings, bo
 		if i := prefCombo.CurrentIndex(); i >= 0 && i < len(prefs) {
 			out.QualityMode = prefs[i]
 		}
+		var mask uint32
+		if controlChk.Checked() {
+			mask |= proto.PermControl
+		}
+		if clipChk.Checked() {
+			mask |= proto.PermClipboard
+		}
+		if filesChk.Checked() {
+			mask |= proto.PermFiles
+		}
+		if audioChk.Checked() {
+			mask |= proto.PermAudio
+		}
+		out.PermMask = mask
 		confirmed = true
 		dlg.Accept()
 	})

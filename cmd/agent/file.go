@@ -126,17 +126,25 @@ func runTransfer(conn proto.FrameConn, b proto.FileXferBegin, dataAddr string, c
 		role = xfer.RoleReceive
 		root, err = clipboardStaging(b.ID)
 		if err == nil {
-			files, err = resolveTargets(b.Files, root)
+			files, err = resolveTargets(b.Files, root, b.Conflict)
 		}
 	case "drop":
 		role = xfer.RoleReceive
 		root, err = desktopDir()
 		if err == nil {
-			files, err = resolveTargets(b.Files, root)
+			files, err = resolveTargets(b.Files, root, b.Conflict)
 		}
 	default:
 		role = xfer.RoleReceive
 		files = b.Files
+	}
+	if err == nil && role == xfer.RoleReceive {
+		files = xfer.ApplyConflict(files, b.Conflict)
+		if b.Conflict == "overwrite" {
+			xfer.RemoveExisting(files)
+		} else if b.Conflict == "skip" {
+			files = dropSkipped(files)
+		}
 	}
 	if err != nil {
 		if root != "" && b.Direction == "clipup" {
@@ -152,6 +160,7 @@ func runTransfer(conn proto.FrameConn, b proto.FileXferBegin, dataAddr string, c
 
 	connCh := make(chan proto.FrameConn, streams)
 	t := xfer.NewWithChan(b.ID, b.Token, role, files, streams, connCh)
+	t.SetRateLimit(int(sessionRate.Load()))
 	registerXfer(t)
 	defer unregisterXfer(b.ID)
 
@@ -233,8 +242,9 @@ func desktopDir() (string, error) {
 }
 
 // resolveTargets 把相对目标路径拼到接收根目录下，并拒绝越界路径。
-// 顶层项与目标目录已有内容同名时追加序号，避免拖拽/粘贴覆盖用户原文件。
-func resolveTargets(files []proto.XferFile, root string) ([]proto.XferFile, error) {
+// rename 时顶层项与目标目录已有内容同名则追加序号；overwrite/skip 保留原名，
+// 由 ApplyConflict 按策略统一处理。
+func resolveTargets(files []proto.XferFile, root, policy string) ([]proto.XferFile, error) {
 	assigned := make(map[string]string, 4)
 	out := make([]proto.XferFile, len(files))
 	for i, f := range files {
@@ -249,7 +259,10 @@ func resolveTargets(files []proto.XferFile, root string) ([]proto.XferFile, erro
 		}
 		name, ok := assigned[top]
 		if !ok {
-			name = availableName(root, top)
+			name = top
+			if policy == "" || policy == "rename" {
+				name = availableName(root, top)
+			}
 			assigned[top] = name
 		}
 		out[i] = f
@@ -260,6 +273,17 @@ func resolveTargets(files []proto.XferFile, root string) ([]proto.XferFile, erro
 		}
 	}
 	return out, nil
+}
+
+// dropSkipped 过滤掉“跳过”标记的条目；跳过项不参与传输与 Ready 列表。
+func dropSkipped(files []proto.XferFile) []proto.XferFile {
+	out := make([]proto.XferFile, 0, len(files))
+	for _, f := range files {
+		if !f.Skip {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // availableName 返回 root 下未被占用的名称，重复时追加序号。

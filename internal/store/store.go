@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"fardesk/internal/proto"
 )
 
 // Dir 返回 %APPDATA%\FarDesk（目录不存在时创建）
@@ -89,6 +91,13 @@ type Settings struct {
 	ProbeIntervalSec int    `json:"probeIntervalSec"`
 	SaveCredential   bool   `json:"saveCredential"`
 	AutoCleanup      bool   `json:"autoCleanup"`
+	// PermMask 新会话的默认权限位；ApprovalRequired 连接前是否要求目标机确认
+	PermMask         uint32 `json:"perm"`
+	ApprovalRequired bool   `json:"approvalRequired"`
+	// RateKBps 文件传输限速（KB/s），0 表示不限
+	RateKBps int `json:"rateKBps"`
+	// Conflict 同名冲突策略：rename（默认）/ overwrite / skip
+	Conflict string `json:"conflict"`
 }
 
 // DefaultSettings 返回默认设置
@@ -111,6 +120,9 @@ func DefaultSettings() Settings {
 		ProbeIntervalSec: 10,
 		SaveCredential:   true,
 		AutoCleanup:      true,
+		PermMask:         proto.PermAll,
+		ApprovalRequired: true,
+		Conflict:         "rename",
 	}
 }
 
@@ -149,6 +161,20 @@ func ResolutionSize(v string) (int, int) {
 func LoadSettings() Settings {
 	s := DefaultSettings()
 	_ = LoadJSON("settings.json", &s)
+	// 0.9.1 及更早的配置文件没有 perm / approvalRequired 字段，需补默认值而非零值。
+	if path, err := Path("settings.json"); err == nil {
+		if data, err := os.ReadFile(path); err == nil {
+			var raw map[string]json.RawMessage
+			if json.Unmarshal(data, &raw) == nil {
+				if _, ok := raw["perm"]; !ok {
+					s.PermMask = proto.PermAll
+				}
+				if _, ok := raw["approvalRequired"]; !ok {
+					s.ApprovalRequired = true
+				}
+			}
+		}
+	}
 	if s.Language == "" {
 		s.Language = "zh-CN"
 	}
@@ -189,6 +215,15 @@ func LoadSettings() Settings {
 	}
 	if s.ProbeIntervalSec < 3 || s.ProbeIntervalSec > 600 {
 		s.ProbeIntervalSec = 10
+	}
+	s.PermMask &= proto.PermAll
+	if s.RateKBps < 0 || s.RateKBps > 1<<20 {
+		s.RateKBps = 0
+	}
+	switch s.Conflict {
+	case "rename", "overwrite", "skip":
+	default:
+		s.Conflict = "rename"
 	}
 	return s
 }

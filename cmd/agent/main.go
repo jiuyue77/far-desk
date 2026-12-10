@@ -35,7 +35,7 @@ import (
 	"fardesk/internal/xfer"
 )
 
-const agentVersion = "0.9.1"
+const agentVersion = "0.9.2"
 
 // 当前推流画面尺寸（可能已按主控端要求缩放），输入与光标坐标都以此为基准。
 var (
@@ -43,7 +43,14 @@ var (
 	streamH atomic.Int32
 	// currentDisplay 当前采集的显示器，输入坐标与光标位置都相对它换算。
 	currentDisplay atomic.Value // capture.Display
+	// sessionPerms 会话权限位，握手时下发、可运行时收回；未携带时按全部允许。
+	sessionPerms atomic.Uint32
+	// sessionRate 文件传输限速（KB/s），0 表示不限速。
+	sessionRate atomic.Int64
 )
+
+// allowed 判断当前会话是否具备某项权限。
+func allowed(perm uint32) bool { return sessionPerms.Load()&perm != 0 }
 
 // displaySnapshot 返回当前采集的显示器；尚未初始化时取主显示器。
 func displaySnapshot() capture.Display {
@@ -195,6 +202,8 @@ func main() {
 		uninstall = flag.Bool("uninstall", false, "移除登录自启动")
 		ui        = flag.Bool("ui", false, "显示受控端界面")
 		headless  = flag.Bool("headless", false, "无界面运行（由界面或主控端拉起）")
+		resident  = flag.Bool("resident", false, "常驻模式：使用固定配对密码校验（登录自启动安装时写入）")
+		approve   = flag.String("approve", "ask", "连接审批：ask 每次询问 / always 始终允许 / deny 拒绝")
 	)
 	flag.Parse()
 
@@ -238,7 +247,6 @@ func main() {
 		log.Printf("已安装登录自启动：%s", vbs)
 		return
 	}
-
 	// 由临时服务（SYSTEM / Session 0）启动时，先把断开的会话接回控制台，
 	// 再提升到已登录用户的交互式会话。
 	reconnectDisconnectedSessions()
@@ -252,6 +260,10 @@ func main() {
 	}
 	lastDesktopName = inputDesktopName()
 	log.Printf("当前输入桌面: %s（Winlogon 表示锁屏）", lastDesktopName)
+
+	// 连接审批在交互式会话内进行：无人应答 30 秒自动拒绝。
+	// 放在握手成功之后，避免未通过密码校验的连接也能触发目标机弹窗。
+	sessionPerms.Store(proto.PermAll)
 
 	tpMode := strings.ToLower(strings.TrimSpace(*mode))
 	if tpMode != "tcp" && tpMode != "udp" && tpMode != "quic" && tpMode != "auto" {
@@ -277,6 +289,7 @@ func main() {
 		Hostname:  hostname,
 		Agent:     agentVersion,
 		Transport: tpMode,
+		Resident:  *resident,
 	}
 	// 点对点直连（P2P 组网模型）：auto 依次尝试 QUIC → UDP → TCP。
 	order := []string{tpMode}
@@ -326,6 +339,17 @@ func main() {
 	}
 	log.Printf("已连接主控端 %s [%s]", conn.RemoteAddr(), conn.Method())
 	defer conn.Close()
+	// 会话权限与传输限速由主控端下发；旧主控端未携带权限时按全部允许处理。
+	if info.PermSet {
+		sessionPerms.Store(info.Perm & proto.PermAll)
+	}
+	sessionRate.Store(int64(info.RateKBps))
+	log.Printf("会话权限: 0x%x，传输限速: %d KB/s", sessionPerms.Load(), sessionRate.Load())
+	// 密码校验通过后再由目标机确认本次连接，避免未认证连接触发弹窗。
+	if !approveConnection(*approve, *server) {
+		log.Printf("本次连接未获目标机批准，已断开")
+		return
+	}
 	// 会话结束（进程退出）时删除本机剪贴板暂存文件。
 	defer xfer.CleanupStaging(0)
 
@@ -688,7 +712,7 @@ func main() {
 			}
 
 		case <-clipTicker.C:
-			if clipW.Changed() {
+			if allowed(proto.PermClipboard) && clipW.Changed() {
 				if err := sendLocalClipboard(conn); err != nil {
 					log.Printf("发送剪贴板失败: %v", err)
 					return
@@ -761,10 +785,28 @@ func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher,
 			}
 		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlSetAudio:
 			if len(f.Payload) >= 1 {
+				on := f.Payload[0] != 0 && allowed(proto.PermAudio)
 				select {
-				case audioCh <- f.Payload[0] != 0:
+				case audioCh <- on:
 				default:
 				}
+			}
+		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlSetPerms:
+			if len(f.Payload) >= 1 {
+				sessionPerms.Store(uint32(f.Payload[0]) & proto.PermAll)
+				log.Printf("会话权限已更新: 0x%x", sessionPerms.Load())
+				if !allowed(proto.PermAudio) {
+					select {
+					case audioCh <- false:
+					default:
+					}
+				}
+			}
+		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlSetRate:
+			if len(f.Payload) >= 4 {
+				rate := int64(binary.BigEndian.Uint32(f.Payload[:4]))
+				sessionRate.Store(rate)
+				log.Printf("传输限速已更新: %d KB/s", rate)
 			}
 		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlSetDisplay:
 			if len(f.Payload) >= 1 {
@@ -787,19 +829,21 @@ func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher,
 		case f.Chan == proto.ChanInput:
 			handleInput(f)
 		case f.Chan == proto.ChanClip && f.Type == proto.ClipText:
-			if clipboard.WriteText(string(f.Payload)) == nil {
+			if allowed(proto.PermClipboard) && clipboard.WriteText(string(f.Payload)) == nil {
 				clipW.Mark()
 			}
 		case f.Chan == proto.ChanClip && f.Type == proto.ClipImage:
-			if clipboard.WriteImage(f.Payload) == nil {
+			if allowed(proto.PermClipboard) && clipboard.WriteImage(f.Payload) == nil {
 				clipW.Mark()
 			}
 		case f.Chan == proto.ChanClip && f.Type == proto.ClipEmpty:
-			if clipboard.Clear() == nil {
+			if allowed(proto.PermClipboard) && clipboard.Clear() == nil {
 				clipW.Mark()
 			}
 		case f.Chan == proto.ChanFile:
-			handleFileFrame(conn, f, dataAddr, clipW)
+			if allowed(proto.PermFiles) {
+				handleFileFrame(conn, f, dataAddr, clipW)
+			}
 		}
 	}
 }
@@ -807,10 +851,17 @@ func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher,
 // handleInput 把主控端下发的输入事件注入本机。坐标为当前推流图像像素坐标，
 // 映射时以当前采集显示器为基准，多显示器下不会偏移到主屏。
 func handleInput(f *proto.Frame) {
+	if !allowed(proto.PermControl) {
+		return
+	}
 	imgW, imgH := streamSize()
 	d := displaySnapshot()
 	m := input.Monitor{Left: d.Left, Top: d.Top, Width: d.Width, Height: d.Height}
 	switch f.Type {
+	case proto.InputSAS:
+		log.Printf("收到 Ctrl+Alt+Del 请求")
+		input.SendSAS()
+		return
 	case proto.InputMouseMove:
 		if len(f.Payload) < 4 {
 			return

@@ -27,6 +27,7 @@ import (
 	"github.com/lxn/walk"
 	"github.com/lxn/win"
 
+	"fardesk/internal/audit"
 	"fardesk/internal/clipboard"
 	"fardesk/internal/deploy"
 	"fardesk/internal/devmgr"
@@ -40,7 +41,7 @@ import (
 )
 
 // Version 主控端版本
-const Version = "0.9.1"
+const Version = "0.9.2"
 
 // tbButton 按钮条中的按钮与其对应菜单动作。
 type tbButton struct {
@@ -116,6 +117,7 @@ type App struct {
 	sessQuality          *walk.Label
 	btnQualityDown       *flatButton
 	btnQualityUp         *flatButton
+	btnCombo             *flatButton
 	btnAudio             *flatButton
 	displaySel           *flatSelect
 	btnSessionSettings   *flatButton
@@ -132,6 +134,8 @@ type App struct {
 
 	stopProbe chan struct{}
 	closing   atomic.Bool
+	// auth 按来源 IP 限制会话密码暴力破解
+	auth authLimiter
 
 	// 剪贴板同步任务队列：只保留最新一项，避免长传输期间积压过期内容。
 	clipSignal  chan struct{}
@@ -562,6 +566,12 @@ func (a *App) buildSessionWindow() error {
 	a.displaySel.SetVisible(false)
 	_ = a.displaySel.SetToolTipText(i18n.T("session.display.tip"))
 
+	if a.btnCombo, err = newOverlayButtonSized(sessBar, i18n.T("session.combo"),
+		68, 32, a.showComboMenu); err != nil {
+		return err
+	}
+	_ = a.btnCombo.SetToolTipText(i18n.T("session.combo.tip"))
+
 	audioLabel := i18n.T("session.audio.off")
 	if a.audioOn {
 		audioLabel = i18n.T("session.audio.on")
@@ -819,7 +829,7 @@ func (a *App) activateSession(s *sessionView) {
 	if a.settings.AudioEnabled {
 		a.audioOn = true
 	}
-	s.updateAudio(true, a.audioOn)
+	s.updateAudio(true, a.audioOn && s.hasPerm(proto.PermAudio))
 	if a.sessBar != nil {
 		_ = a.sessBar.BringToTop()
 		a.setSessionBarVisible(!a.barHidden)
@@ -952,37 +962,40 @@ func (a *App) layoutTabs() {
 	}
 }
 
-// showTabMenu 在会话标签上弹出右键菜单：重新连接 / 关闭会话。
-func (a *App) showTabMenu(s *sessionView) {
-	if a.sessWin == nil || s == nil {
-		return
+// menuEntry 弹出菜单中的一项。
+type menuEntry struct {
+	id      uint32
+	text    string
+	enabled bool
+}
+
+// popupMenu 在鼠标位置弹出菜单并返回选中项 ID，0 表示取消。
+func (a *App) popupMenu(entries []menuEntry) uint32 {
+	if a.sessWin == nil {
+		return 0
 	}
 	hmenu := win.CreatePopupMenu()
 	if hmenu == 0 {
-		return
+		return 0
 	}
 	defer win.DestroyMenu(hmenu)
-	insert := func(id uint32, text string, state uint32) {
-		win.InsertMenuItem(hmenu, id, true, &win.MENUITEMINFO{
+	for _, e := range entries {
+		state := uint32(win.MFS_ENABLED)
+		if !e.enabled {
+			state = win.MFS_DISABLED
+		}
+		win.InsertMenuItem(hmenu, e.id, true, &win.MENUITEMINFO{
 			CbSize:     uint32(unsafe.Sizeof(win.MENUITEMINFO{})),
 			FMask:      win.MIIM_ID | win.MIIM_STRING | win.MIIM_STATE,
 			FType:      win.MFT_STRING,
 			FState:     state,
-			WID:        id,
-			DwTypeData: syscall.StringToUTF16Ptr(text),
+			WID:        e.id,
+			DwTypeData: syscall.StringToUTF16Ptr(e.text),
 		})
 	}
-	reachable := s.user != "" || s.pass != ""
-	state := uint32(win.MFS_ENABLED)
-	if !reachable || s.connecting {
-		state = win.MFS_DISABLED
-	}
-	insert(1, i18n.T("session.reconnect"), state)
-	insert(2, i18n.T("session.tab.close"), win.MFS_ENABLED)
-
 	var pt win.POINT
 	if !win.GetCursorPos(&pt) {
-		return
+		return 0
 	}
 	root := a.sessWin.Handle()
 	win.SetForegroundWindow(root)
@@ -990,11 +1003,75 @@ func (a *App) showTabMenu(s *sessionView) {
 		win.TPM_LEFTALIGN|win.TPM_TOPALIGN|win.TPM_RETURNCMD|win.TPM_NOANIMATION,
 		pt.X, pt.Y, root, nil)
 	win.PostMessage(root, win.WM_NULL, 0, 0)
+	return uint32(cmd)
+}
+
+// showTabMenu 在会话标签上弹出右键菜单：重新连接 / 关闭会话。
+func (a *App) showTabMenu(s *sessionView) {
+	if a.sessWin == nil || s == nil {
+		return
+	}
+	reachable := s.user != "" || s.pass != ""
+	cmd := a.popupMenu([]menuEntry{
+		{1, i18n.T("session.reconnect"), reachable && !s.connecting},
+		{2, i18n.T("session.tab.close"), true},
+	})
 	switch cmd {
 	case 1:
 		s.restart()
 	case 2:
 		a.closeSession(s)
+	}
+}
+
+// showComboMenu 弹出组合键菜单：CAD/Alt+Tab/Win 等通过 SendInput 或 SendSAS 发送。
+func (a *App) showComboMenu() {
+	s := a.activeSession()
+	if s == nil || !s.viewer.IsActive() {
+		return
+	}
+	if !s.hasPerm(proto.PermControl) {
+		a.setStatus(i18n.T("status.noPermission"))
+		return
+	}
+	const (
+		cmdSAS = 1 + iota
+		cmdAltTab
+		cmdAltShiftTab
+		cmdWin
+		cmdTaskMgr
+		cmdAltF4
+		cmdLock
+		cmdCtrlEsc
+	)
+	cmd := a.popupMenu([]menuEntry{
+		{cmdSAS, i18n.T("combo.sas"), true},
+		{cmdAltTab, i18n.T("combo.altTab"), true},
+		{cmdAltShiftTab, i18n.T("combo.altShiftTab"), true},
+		{cmdWin, i18n.T("combo.win"), true},
+		{cmdTaskMgr, i18n.T("combo.taskMgr"), true},
+		{cmdAltF4, i18n.T("combo.altF4"), true},
+		{cmdLock, i18n.T("combo.lock"), true},
+		{cmdCtrlEsc, i18n.T("combo.ctrlEsc"), true},
+	})
+	switch cmd {
+	case cmdSAS:
+		s.sendSAS()
+		a.setStatus(i18n.T("combo.sasSent"))
+	case cmdAltTab:
+		s.sendCombo(vkMenu, vkTab)
+	case cmdAltShiftTab:
+		s.sendCombo(vkMenu, vkShift, vkTab)
+	case cmdWin:
+		s.sendCombo(vkLWin)
+	case cmdTaskMgr:
+		s.sendCombo(vkControl, vkShift, vkEscape)
+	case cmdAltF4:
+		s.sendCombo(vkMenu, vkF4)
+	case cmdLock:
+		s.sendCombo(vkLWin, vkL)
+	case cmdCtrlEsc:
+		s.sendCombo(vkControl, vkEscape)
 	}
 }
 
@@ -1511,6 +1588,12 @@ func (a *App) startAccept() {
 // acceptConn 完成握手并把连接交给对应的待连会话。
 // 连接上没有会话标识，先读 HELLO 才能用来源 IP / 计算机名确定归属。
 func (a *App) acceptConn(c proto.FrameConn) {
+	ip := hostOnly(c.RemoteAddr().String())
+	if a.auth.blocked(ip) {
+		log.Printf("来源 %s 认证失败次数过多，暂时拒绝", ip)
+		_ = c.Close()
+		return
+	}
 	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
 	hello, err := proto.ReadHello(c)
 	if err != nil {
@@ -1523,11 +1606,27 @@ func (a *App) acceptConn(c proto.FrameConn) {
 		_ = c.Close()
 		return
 	}
-	if err := proto.ServerHandshake(c, a.settings.PairKey, a.dataHub.Port()); err != nil {
+	// 常驻 agent 用固定配对密码，推送/下载的 agent 用本会话临时密码。
+	password := a.settings.PairKey
+	if !hello.Resident {
+		password = sv.sessPassword()
+	}
+	cfg := proto.SessionInfo{
+		DataPort: a.dataHub.Port(),
+		Perm:     sv.permSnapshot(),
+		PermSet:  true,
+		RateKBps: a.settings.RateKBps,
+	}
+	if err := proto.ServerHandshake(c, password, cfg); err != nil {
+		a.auth.fail(ip)
+		_ = audit.Append(audit.Event{
+			Type: "authFail", IP: ip, Hostname: hello.Hostname, Detail: err.Error(),
+		})
 		log.Printf("握手失败（%s）: %v", c.RemoteAddr(), err)
 		_ = c.Close()
 		return
 	}
+	a.auth.reset(ip)
 	_ = c.SetDeadline(time.Time{})
 	if !a.hasSession(sv) {
 		_ = c.Close()
@@ -1636,13 +1735,13 @@ func (a *App) startClipboard() {
 // 命中的格式若已关闭同步则整条跳过，避免把文件名、URL 等次要格式当作用户意图。
 func (a *App) pushLocalClipboard() {
 	s := a.activeSession()
-	if s == nil || !s.viewer.IsActive() {
+	if s == nil || !s.viewer.IsActive() || !s.hasPerm(proto.PermClipboard) {
 		return
 	}
 	hasFiles, hasImage, hasText := clipboard.Formats()
 	switch {
 	case hasFiles:
-		if !a.settings.ClipFilesEnabled || !s.fileClipboardSupported() {
+		if !a.settings.ClipFilesEnabled || !s.fileClipboardSupported() || !s.hasPerm(proto.PermFiles) {
 			return
 		}
 		paths, ok := clipboard.ReadFiles()
@@ -1954,6 +2053,12 @@ func (a *App) openSessionSettings() {
 	s.viewer.SetRemoteQuality(a.settings.EffectiveQuality())
 	s.viewer.SetRemoteFPS(a.settings.FPS)
 	s.viewer.SetRemoteResolution(store.ResolutionSize(a.settings.Resolution))
+	s.setPerm(a.settings.PermMask)
+	s.viewer.SetRateLimit(a.settings.RateKBps)
+	s.viewer.SetRemoteRate(a.settings.RateKBps)
+	if s.files != nil {
+		s.files.SetConflict(a.settings.Conflict)
+	}
 	if err := store.SaveSettings(a.settings); err != nil {
 		log.Printf("保存会话设置失败: %v", err)
 	}
@@ -1992,6 +2097,10 @@ func (a *App) toggleAudio() {
 	if s == nil || !s.viewer.IsActive() {
 		return
 	}
+	if !s.hasPerm(proto.PermAudio) {
+		a.setStatus(i18n.T("status.noPermission"))
+		return
+	}
 	a.audioOn = !a.audioOn
 	a.settings.AudioEnabled = a.audioOn
 	s.viewer.SetRemoteAudio(a.audioOn)
@@ -2015,9 +2124,9 @@ func (a *App) refreshSessionBar() {
 	} else {
 		a.btnAudio.SetText(i18n.T("session.audio.off"))
 	}
-	a.btnAudio.SetActive(active)
+	a.btnAudio.SetActive(active && s != nil && s.hasPerm(proto.PermAudio))
 	a.btnSessionSettings.SetActive(active)
-	a.btnSessionFiles.SetActive(active)
+	a.btnSessionFiles.SetActive(active && s != nil && s.hasPerm(proto.PermFiles))
 	a.btnSessionDisconnect.SetActive(active)
 	if a.btnCancelXfer != nil {
 		a.btnCancelXfer.SetActive(active)
@@ -2386,12 +2495,24 @@ func (a *App) openSettings() {
 	if portChanged {
 		walk.MsgBox(a.mw, i18n.T("settings.title"), i18n.T("settings.portChanged"), walk.MsgBoxIconInformation|walk.MsgBoxOK)
 	}
+	// 限速与冲突策略对当前会话即时生效，下次文件传输使用新设置。
+	if s := a.activeSession(); s != nil {
+		s.viewer.SetRateLimit(out.RateKBps)
+		s.viewer.SetRemoteRate(out.RateKBps)
+		if s.files != nil {
+			s.files.SetConflict(out.Conflict)
+		}
+	}
 }
 
 func (a *App) openFiles() {
 	s := a.activeSession()
 	if s == nil || !s.viewer.IsActive() {
 		walk.MsgBox(a.mw, i18n.T("common.info"), i18n.T("files.notConnected"), walk.MsgBoxIconInformation|walk.MsgBoxOK)
+		return
+	}
+	if !s.hasPerm(proto.PermFiles) {
+		walk.MsgBox(a.mw, i18n.T("common.info"), i18n.T("status.noPermission"), walk.MsgBoxIconInformation|walk.MsgBoxOK)
 		return
 	}
 	name := s.detailsSnapshot().Hostname
@@ -2403,7 +2524,7 @@ func (a *App) openFiles() {
 	if a.sessWin != nil && a.sessWin.Visible() {
 		owner = a.sessWin
 	}
-	showFiles(owner, s.viewer, s.files, name, a.settings.FPS)
+	showFiles(owner, s, name, a.settings.FPS)
 }
 
 func (a *App) openDetails() {

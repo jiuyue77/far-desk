@@ -79,14 +79,17 @@ func (m *fileModel) at(i int) (fileEntry, bool) {
 // xferTask 传输队列中的一项（单个文件或目录）。
 type xferTask struct {
 	label string
-	run   func(filectl.ProgressFunc) (filectl.Progress, error)
+	run   func(*filectl.Client, filectl.ProgressFunc) (filectl.Progress, error)
 }
 
 // fileDialog 双栏文件面板：上为受控端，下为本机。
 type fileDialog struct {
 	dlg   *walk.Dialog
+	sv    *sessionView
 	sess  *session.Viewer
 	files *filectl.Client
+	// workers 两个并发传输客户端：控制通道按传输 ID 过滤响应，可同时跑两路。
+	workers []*filectl.Client
 
 	remotePath  string // 空表示盘符列表
 	localDir    string
@@ -116,10 +119,11 @@ type fileDialog struct {
 }
 
 // showFiles 打开文件管理面板。restoreFPS 为传输结束后恢复的采集帧率。
-func showFiles(owner walk.Form, sess *session.Viewer, files *filectl.Client, title string, restoreFPS int) {
+func showFiles(owner walk.Form, sv *sessionView, title string, restoreFPS int) {
 	d := &fileDialog{
-		sess:        sess,
-		files:       files,
+		sv:          sv,
+		sess:        sv.viewer,
+		files:       sv.files,
 		remoteModel: &fileModel{},
 		localModel:  &fileModel{},
 		restoreFPS:  restoreFPS,
@@ -130,6 +134,18 @@ func showFiles(owner walk.Form, sess *session.Viewer, files *filectl.Client, tit
 	if err := d.build(owner, title); err != nil {
 		return
 	}
+	// 两个并发传输通道：各自持有独立客户端，控制响应按传输 ID 过滤互不干扰。
+	for i := 0; i < 2; i++ {
+		job := filectl.New(sv.viewer)
+		job.SetConflict(sv.files.Conflict())
+		d.workers = append(d.workers, job)
+		sv.addFileSink(job)
+	}
+	defer func() {
+		for _, c := range d.workers {
+			sv.removeFileSink(c)
+		}
+	}()
 	d.dlg.Run()
 }
 
@@ -648,8 +664,8 @@ func (d *fileDialog) remoteTasks(entries []fileEntry) []*xferTask {
 		src := joinRemote(d.remotePath, e.Name)
 		tasks = append(tasks, &xferTask{
 			label: i18n.T("files.downloadLabel") + " " + e.Name,
-			run: func(fn filectl.ProgressFunc) (filectl.Progress, error) {
-				return d.files.Download(src, localDir, fn)
+			run: func(c *filectl.Client, fn filectl.ProgressFunc) (filectl.Progress, error) {
+				return c.Download(src, localDir, fn)
 			},
 		})
 	}
@@ -668,8 +684,8 @@ func (d *fileDialog) localTasks(entries []fileEntry) []*xferTask {
 		local := filepath.Join(d.localDir, e.Name)
 		tasks = append(tasks, &xferTask{
 			label: i18n.T("files.uploadLabel") + " " + e.Name,
-			run: func(fn filectl.ProgressFunc) (filectl.Progress, error) {
-				return d.files.Upload(local, remoteDir, fn)
+			run: func(c *filectl.Client, fn filectl.ProgressFunc) (filectl.Progress, error) {
+				return c.Upload(local, remoteDir, fn)
 			},
 		})
 	}
@@ -762,22 +778,20 @@ func (d *fileDialog) enqueue(tasks []*xferTask) {
 	d.queueMu.Lock()
 	d.queue = append(d.queue, tasks...)
 	d.qTotal += len(tasks)
-	if d.running {
-		left := d.qTotal - d.qDone
+	left := d.qTotal - d.qDone
+	if d.running || d.busy.Load() {
 		d.queueMu.Unlock()
 		d.setStatus(i18n.T("files.queued", "n", strconv.Itoa(left)))
 		return
 	}
 	d.running = true
 	d.queueMu.Unlock()
+	d.kick()
+}
 
+// kick 启动新一轮执行（最多 2 个并发通道）。
+func (d *fileDialog) kick() {
 	if !d.busy.CompareAndSwap(false, true) {
-		d.queueMu.Lock()
-		d.running = false
-		d.queue = nil
-		d.qTotal, d.qDone = 0, 0
-		d.queueMu.Unlock()
-		d.setStatus(i18n.T("files.busy"))
 		return
 	}
 	d.setBusy(true)
@@ -786,61 +800,95 @@ func (d *fileDialog) enqueue(tasks []*xferTask) {
 	go d.runQueue()
 }
 
-// runQueue 串行执行队列中的任务，失败的保留供重试。
+// runQueue 以 2 个并发通道执行队列，失败的保留供重试。
 func (d *fileDialog) runQueue() {
+	tasks := make(chan *xferTask, len(d.workers))
+	var wg sync.WaitGroup
+	for _, c := range d.workers {
+		wg.Add(1)
+		go func(c *filectl.Client) {
+			defer wg.Done()
+			for task := range tasks {
+				d.runTask(c, task)
+			}
+		}(c)
+	}
 	for {
 		d.queueMu.Lock()
 		if len(d.queue) == 0 {
 			d.running = false
 			d.queueMu.Unlock()
-			d.finishQueue()
-			return
+			break
 		}
 		task := d.queue[0]
 		d.queue = d.queue[1:]
 		d.qDone++
-		index, total := d.qDone, d.qTotal
 		d.queueMu.Unlock()
-
-		label := task.label
-		if total > 1 {
-			label = i18n.T("files.queueItem", "i", strconv.Itoa(index),
-				"n", strconv.Itoa(total), "label", label)
-		}
-		startMsg := i18n.T("files.transferring", "label", label, "pct", "0",
-			"done", "-", "total", "-", "speed", "0")
-		d.dlg.Synchronize(func() { d.setStatus(startMsg) })
-		start := time.Now()
-		p, err := task.run(func(p filectl.Progress) {
-			msg := i18n.T("files.transferring",
-				"label", label,
-				"pct", fmt.Sprintf("%.0f", p.Percent),
-				"done", humanBytes(p.Done),
-				"total", humanBytes(p.Total),
-				"speed", fmt.Sprintf("%.1f", p.SpeedMBps))
-			d.dlg.Synchronize(func() {
-				d.setStatus(msg)
-				d.setProgress(p.Percent)
-			})
-		})
-
-		d.queueMu.Lock()
-		if err != nil {
-			d.failed = append(d.failed, task)
-		}
-		d.queueMu.Unlock()
-
-		d.dlg.Synchronize(func() {
-			if err != nil {
-				d.setStatus(i18n.T("files.failed", "label", label, "err", err.Error()))
-				return
-			}
-			d.setStatus(i18n.T("files.done", "label", label,
-				"total", humanBytes(p.Total),
-				"elapsed", time.Since(start).Truncate(time.Millisecond).String()))
-			d.setProgress(100)
-		})
+		tasks <- task
 	}
+	close(tasks)
+	wg.Wait()
+	d.finishQueue()
+}
+
+// runTask 执行单个任务并刷新进度；2 个通道并行时进度条显示最近更新的任务。
+func (d *fileDialog) runTask(c *filectl.Client, task *xferTask) {
+	// 同名校验策略可能随时被设置对话框修改，执行前同步到本次使用的通道客户端。
+	c.SetConflict(d.files.Conflict())
+	d.queueMu.Lock()
+	index, total := d.qDone, d.qTotal
+	d.queueMu.Unlock()
+	label := task.label
+	if total > 1 {
+		label = i18n.T("files.queueItem", "i", strconv.Itoa(index),
+			"n", strconv.Itoa(total), "label", label)
+	}
+	startMsg := i18n.T("files.transferring", "label", label, "pct", "0",
+		"done", "-", "total", "-", "speed", "0", "eta", "-")
+	d.dlg.Synchronize(func() { d.setStatus(startMsg) })
+	start := time.Now()
+	p, err := task.run(c, func(p filectl.Progress) {
+		msg := i18n.T("files.transferring",
+			"label", label,
+			"pct", fmt.Sprintf("%.0f", p.Percent),
+			"done", humanBytes(p.Done),
+			"total", humanBytes(p.Total),
+			"speed", fmt.Sprintf("%.1f", p.SpeedMBps),
+			"eta", formatETA(p.RemainingSec))
+		d.dlg.Synchronize(func() {
+			d.setStatus(msg)
+			d.setProgress(p.Percent)
+		})
+	})
+
+	d.queueMu.Lock()
+	if err != nil {
+		d.failed = append(d.failed, task)
+	}
+	d.queueMu.Unlock()
+
+	d.dlg.Synchronize(func() {
+		if err != nil {
+			d.setStatus(i18n.T("files.failed", "label", label, "err", err.Error()))
+			return
+		}
+		d.setStatus(i18n.T("files.done", "label", label,
+			"total", humanBytes(p.Total),
+			"elapsed", time.Since(start).Truncate(time.Millisecond).String()))
+		d.setProgress(100)
+	})
+}
+
+// formatETA 把剩余秒数格式化为 m分s秒。
+func formatETA(sec float64) string {
+	if sec <= 0 || sec > 24*3600 {
+		return "-"
+	}
+	s := int(sec + 0.5)
+	if s < 60 {
+		return fmt.Sprintf("%ds", s)
+	}
+	return fmt.Sprintf("%dm%02ds", s/60, s%60)
 }
 
 // finishQueue 队列结束后恢复帧率、刷新目录，并保留失败项供重试。
@@ -850,8 +898,19 @@ func (d *fileDialog) finishQueue() {
 		d.throttleVideo(false)
 		d.queueMu.Lock()
 		failed := len(d.failed)
-		d.qTotal, d.qDone = 0, 0
+		pending := len(d.queue)
+		if pending == 0 {
+			d.qTotal, d.qDone = 0, 0
+		}
 		d.queueMu.Unlock()
+		if pending > 0 {
+			// 收尾期间新加入的任务进入下一轮，避免被 busy 状态丢弃。
+			d.queueMu.Lock()
+			d.running = true
+			d.queueMu.Unlock()
+			d.kick()
+			return
+		}
 		if failed > 0 {
 			if d.retryBtn != nil {
 				d.retryBtn.SetVisible(true)

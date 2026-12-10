@@ -66,6 +66,8 @@ type XferFile struct {
 	Dir bool `json:"dir,omitempty"`
 	// SHA256 发送方预计算的文件摘要（hex），接收方落盘后终校验
 	SHA256 string `json:"sha256,omitempty"`
+	// Skip 冲突策略为“跳过”且目标已存在：不传输、不落盘
+	Skip bool `json:"skip,omitempty"`
 }
 
 // FileXferBegin 传输协商请求
@@ -83,6 +85,8 @@ type FileXferBegin struct {
 	Sources   []string   `json:"sources,omitempty"`
 	TargetDir string     `json:"targetDir,omitempty"`
 	Files     []XferFile `json:"files,omitempty"`
+	// Conflict 目标同名处理：rename（默认）/ overwrite / skip
+	Conflict string `json:"conflict,omitempty"`
 }
 
 // FileXferReady 传输协商结果（含 agent 展开后的文件列表）

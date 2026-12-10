@@ -18,6 +18,7 @@ func (v *Viewer) DropToken(token string) {
 // NewTransfer 创建传输并复用已注册的令牌通道，结束后自动清理令牌。
 func (v *Viewer) NewTransfer(id uint32, token string, role xfer.Role, files []proto.XferFile, streams int, ch chan proto.FrameConn) *xfer.Transfer {
 	t := xfer.NewWithChan(id, token, role, files, streams, ch)
+	t.SetRateLimit(int(v.RateKBps.Load()))
 	go func() {
 		<-t.Done()
 		v.Hub.DropToken(token)

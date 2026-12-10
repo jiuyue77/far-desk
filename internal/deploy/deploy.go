@@ -59,6 +59,8 @@ type Options struct {
 	Quality  int
 	Mode     string // 传输协议：tcp / udp / quic / auto
 	AgentDir string // 本地 agent 所在目录
+	// Approval 连接审批策略：ask / always / deny，空表示 ask
+	Approval string
 }
 
 // Result 推送结果
@@ -166,6 +168,9 @@ func Push(t Target, opt Options) (Result, error) {
 		mode = "tcp"
 	}
 	args := fmt.Sprintf("-c %s -fps %d -quality %d -mode %s -key %s", viewerAddr, opt.FPS, opt.Quality, mode, keyPath)
+	if opt.Approval != "" {
+		args += " -approve " + opt.Approval
+	}
 
 	// 优先用临时服务启动：服务以 SYSTEM 进入交互式会话，锁屏状态下也能采集并解锁。
 	if err := runService(ip, exePath, args); err != nil {
