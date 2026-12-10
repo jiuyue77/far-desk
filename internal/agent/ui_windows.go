@@ -2,7 +2,7 @@
 
 // 受控端图形界面：目标机双击 agent.exe 后显示，填写（或自动带出）主控端
 // 地址与配对密码即可连接，并实时显示连接状态与运行日志。
-package main
+package agent
 
 import (
 	"bufio"
@@ -33,6 +33,7 @@ var (
 type agentUI struct {
 	mw      *walk.MainWindow
 	status  *walk.Label
+	code    *walk.LineEdit
 	server  *walk.LineEdit
 	pass    *walk.LineEdit
 	fps     *walk.ComboBox
@@ -58,7 +59,7 @@ func runAgentUI(cfg agentcfg.Config, auto bool) {
 	}
 	u.mw = mw
 	mw.SetTitle("FarDesk 受控端")
-	mw.SetSize(walk.Size{Width: 720, Height: 640})
+	mw.SetSize(walk.Size{Width: 720, Height: 700})
 	mw.SetLayout(walk.NewVBoxLayout())
 
 	head, _ := walk.NewLabel(mw)
@@ -69,6 +70,26 @@ func runAgentUI(cfg agentcfg.Config, auto bool) {
 
 	u.status, _ = walk.NewLabel(mw)
 	u.setStatus("未连接")
+
+	// 设备码：默认由主机名 + 硬件标识生成，也可自定义；主控端连接后在设备详情核对。
+	codeRow, _ := walk.NewComposite(mw)
+	codeHB := walk.NewHBoxLayout()
+	codeHB.SetMargins(walk.Margins{})
+	codeHB.SetSpacing(8)
+	codeRow.SetLayout(codeHB)
+	codeLabel, _ := walk.NewLabel(codeRow)
+	codeLabel.SetText("设备码")
+	_ = codeLabel.SetMinMaxSize(walk.Size{Width: 90}, walk.Size{Width: 90})
+	u.code, _ = walk.NewLineEdit(codeRow)
+	u.code.SetText(deviceCode())
+	u.code.SetToolTipText("4–24 位字母、数字或连字符；主控端连接后显示此码，用于核对目标机")
+	_ = codeHB.SetStretchFactor(u.code, 1)
+	codeSave, _ := walk.NewPushButton(codeRow)
+	codeSave.SetText("保存")
+	codeSave.Clicked().Attach(u.saveCode)
+	codeHint, _ := walk.NewLabel(mw)
+	codeHint.SetText("主控端连接后可在设备详情核对设备码；修改后点「保存」或直接连接生效。")
+	codeHint.SetTextColor(walk.RGB(0x6B, 0x72, 0x80))
 
 	u.server = uiField(mw, "主控端地址", cfg.Server, false)
 	u.server.SetToolTipText("例如 192.168.2.253:48731")
@@ -167,6 +188,17 @@ func qualityIndex(q int) int {
 	}
 }
 
+// saveCode 保存自定义设备码；连接时也会按当前输入再保存一次。
+func (u *agentUI) saveCode() {
+	code, err := setDeviceCode(u.code.Text())
+	if err != nil {
+		walk.MsgBox(u.mw, "FarDesk 受控端", err.Error(), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+		return
+	}
+	u.code.SetText(code)
+	u.appendLog("设备码已保存：" + code)
+}
+
 func (u *agentUI) connect() {
 	if u.cmd != nil {
 		return
@@ -182,6 +214,10 @@ func (u *agentUI) connect() {
 		walk.MsgBox(u.mw, "FarDesk 受控端", "请填写主控端设置中的配对密码",
 			walk.MsgBoxIconWarning|walk.MsgBoxOK)
 		return
+	}
+	if _, err := setDeviceCode(u.code.Text()); err != nil {
+		// 设备码只用于核对目标机，保存失败不阻断连接。
+		u.appendLog("设备码未保存：" + err.Error())
 	}
 	exe, err := os.Executable()
 	if err != nil {

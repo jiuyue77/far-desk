@@ -42,6 +42,8 @@ type sessionView struct {
 	// shareKey 会话下载参数标识：多会话并行时下载地址用它区分各自的配置
 	shareKey string
 	agents   []string
+	// remoteDir 本次推送实际使用的目标机目录（安装目录可配置/回退后以推送结果为准）
+	remoteDir string
 
 	permMu sync.Mutex
 	perm   uint32
@@ -64,6 +66,8 @@ type sessionView struct {
 	tabClose *flatButton
 
 	manualDlg *walk.Dialog
+	// promptShown 本次连接是否已弹过下载提示；只在 UI 线程读写
+	promptShown bool
 
 	detailsMu sync.Mutex
 	details   session.Details
@@ -359,6 +363,9 @@ func (s *sessionView) setPlaceholder(text string) {
 	}
 }
 
+// connectPromptDelay 点击连接后多久仍未回连就弹出下载提示。
+const connectPromptDelay = 20 * time.Second
+
 // startConnect 发起会话：登记连接参数、下发部署并等待 agent 回连。
 func (s *sessionView) startConnect(user, pass string) {
 	app := s.app
@@ -368,15 +375,7 @@ func (s *sessionView) startConnect(user, pass string) {
 		return
 	}
 	s.connMu.Unlock()
-	agentDir, err := exeDir()
-	if err != nil {
-		walk.MsgBox(app.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
-		return
-	}
-	if _, err := deploy.FindAgents(agentDir); err != nil {
-		walk.MsgBox(app.mw, i18n.T("common.warning"), i18n.T("connect.noAgent"), walk.MsgBoxIconError|walk.MsgBoxOK)
-		return
-	}
+	// 单 exe 分发：推送的就是当前程序（或内嵌的另一架构版本），无需预检本地 agent 文件。
 
 	s.connMu.Lock()
 	s.user, s.pass = user, pass
@@ -389,6 +388,8 @@ func (s *sessionView) startConnect(user, pass string) {
 	s.connMarked = false
 	s.synced = false
 	s.agents = nil
+	s.remoteDir = ""
+	s.promptShown = false
 	dev := s.dev
 	s.connMu.Unlock()
 	s.userEnded.Store(false)
@@ -397,6 +398,7 @@ func (s *sessionView) startConnect(user, pass string) {
 	s.setPlaceholder(i18n.T("status.connecting", "ip", s.dev.IP))
 	app.showSessionWindow(s)
 	app.updateActions()
+	log.Printf("开始连接 %s（下发受控端）", s.dev.IP)
 
 	localIP := deploy.LocalIPFor(s.dev.IP)
 	if localIP == "" {
@@ -409,28 +411,40 @@ func (s *sessionView) startConnect(user, pass string) {
 	}
 
 	opts := deploy.Options{
-		LocalIP:  localIP,
-		Port:     app.settings.ListenPort,
-		Password: sessPass,
-		FPS:      app.settings.FPS,
-		Quality:  app.settings.EffectiveQuality(),
-		Mode:     app.settings.Transport,
-		AgentDir: agentDir,
-		Approval: "ask",
+		LocalIP:   localIP,
+		Port:      app.settings.ListenPort,
+		Password:  sessPass,
+		FPS:       app.settings.FPS,
+		Quality:   app.settings.EffectiveQuality(),
+		Mode:      app.settings.Transport,
+		RemoteDir: app.settings.InstallDir,
+		Approval:  "ask",
+	}
+	opts.OnStage = func(stage string) {
+		app.ui(func() {
+			s.connMu.Lock()
+			on := s.connecting
+			s.connMu.Unlock()
+			if on {
+				app.setStatus(i18n.T("status.push."+stage, "ip", s.dev.IP))
+			}
+		})
 	}
 	if !app.settings.ApprovalRequired {
 		opts.Approval = "always"
 	}
 
 	go func() {
-		manual := false
 		var res deploy.Result
 		var pushErr error
 		for attempt := 0; ; attempt++ {
+			log.Printf("下发受控端到 %s（第 %d 次）", dev.IP, attempt+1)
 			res, pushErr = deploy.Push(deploy.Target{IP: dev.IP, User: user, Password: pass}, opts)
 			if pushErr == nil {
+				log.Printf("受控端已下发到 %s：%s", dev.IP, res.RemoteDir)
 				break
 			}
+			log.Printf("下发受控端到 %s 失败: %v", dev.IP, pushErr)
 			// 凭据/账户策略问题先让用户改凭据重试，不要直接掉到“手动运行 agent”。
 			var ae *deploy.AuthError
 			if !errors.As(pushErr, &ae) || (ae.Code != 1326 && ae.Code != 1327) ||
@@ -462,7 +476,6 @@ func (s *sessionView) startConnect(user, pass string) {
 			}
 		}
 		if pushErr != nil {
-			manual = true
 			app.ui(func() {
 				s.connMu.Lock()
 				still := s.connecting
@@ -475,6 +488,7 @@ func (s *sessionView) startConnect(user, pass string) {
 		} else {
 			s.connMu.Lock()
 			s.agents = res.Agents
+			s.remoteDir = res.RemoteDir
 			s.connMu.Unlock()
 			if len(res.Notes) > 0 {
 				notes := strings.Join(res.Notes, "；")
@@ -482,70 +496,89 @@ func (s *sessionView) startConnect(user, pass string) {
 			}
 		}
 
-		if manual {
-			// 手动运行需要目标机先下载/拷贝 agent，不设固定超时，由“关闭标签”取消。
-			for !s.viewer.IsActive() && !app.closing.Load() {
-				s.connMu.Lock()
-				still := s.connecting
-				s.connMu.Unlock()
-				if !still {
-					return
-				}
-				time.Sleep(300 * time.Millisecond)
-			}
-			return
-		}
-		// 目标机服务启动/杀软扫描可能很慢（实测可达 2 分钟）。
-		// 超时只提示，不能把 connecting 置 false：否则迟到的 agent 会被 matchSession
-		// 当成「未知来源」拒绝，表现为一直卡在「正在连接」。
-		deadline := time.Now().Add(45 * time.Second)
-		for time.Now().Before(deadline) {
-			if s.viewer.IsActive() || app.closing.Load() {
+		// 目标机服务启动/杀软扫描可能很慢；不能把 connecting 置 false，
+		// 否则迟到的 agent 会被 matchSession 当成「未知来源」拒绝。
+		for !s.viewer.IsActive() && !app.closing.Load() {
+			s.connMu.Lock()
+			still := s.connecting
+			s.connMu.Unlock()
+			if !still {
 				return
 			}
 			time.Sleep(300 * time.Millisecond)
 		}
-		if !s.viewer.IsActive() {
-			app.ui(func() {
-				if s.isActive() {
-					app.setStatus(i18n.T("connect.slowAgent"))
-				}
-			})
+	}()
+
+	// 20 秒仍未回连就弹出下载兜底提示；关闭后主控端继续等待，不影响迟到的 agent。
+	go func() {
+		timer := time.NewTimer(connectPromptDelay)
+		defer timer.Stop()
+		<-timer.C
+		if app.closing.Load() {
+			return
 		}
+		app.ui(func() {
+			s.showDownloadPrompt(i18n.T("connect.manual.timeoutTitle"),
+				i18n.T("connect.manual.timeoutText"))
+		})
 	}()
 }
 
-// showManual 自动推送失败时的兜底：只给出内网下载地址（agent.exe 已内置
-// 本次会话参数，目标机下载后双击即自动连接）。
+// showManual 推送失败时的兜底提示（UI 线程调用）。
 func (s *sessionView) showManual(cause error) {
+	s.showDownloadPrompt(i18n.T("connect.manual.title"),
+		i18n.T("connect.manual.text", "err", cause.Error()))
+}
+
+// showDownloadPrompt 显示内网下载兜底窗口；已连接、已取消或本次已提示过时跳过。
+// 只在 UI 线程调用。
+func (s *sessionView) showDownloadPrompt(title, message string) {
 	app := s.app
-	url := ""
-	if app.share != nil {
-		localIP := deploy.LocalIPFor(s.dev.IP)
-		if localIP == "" {
-			localIP = deploy.LocalIPv4()
-		}
-		viewerAddr := net.JoinHostPort(localIP, fmt.Sprint(app.settings.ListenPort))
-		key := s.shareKeyValue()
-		app.share.SetSession(key, viewerAddr, s.sessPassword(), app.settings.Transport,
-			app.settings.FPS, app.settings.EffectiveQuality())
-		if _, err := app.share.Ensure(); err == nil && localIP != "" {
-			url = app.share.URL(localIP, key)
-		}
+	s.connMu.Lock()
+	connecting := s.connecting
+	s.connMu.Unlock()
+	if !connecting || s.userEnded.Load() || s.viewer.IsActive() || s.promptShown {
+		return
 	}
+	s.promptShown = true
+	url := s.manualURL()
 	if url == "" {
-		walk.MsgBox(app.mw, i18n.T("connect.manual.title"),
-			i18n.T("connect.manual.text", "err", cause.Error()), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+		walk.MsgBox(app.mw, title, message, walk.MsgBoxIconWarning|walk.MsgBoxOK)
 	} else {
 		var owner walk.Form = app.mw
 		if app.sessWin != nil && app.sessWin.Visible() {
 			owner = app.sessWin
 		}
-		showManualDialog(s, owner, cause.Error(), url)
+		showManualDialog(s, owner, title, message, url)
 	}
 	if s.isActive() {
 		app.setStatus(i18n.T("status.waitingAgentManual", "ip", s.dev.IP))
 	}
+}
+
+// manualURL 生成目标机可直接输入的下载地址。
+// 不带会话 key：Share 会用最近一次 SetSession 的配置，地址更短、便于手输；
+// 多会话并行时以最后一次下发会话为准。
+func (s *sessionView) manualURL() string {
+	app := s.app
+	if app.share == nil {
+		return ""
+	}
+	localIP := deploy.LocalIPFor(s.dev.IP)
+	if localIP == "" {
+		localIP = deploy.LocalIPv4()
+	}
+	if localIP == "" {
+		return ""
+	}
+	viewerAddr := net.JoinHostPort(localIP, fmt.Sprint(app.settings.ListenPort))
+	key := s.shareKeyValue()
+	app.share.SetSession(key, viewerAddr, s.sessPassword(), app.settings.Transport,
+		app.settings.FPS, app.settings.EffectiveQuality())
+	if _, err := app.share.Ensure(); err != nil {
+		return ""
+	}
+	return app.share.URL(localIP, "")
 }
 
 // markConnected 首次收到会话统计时标记设备已连接，并补发一次会话设置。
@@ -569,15 +602,23 @@ func (s *sessionView) markConnected() {
 			s.connMu.Unlock()
 		}
 	}
+	if d.DeviceCode != "" && !strings.EqualFold(d.DeviceCode, dev.DeviceCode) {
+		if err := app.devices.SetDeviceCode(dev.ID, d.DeviceCode); err == nil {
+			s.connMu.Lock()
+			s.dev.DeviceCode = d.DeviceCode
+			s.connMu.Unlock()
+		}
+	}
 
 	app.devices.MarkConnected(dev.ID)
 	s.audit("connect", fmt.Sprintf("协议 %s，权限 0x%x", s.detailsSnapshot().Protocol, s.permSnapshot()))
 	app.ui(func() {
 		app.refreshTree()
 		app.updateActions()
+		// 会话一旦连上就关闭下载兜底窗口，即使当前标签已切到别的设备。
+		app.closeManualDialog(s)
 		if s.isActive() {
 			app.showSessionWindow(s)
-			app.closeManualDialog(s)
 		}
 	})
 	if s.isActive() {
@@ -701,8 +742,9 @@ func (s *sessionView) onEnd(d session.Details, err error) {
 	app := s.app
 	userEnded := s.userEnded.Load()
 	s.connMu.Lock()
-	dev, user, pass, agents := s.dev, s.user, s.pass, s.agents
+	dev, user, pass, agents, remoteDir := s.dev, s.user, s.pass, s.agents, s.remoteDir
 	s.agents = nil
+	s.remoteDir = ""
 	s.connecting = false
 	s.connMarked = false
 	s.synced = false
@@ -798,7 +840,7 @@ func (s *sessionView) onEnd(d session.Details, err error) {
 	}
 
 	if app.settings.AutoCleanup && len(agents) > 0 && dev.ID != "" {
-		go deploy.Cleanup(deploy.Target{IP: dev.IP, User: user, Password: pass}, agents)
+		go deploy.Cleanup(deploy.Target{IP: dev.IP, User: user, Password: pass}, remoteDir, agents)
 	}
 }
 

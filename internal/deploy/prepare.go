@@ -3,6 +3,7 @@
 package deploy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -120,9 +121,7 @@ func serviceStartType(ip, name string) string {
 //
 // 远程路径必须写成 \\<ip>\HKLM\<子键>：省略 HKLM 会被 reg.exe 判为「无效项名」。
 func regQuery(ip, key, name string) (uint32, bool) {
-	cmd := exec.Command("reg.exe", "query", `\\`+ip+`\HKLM\`+key, "/v", name)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	out, err := cmd.CombinedOutput()
+	out, err := runTimed(15*time.Second, "reg.exe", "query", `\\`+ip+`\HKLM\`+key, "/v", name)
 	if err != nil {
 		return 0, false
 	}
@@ -145,14 +144,25 @@ func regQuery(ip, key, name string) (uint32, bool) {
 
 // regAdd 通过远程注册表写入 DWORD。
 func regAdd(ip, key, name string, value uint32) error {
-	cmd := exec.Command("reg.exe", "add", `\\`+ip+`\HKLM\`+key,
+	out, err := runTimed(15*time.Second, "reg.exe", "add", `\\`+ip+`\HKLM\`+key,
 		"/v", name, "/t", "REG_DWORD", "/d", strconv.FormatUint(uint64(value), 10), "/f")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%v（%s）", err, strings.TrimSpace(decodeOEM(out)))
 	}
 	return nil
+}
+
+// runTimed 运行命令并限制最长执行时间，避免目标机无响应时把界面拖死。
+func runTimed(timeout time.Duration, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		return out, fmt.Errorf("命令超时（%s）", name)
+	}
+	return out, err
 }
 
 // regAddViaService 用临时服务以 SYSTEM 身份在目标机本地执行 reg add。

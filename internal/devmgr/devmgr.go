@@ -46,6 +46,8 @@ type Device struct {
 	Prepared bool `json:"prepared,omitempty"`
 	// Hostname 目标机计算机名，多会话时用它关联回连的 agent（多网卡时出口 IP 可能不同）
 	Hostname string `json:"hostname,omitempty"`
+	// DeviceCode 受控端上报的设备码，用于核对目标机；空表示尚未连接或旧版 agent
+	DeviceCode string `json:"deviceCode,omitempty"`
 	// DisplayIndex 上次使用的显示器序号，连接时自动切到该显示器
 	DisplayIndex int `json:"displayIndex,omitempty"`
 
@@ -364,6 +366,22 @@ func (m *Manager) SetHostname(id, hostname string) error {
 				return nil
 			}
 			m.lib.Devices[i].Hostname = hostname
+			return m.save()
+		}
+	}
+	return fmt.Errorf("设备不存在")
+}
+
+// SetDeviceCode 记录受控端上报的设备码。
+func (m *Manager) SetDeviceCode(id, code string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.lib.Devices {
+		if m.lib.Devices[i].ID == id {
+			if m.lib.Devices[i].DeviceCode == code {
+				return nil
+			}
+			m.lib.Devices[i].DeviceCode = code
 			return m.save()
 		}
 	}

@@ -1,6 +1,6 @@
 //go:build windows
 
-package main
+package agent
 
 import (
 	"fmt"
@@ -11,9 +11,10 @@ import (
 	"strings"
 )
 
-// installAutostart 把 agent 复制到用户目录，并在“启动”文件夹写入隐藏启动脚本。
+// installAutostart 把受控端复制到安装目录，并在“启动”文件夹写入隐藏启动脚本。
 // 只写入当前用户（HKCU/启动目录），不需要管理员权限；下次登录由 wscript 静默拉起。
-func installAutostart(server, pass, mode string, fps, quality int) (string, error) {
+// dir 为空时默认 D:\app，D 盘不存在或无写权限时回退到用户缓存目录。
+func installAutostart(server, pass, mode string, fps, quality int, dir string) (string, error) {
 	if mode != "udp" && mode != "quic" && mode != "auto" {
 		mode = "tcp"
 	}
@@ -21,15 +22,11 @@ func installAutostart(server, pass, mode string, fps, quality int) (string, erro
 	if err != nil {
 		return "", err
 	}
-	local, err := os.UserCacheDir()
+	dir, err = installDir(dir)
 	if err != nil {
 		return "", err
 	}
-	dir := filepath.Join(local, "FarDesk")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	dest := filepath.Join(dir, "FarDeskAgent.exe")
+	dest := filepath.Join(dir, "FarDesk.exe")
 	if !strings.EqualFold(filepath.Clean(exe), filepath.Clean(dest)) {
 		if err := copyFile(exe, dest); err != nil {
 			return "", err
@@ -45,7 +42,7 @@ func installAutostart(server, pass, mode string, fps, quality int) (string, erro
 		return "", err
 	}
 	vbs := filepath.Join(startup, "FarDeskAgent.vbs")
-	script := fmt.Sprintf("Set sh = CreateObject(\"WScript.Shell\")\r\nsh.Run \"\"\"%s\"\" -c %s -pass %s -fps %d -quality %d -mode %s -resident\", 0, False\r\n",
+	script := fmt.Sprintf("Set sh = CreateObject(\"WScript.Shell\")\r\nsh.Run \"\"\"%s\"\" -c %s -pass %s -fps %d -quality %d -mode %s -resident -noelevate\", 0, False\r\n",
 		dest, server, pass, fps, quality, mode)
 	if err := os.WriteFile(vbs, []byte(script), 0o644); err != nil {
 		return "", err
@@ -55,6 +52,36 @@ func installAutostart(server, pass, mode string, fps, quality int) (string, erro
 		return "", err
 	}
 	return vbs, nil
+}
+
+// installDir 解析受控端安装目录：优先用户指定，其次 D:\app，最后回退用户缓存。
+func installDir(dir string) (string, error) {
+	if dir = strings.TrimSpace(dir); dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", fmt.Errorf("创建安装目录 %s 失败: %w", dir, err)
+		}
+		return dir, nil
+	}
+	candidates := []string{`D:\app`}
+	if cache, err := os.UserCacheDir(); err == nil {
+		candidates = append(candidates, filepath.Join(cache, "FarDesk"))
+	}
+	var lastErr error
+	for _, c := range candidates {
+		if err := os.MkdirAll(c, 0o755); err != nil {
+			lastErr = err
+			continue
+		}
+		// 目录可能存在但不可写（例如 D:\app 由其他管理员创建），用探针文件确认。
+		probe := filepath.Join(c, ".fardesk-write-test")
+		if err := os.WriteFile(probe, []byte("1"), 0o644); err != nil {
+			lastErr = err
+			continue
+		}
+		_ = os.Remove(probe)
+		return c, nil
+	}
+	return "", fmt.Errorf("没有可用的安装目录: %v", lastErr)
 }
 
 func copyFile(src, dst string) error {

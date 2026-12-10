@@ -1,24 +1,27 @@
 //go:build windows
 
-// Package deploy 自动推送受控端 agent：SMB 拷贝 + 临时服务启动 + 退出清理。
+// Package deploy 自动推送受控端程序：SMB 拷贝 + 临时服务启动 + 退出清理。
 //
 // 流程：
-//  1. WNetAddConnection2 以管理员凭据连接 \\<ip>\C$；
-//  2. 按目标架构拷贝 agent exe 与连接密码文件到 C:\ProgramData\FarDesk；
-//  3. 以 agent 自身作为临时服务映像启动（SYSTEM / Session 0），
-//     agent 再把自己提升到登录用户的交互式会话；
+//  1. WNetAddConnection2 以管理员凭据连接 \\<ip>\C$（安装目录在其他盘时再连该盘符共享）；
+//  2. 把当前 FarDesk.exe（架构不同时用内嵌的另一架构版本）拷贝到目标安装目录（默认 D:\app）；
+//  3. 以该 exe 自身作为临时服务映像启动（SYSTEM / Session 0），
+//     受控端再把自己提升到登录用户的交互式会话；
 //  4. 删除服务定义、断开 SMB 连接；会话结束后由 Cleanup 删除远端文件。
 package deploy
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -28,11 +31,9 @@ import (
 )
 
 const (
-	remoteRoot = `C:\ProgramData\FarDesk`
-	taskName   = "FarDeskAgent"
-	svcName    = "FarDeskAgentSvc"
-	agentAMD64 = "fardesk-agent-amd64.exe"
-	agent386   = "fardesk-agent-386.exe"
+	remoteRootDefault = `C:\ProgramData\FarDesk`
+	taskName          = "FarDeskAgent"
+	svcName           = "FarDeskAgentSvc"
 
 	resourcetypeDisk = 0x00000001
 )
@@ -58,9 +59,25 @@ type Options struct {
 	FPS      int
 	Quality  int
 	Mode     string // 传输协议：tcp / udp / quic / auto
-	AgentDir string // 本地 agent 所在目录
+	// RemoteDir 目标机落地目录，默认 D:\app；盘符不可用时回退 C:\ProgramData\FarDesk
+	RemoteDir string
 	// Approval 连接审批策略：ask / always / deny，空表示 ask
 	Approval string
+	// OnStage 推送阶段回调（connect/copy/start），用于界面显示当前进度
+	OnStage func(stage string)
+}
+
+// 推送阶段标识，界面按 status.push.<stage> 取本地化文案。
+const (
+	StageConnect = "connect"
+	StageCopy    = "copy"
+	StageStart   = "start"
+)
+
+func (o Options) stage(s string) {
+	if o.OnStage != nil {
+		o.OnStage(s)
+	}
 }
 
 // Result 推送结果
@@ -105,26 +122,21 @@ func Push(t Target, opt Options) (Result, error) {
 		return Result{}, fmt.Errorf("无法确定本机在目标网络中的 IP")
 	}
 
-	agents, err := FindAgents(opt.AgentDir)
-	if err != nil {
-		return Result{}, err
-	}
+	res := Result{}
 
-	res := Result{Agents: agents}
-
-	// 清理历史版本遗留的固定名称服务/任务，避免旧定义挡住本次启动。
-	_, _ = sc(ip, "stop", svcName)
-	_, _ = sc(ip, "delete", svcName)
-	deleteTask(ip, t.User, t.Password, taskName)
-
+	opt.stage(StageConnect)
+	log.Printf("推送 %s：正在建立 SMB 会话", ip)
 	if err := connectSMB(ip, t.User, t.Password); err != nil {
+		log.Printf("推送 %s：SMB 连接失败: %v", ip, err)
 		// 只有「认证已通过但无权限」才值得自动修策略：修策略本身也要走 SMB/SCM。
 		// 密码错误或空密码被策略禁止时，远程连修复命令都发不出去，直接给出可照做的提示。
 		ae, ok := err.(*AuthError)
 		if !ok || (ae.Code != 5 && ae.Code != 86) {
 			return Result{}, err
 		}
+		log.Printf("推送 %s：尝试自动修复目标机策略", ip)
 		notes, perr := Prepare(ip, t.User, t.Password)
+		log.Printf("推送 %s：策略修复完成，notes=%v err=%v", ip, notes, perr)
 		res.Notes = notes
 		if perr != nil && len(notes) == 0 {
 			return Result{}, &FixError{Cause: err, Detail: perr}
@@ -136,54 +148,76 @@ func Push(t Target, opt Options) (Result, error) {
 		}
 	}
 	defer disconnectSMB(ip)
+	log.Printf("推送 %s：SMB 已连接", ip)
 
-	remoteDir := `\\` + ip + `\C$\ProgramData\FarDesk`
-	if err := os.MkdirAll(remoteDir, 0o755); err != nil {
-		return Result{}, fmt.Errorf("创建远端目录失败（请确认目标已开启 C$ 共享）: %w", err)
+	// 架构判断依赖 \\ip\C$（SysWOW64），必须在建立 SMB 会话之后。
+	src, err := binaryForTarget(ip)
+	if err != nil {
+		return Result{}, err
 	}
+	log.Printf("推送 %s：目标架构 %s，程序 %s（%d 字节）", ip, targetArch(ip), src, fileSize(src))
+
+	// 安装目录可由用户配置（默认 D:\app），盘符共享不可写时回退到系统盘。
+	remoteAbs, remoteDir, dirNote, derr := prepareRemoteDir(ip, t, opt.RemoteDir)
+	if derr != nil {
+		return Result{}, derr
+	}
+	if dirNote != "" {
+		res.Notes = append(res.Notes, dirNote)
+		log.Printf("推送 %s：%s", ip, dirNote)
+	}
+	// 盘符共享（如 D$）由 prepareRemoteDir 单独建立，结束时一并断开，
+	// 避免残留会话占用凭据槽位，导致后续推送出现 1219 冲突。
+	defer disconnectRemoteDir(ip, remoteAbs)
+	log.Printf("推送 %s：落地目录 %s", ip, remoteAbs)
 
 	copied := make([]string, 0, 1)
-	arch := targetArch(ip)
-	src, ok := agentFor(agents, arch)
-	if !ok {
-		return Result{}, fmt.Errorf("本地缺少 %s 架构的 agent 程序", arch)
-	}
 	// 清理历史推送残留（仍在运行的文件被系统锁定，删除失败直接忽略）。
 	// 同时覆盖拷贝中断留下的 .tmp，避免长期堆积。
-	if stale, gerr := filepath.Glob(filepath.Join(remoteDir, "fardesk-agent-*")); gerr == nil {
-		for _, p := range stale {
-			_ = os.Remove(p)
+	for _, pattern := range []string{"FarDesk-*.exe", "fardesk-agent-*.exe"} {
+		if stale, gerr := filepath.Glob(filepath.Join(remoteDir, pattern)); gerr == nil {
+			for _, p := range stale {
+				_ = os.Remove(p)
+			}
 		}
 	}
-	// 每次推送用独立文件名：目标机上可能还有上一次的 agent 在运行，
+	// 每次推送用独立文件名：目标机上可能还有上一次的实例在运行，
 	// 同名文件会被系统锁定导致覆盖失败。
-	name := fmt.Sprintf("fardesk-agent-%s-%s.exe", arch, randSuffix())
+	name := fmt.Sprintf("FarDesk-%s.exe", randSuffix())
+	copyStart := time.Now()
+	opt.stage(StageCopy)
 	if err := copyFile(src, filepath.Join(remoteDir, name)); err != nil {
 		return Result{}, fmt.Errorf("拷贝 %s 失败: %w", name, err)
 	}
 	copied = append(copied, name)
+	log.Printf("推送 %s：已拷贝 %s（%v）", ip, name, time.Since(copyStart).Round(time.Millisecond))
 
 	viewerAddr := net.JoinHostPort(opt.LocalIP, fmt.Sprintf("%d", opt.Port))
-	keyPath := remoteRoot + `\` + keyName
+	keyPath := remoteAbs + `\` + keyName
 	if err := os.WriteFile(filepath.Join(remoteDir, keyName), []byte(opt.Password), 0o644); err != nil {
 		return Result{}, fmt.Errorf("写入连接密码文件失败: %w", err)
 	}
-	exePath := remoteRoot + `\` + name
+	exePath := remoteAbs + `\` + name
 	mode := opt.Mode
 	if mode != "udp" && mode != "quic" && mode != "auto" {
 		mode = "tcp"
 	}
-	args := fmt.Sprintf("-c %s -fps %d -quality %d -mode %s -key %s", viewerAddr, opt.FPS, opt.Quality, mode, keyPath)
+	// -noelevate：由服务/计划任务拉起时不再弹 UAC，避免无人值守时卡在提权对话框。
+	args := fmt.Sprintf("-c %s -fps %d -quality %d -mode %s -key %s -noelevate",
+		viewerAddr, opt.FPS, opt.Quality, mode, quoteArg(keyPath))
 	if opt.Approval != "" {
 		args += " -approve " + opt.Approval
 	}
 
 	// 优先用临时服务启动：服务以 SYSTEM 进入交互式会话，锁屏状态下也能采集并解锁。
+	opt.stage(StageStart)
 	if err := runService(ip, exePath, args); err != nil {
+		log.Printf("推送 %s：服务启动失败（%v），改用计划任务", ip, err)
 		if terr := runTask(ip, t.User, t.Password, exePath, args); terr != nil {
 			return Result{}, fmt.Errorf("%v；改用计划任务启动也失败: %v", err, terr)
 		}
 	}
+	log.Printf("推送 %s：已提交启动 %s", ip, exePath)
 
 	// agent 读取后会立即删除密码文件，这里只做兜底清理。
 	// 目标机繁忙或 SCM 排队时服务启动可能超过 20 秒，过早删除会让 agent 报「缺少连接密码」，
@@ -193,10 +227,68 @@ func Push(t Target, opt Options) (Result, error) {
 		_ = os.Remove(filepath.Join(remoteDir, keyName))
 	}()
 
-	res.RemoteDir = remoteDir
+	res.RemoteDir = remoteAbs
 	res.ViewerAddr = viewerAddr
 	res.Agents = copied
 	return res, nil
+}
+
+// quoteArg 为含空格的路径加引号，命令行本身已带参数的不要再经过它。
+func quoteArg(s string) string {
+	if s == "" || strings.ContainsAny(s, ` "`) {
+		return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+	}
+	return s
+}
+
+// prepareRemoteDir 解析并准备目标机落地目录：默认 D:\app，盘符共享不可用时回退系统盘。
+// 返回的 abs 是目标机本地绝对路径（用于启动命令），unc 是本机访问路径。
+func prepareRemoteDir(ip string, t Target, want string) (abs, unc, note string, err error) {
+	want = normalizeRemoteDir(want)
+	if share, rel, ok := driveShare(want); ok {
+		remote := `\\` + ip + `\` + share
+		connected := true
+		if share != "C$" {
+			connected = connectShare(remote, ip, t.User, t.Password) == nil
+		}
+		if connected {
+			if merr := os.MkdirAll(remote+`\`+rel, 0o755); merr == nil {
+				return want, remote + `\` + rel, "", nil
+			}
+		}
+		note = fmt.Sprintf("目标机无法写入 %s，已改用 %s", want, remoteRootDefault)
+	} else {
+		note = fmt.Sprintf("安装目录 %q 不是有效的盘符路径，已改用 %s", want, remoteRootDefault)
+	}
+	unc = `\\` + ip + `\C$\ProgramData\FarDesk`
+	if merr := os.MkdirAll(unc, 0o755); merr != nil {
+		return "", "", note, fmt.Errorf("创建远端目录失败（请确认目标已开启管理共享）: %w", merr)
+	}
+	return remoteRootDefault, unc, note, nil
+}
+
+// normalizeRemoteDir 规范化目标机安装目录，非法值回退默认 D:\app。
+func normalizeRemoteDir(dir string) string {
+	dir = strings.Trim(strings.TrimSpace(dir), `"`)
+	dir = strings.TrimRight(dir, `\/`)
+	if len(dir) < 2 || dir[1] != ':' {
+		return `D:\app`
+	}
+	c := dir[0]
+	if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z') {
+		return `D:\app`
+	}
+	return dir
+}
+
+// driveShare 把 D:\app 拆成盘符共享 D$ 与相对路径 app。
+func driveShare(abs string) (share, rel string, ok bool) {
+	if len(abs) < 2 || abs[1] != ':' {
+		return "", "", false
+	}
+	share = strings.ToUpper(abs[:1]) + "$"
+	rel = strings.TrimLeft(abs[2:], `\/`)
+	return share, rel, true
 }
 
 const (
@@ -210,6 +302,14 @@ func randSuffix() string {
 	return hex.EncodeToString(b)
 }
 
+// fileSize 返回文件字节数，读取失败时返回 0（仅用于日志）。
+func fileSize(path string) int64 {
+	if st, err := os.Stat(path); err == nil {
+		return st.Size()
+	}
+	return 0
+}
+
 // targetArch 判断目标机是 64 位还是 32 位（SysWOW64 只存在于 64 位系统）。
 func targetArch(ip string) string {
 	if _, err := os.Stat(`\\` + ip + `\C$\Windows\SysWOW64`); err == nil {
@@ -218,19 +318,23 @@ func targetArch(ip string) string {
 	return "386"
 }
 
-// agentFor 从本地 agent 列表中挑出指定架构的可执行文件。
-func agentFor(agents []string, arch string) (string, bool) {
-	want := "fardesk-agent-" + arch + ".exe"
-	for _, a := range agents {
-		if strings.EqualFold(filepath.Base(a), want) {
-			return a, true
-		}
+// binaryForTarget 选择要推送到目标机的可执行文件：架构相同时直接推当前 exe，
+// 不同架构时使用内置的另一架构版本（build.bat 把 x86 版打进 amd64 主控端）。
+func binaryForTarget(ip string) (string, error) {
+	arch := targetArch(ip)
+	if exe, err := os.Executable(); err == nil && runtime.GOARCH == arch {
+		return exe, nil
 	}
-	return "", false
+	if p, ok := BuiltinBinary(arch); ok {
+		return p, nil
+	}
+	return "", fmt.Errorf("目标机是 %s 架构，当前主控端是 %s 架构且未内置对应版本；"+
+		"请改用 %s 架构的 FarDesk.exe，或在目标机打开下载地址获取", arch, runtime.GOARCH, arch)
 }
 
-// Cleanup 删除目标电脑上的 agent 文件（需管理员凭据）。
-func Cleanup(t Target, files []string) {
+// Cleanup 删除目标电脑上的受控端文件（需管理员凭据）。
+// dir 为本次推送实际使用的目录（Result.RemoteDir）。
+func Cleanup(t Target, dir string, files []string) {
 	ip := strings.TrimSpace(t.IP)
 	if ip == "" {
 		return
@@ -240,11 +344,26 @@ func Cleanup(t Target, files []string) {
 	}
 	defer disconnectSMB(ip)
 
-	_, _ = sc(ip, "stop", svcName)
-	_, _ = sc(ip, "delete", svcName)
+	if strings.TrimSpace(dir) == "" {
+		dir = remoteRootDefault
+	}
+	dir = normalizeRemoteDir(dir)
+	share, rel, ok := driveShare(dir)
+	if !ok {
+		return
+	}
+	remote := `\\` + ip + `\` + share
+	if share != "C$" {
+		_ = connectShare(remote, ip, t.User, t.Password)
+		defer disconnectRemoteDir(ip, dir)
+	}
+	base := remote
+	if rel != "" {
+		base += `\` + rel
+	}
 
 	for _, name := range files {
-		path := `\\` + ip + `\C$\ProgramData\FarDesk\` + name
+		path := base + `\` + name
 		for i := 0; i < 6; i++ {
 			if err := os.Remove(path); err == nil || os.IsNotExist(err) {
 				break
@@ -252,44 +371,7 @@ func Cleanup(t Target, files []string) {
 			time.Sleep(time.Second)
 		}
 	}
-	_ = os.Remove(`\\` + ip + `\C$\ProgramData\FarDesk\` + keyName)
-}
-
-// FindAgents 在目录中查找可用的 agent exe（amd64 / 386）。
-func FindAgents(dir string) ([]string, error) {
-	if dir == "" {
-		exe, err := os.Executable()
-		if err != nil {
-			return nil, err
-		}
-		dir = filepath.Dir(exe)
-	}
-	var found []string
-	seen := map[string]bool{}
-	for _, d := range []string{dir, filepath.Join(dir, "dist")} {
-		for _, name := range []string{agentAMD64, agent386} {
-			if seen[name] {
-				continue
-			}
-			p := filepath.Join(d, name)
-			if st, err := os.Stat(p); err == nil && !st.IsDir() {
-				found = append(found, p)
-				seen[name] = true
-			}
-		}
-	}
-	if len(found) == 0 {
-		// 单文件分发：build.bat 已把 agent 编进 viewer，释放到本地缓存后使用。
-		found = BuiltinAgents()
-	}
-	if len(found) == 0 {
-		return nil, fmt.Errorf("未找到 %s / %s", agentAMD64, agent386)
-	}
-	// amd64 优先
-	if len(found) == 2 && strings.Contains(found[0], agent386) {
-		found[0], found[1] = found[1], found[0]
-	}
-	return found, nil
+	_ = os.Remove(base + `\` + keyName)
 }
 
 // LocalIPFor 通过 UDP 路由查询本机到目标的可达 IP（不实际发包）。
@@ -418,6 +500,13 @@ func disconnectSMB(ip string) {
 	disconnectShare(ip, `IPC$`)
 }
 
+// disconnectRemoteDir 断开安装目录所在盘符的管理共享（C 盘已由 disconnectSMB 处理）。
+func disconnectRemoteDir(ip, dir string) {
+	if share, _, ok := driveShare(normalizeRemoteDir(dir)); ok && share != "C$" {
+		disconnectShare(ip, share)
+	}
+}
+
 func disconnectShare(ip, share string) {
 	remote, err := windows.UTF16PtrFromString(`\\` + ip + `\` + share)
 	if err != nil {
@@ -476,7 +565,7 @@ func runTask(ip, user, password, exePath, args string) error {
 		// 空密码也要显式传 /rp ""：省略该参数时 schtasks 会转为交互式索要密码。
 		createArgs = append(createArgs, "/ru", taskUser, "/rp", password)
 	}
-	if out, err := schtasks(createArgs...); err != nil {
+	if out, err := schtasksTimed(10*time.Second, createArgs...); err != nil {
 		return fmt.Errorf("创建计划任务失败: %w（%s）", err, out)
 	}
 
@@ -484,10 +573,11 @@ func runTask(ip, user, password, exePath, args string) error {
 	if user != "" {
 		runArgs = append(runArgs, "/u", user, "/p", password)
 	}
-	if out, err := schtasks(runArgs...); err != nil {
+	if out, err := schtasksTimed(8*time.Second, runArgs...); err != nil {
 		deleteTask(ip, user, password, name)
 		return fmt.Errorf("启动计划任务失败: %w（%s）", err, out)
 	}
+	log.Printf("推送 %s：计划任务 %s 已启动", ip, name)
 
 	// 任务已启动，立即删除定义
 	deleteTask(ip, user, password, name)
@@ -499,7 +589,7 @@ func deleteTask(ip, user, password, name string) {
 	if user != "" {
 		args = append(args, "/u", user, "/p", password)
 	}
-	_, _ = schtasks(args...)
+	_, _ = schtasksTimed(4*time.Second, args...)
 }
 
 // runService 用临时服务直接启动 agent exe。
@@ -511,33 +601,53 @@ func deleteTask(ip, user, password, name string) {
 // 服务名每次唯一：旧版本固定名一旦残留（删除被拒），会让后续推送永远建不了服务。
 func runService(ip, exePath, args string) error {
 	name := svcName + "-" + randSuffix()
-	_, _ = sc(ip, "delete", name)
 	binPath := `"` + exePath + `" ` + args
+	log.Printf("推送 %s：创建临时服务 %s", ip, name)
 	out, err := sc(ip, "create", name, "binPath=", binPath, "start=", "demand")
 	if err != nil {
 		return fmt.Errorf("创建临时服务失败: %w（%s）", err, out)
 	}
+	log.Printf("推送 %s：临时服务已创建，提交启动", ip)
 	// agent 不实现服务控制处理器，SCM 会报启动超时；进程已经被拉起，忽略该错误。
 	go func() { _, _ = sc(ip, "start", name) }()
 	go func() {
 		time.Sleep(25 * time.Second)
-		_, _ = sc(ip, "stop", name)
-		_, _ = sc(ip, "delete", name)
+		_, _ = scQuick(ip, "stop", name)
+		_, _ = scQuick(ip, "delete", name)
 	}()
 	return nil
 }
 
 func sc(ip string, args ...string) (string, error) {
-	cmd := exec.Command("sc.exe", append([]string{`\\` + ip}, args...)...)
+	return scTimed(6*time.Second, ip, args...)
+}
+
+// scQuick 用于临时服务的停止/删除：服务可能卡在停止状态，只等 3 秒。
+func scQuick(ip string, args ...string) (string, error) {
+	return scTimed(3*time.Second, ip, args...)
+}
+
+func scTimed(timeout time.Duration, ip string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sc.exe", append([]string{`\\` + ip}, args...)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		return strings.TrimSpace(decodeOEM(out)), fmt.Errorf("sc.exe 超时（目标机无响应）")
+	}
 	return strings.TrimSpace(decodeOEM(out)), err
 }
 
-func schtasks(args ...string) (string, error) {
-	cmd := exec.Command("schtasks.exe", args...)
+func schtasksTimed(timeout time.Duration, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "schtasks.exe", args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		return strings.TrimSpace(decodeOEM(out)), fmt.Errorf("schtasks.exe 超时（目标机无响应）")
+	}
 	return strings.TrimSpace(decodeOEM(out)), err
 }
 

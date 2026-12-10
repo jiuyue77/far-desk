@@ -1,6 +1,7 @@
-// FarDesk 主控端 viewer：Walk 图形界面（M4）。
+// FarDesk 单一入口：无受控参数时打开主控端 Walk 界面，带部署参数或
+// 下载版尾部内嵌配置时作为受控端运行（实现见 internal/agent）。
 //
-// 启动后监听主控端口等待受控端反向回连；设备列表、分组与设置保存在
+// 主控端启动后监听端口等待受控端反向回连；设备列表、分组与设置保存在
 // %APPDATA%\FarDesk，管理员密码经 DPAPI 加密。
 package main
 
@@ -13,6 +14,7 @@ import (
 	"github.com/lxn/walk"
 	"golang.org/x/sys/windows"
 
+	"fardesk/internal/agent"
 	"fardesk/internal/ui"
 )
 
@@ -49,6 +51,12 @@ func initLog() {
 }
 
 func main() {
+	// 同一个 exe 承担两种角色：带受控端参数（推送/服务拉起），或下载版尾部
+	// 带会话配置时直接作为受控端运行；否则进入主控端界面。
+	if agent.IsAgentMode(os.Args[1:]) {
+		agent.Run()
+		return
+	}
 	initLog()
 	log.Printf("FarDesk %s 启动", ui.Version)
 	defer func() {

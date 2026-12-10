@@ -1,6 +1,6 @@
 // FarDesk 受控端 agent：采集屏幕 → 分块编码 → 反向连接主控端推流，
 // 并通过 SendInput 注入主控端下发的键鼠事件、同步文本剪贴板。
-package main
+package agent
 
 import (
 	"encoding/binary"
@@ -35,7 +35,7 @@ import (
 	"fardesk/internal/xfer"
 )
 
-const agentVersion = "0.9.3"
+const agentVersion = "0.9.6"
 
 // 当前推流画面尺寸（可能已按主控端要求缩放），输入与光标坐标都以此为基准。
 var (
@@ -165,7 +165,36 @@ func (s *agentStats) sample() statsSample {
 	}
 }
 
-func main() {
+// IsAgentMode 判断本次启动是否应以受控端身份运行。
+// 单 exe 分发后由主控端入口在创建界面前调用：带部署参数，或下载版尾部
+// 带有会话配置时都按受控端处理；否则打开主控端界面。
+func IsAgentMode(args []string) bool {
+	for _, a := range args {
+		name := strings.ToLower(strings.TrimLeft(a, "-/"))
+		if i := strings.IndexByte(name, '='); i >= 0 {
+			name = name[:i]
+		}
+		switch name {
+		case "c", "pass", "key", "headless", "resident", "install", "uninstall", "ui", "noelevate":
+			return true
+		}
+	}
+	if len(args) == 0 {
+		_, ok := agentcfg.FromSelf()
+		return ok
+	}
+	return false
+}
+
+// Run 受控端入口：需要管理员权限时先提权重启，再进入主流程。
+func Run() {
+	if elevateSelf() {
+		return
+	}
+	run()
+}
+
+func run() {
 	// 由受控端界面拉起的子进程会把日志同时写到 stderr（管道），界面实时显示。
 	origStderr := os.Stderr
 	initLog()
@@ -200,12 +229,14 @@ func main() {
 		quality   = flag.Int("quality", 90, "JPEG 质量 (50-95)")
 		tile      = flag.Int("tile", 32, "脏块尺寸")
 		keyFile   = flag.String("key", "", "连接密码文件（由主控端下发，读取后立即删除）")
-		install   = flag.Bool("install", false, "安装为登录自启动（复制到用户目录并写入启动项）")
+		install   = flag.Bool("install", false, "安装为登录自启动（复制到安装目录并写入启动项）")
 		uninstall = flag.Bool("uninstall", false, "移除登录自启动")
+		installD  = flag.String("dir", "", "安装目录（默认 D:\\app，不可用时回退用户目录）")
 		ui        = flag.Bool("ui", false, "显示受控端界面")
 		headless  = flag.Bool("headless", false, "无界面运行（由界面或主控端拉起）")
 		resident  = flag.Bool("resident", false, "常驻模式：使用固定配对密码校验（登录自启动安装时写入）")
 		approve   = flag.String("approve", "ask", "连接审批：ask 每次询问 / always 始终允许 / deny 拒绝")
+		_         = flag.Bool("noelevate", false, "不再请求管理员权限（由服务/计划任务拉起时使用）")
 	)
 	flag.Parse()
 
@@ -242,7 +273,7 @@ func main() {
 		return
 	}
 	if *install {
-		vbs, err := installAutostart(*server, *pass, *mode, *fps, *quality)
+		vbs, err := installAutostart(*server, *pass, *mode, *fps, *quality, *installD)
 		if err != nil {
 			log.Fatalf("安装登录自启动失败: %v", err)
 		}
@@ -286,12 +317,17 @@ func main() {
 	var conn proto.FrameConn
 	var info *proto.SessionInfo
 	hostname, _ := os.Hostname()
+	code := deviceCode()
+	if code != "" {
+		log.Printf("设备码 %s（主控端连接后可在设备详情核对）", code)
+	}
 	hello := proto.Hello{
-		OS:        fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
-		Hostname:  hostname,
-		Agent:     agentVersion,
-		Transport: tpMode,
-		Resident:  *resident,
+		OS:         fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
+		Hostname:   hostname,
+		Agent:      agentVersion,
+		Transport:  tpMode,
+		Resident:   *resident,
+		DeviceCode: code,
 	}
 	// 点对点直连（P2P 组网模型）：auto 依次尝试 QUIC → UDP → TCP。
 	order := []string{tpMode}

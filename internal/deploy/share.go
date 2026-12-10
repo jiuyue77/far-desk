@@ -10,7 +10,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -20,7 +20,8 @@ import (
 )
 
 // Share 主控端内网下载服务：自动推送失败时，目标机可用浏览器直接下载
-// 带本次会话参数的 agent.exe（双击即可连接），无需任何命令行操作。
+// 带本次会话参数的 FarDesk.exe（与主控端同一个 exe，双击即自动连接），
+// 无需任何命令行操作。
 type Share struct {
 	mu      sync.Mutex
 	srv     *http.Server
@@ -60,8 +61,8 @@ func (s *Share) Ensure() (int, error) {
 		return s.port, nil
 	}
 	s.loadAgentsLocked()
-	if len(s.amd64) == 0 {
-		return 0, fmt.Errorf("主控端未内置 agent 程序")
+	if len(s.amd64) == 0 && len(s.i386) == 0 {
+		return 0, fmt.Errorf("主控端程序自身不可读，无法提供下载")
 	}
 	var (
 		ln  net.Listener
@@ -91,7 +92,7 @@ func (s *Share) URL(ip, key string) string {
 	s.mu.Lock()
 	port := s.port
 	s.mu.Unlock()
-	link := fmt.Sprintf("http://%s:%d/agent.exe", ip, port)
+	link := fmt.Sprintf("http://%s:%d/FarDesk.exe", ip, port)
 	if key != "" {
 		link += "?s=" + url.QueryEscape(key)
 	}
@@ -109,33 +110,38 @@ func (s *Share) Close() {
 	}
 }
 
-// loadAgentsLocked 读取本地（或内嵌释放出的）agent 产物，调用方需持锁。
+// loadAgentsLocked 读取当前 exe 与内嵌的另一架构版本，调用方需持锁。
+// 下载页给出的就是主控端同一个程序，只是尾部追加了本次会话配置。
 func (s *Share) loadAgentsLocked() {
 	if len(s.amd64) > 0 || len(s.i386) > 0 {
 		return
 	}
-	list, err := FindAgents("")
-	if err != nil {
-		return
+	if exe, err := os.Executable(); err == nil {
+		if data, rerr := os.ReadFile(exe); rerr == nil {
+			if runtime.GOARCH == "386" {
+				s.i386 = data
+			} else {
+				s.amd64 = data
+			}
+		}
 	}
-	for _, p := range list {
-		data, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		if strings.Contains(strings.ToLower(filepath.Base(p)), "386") {
-			s.i386 = data
-		} else {
-			s.amd64 = data
-		}
+	if len(s.amd64) == 0 {
+		s.amd64 = BuiltinBytes("amd64")
+	}
+	if len(s.i386) == 0 {
+		s.i386 = BuiltinBytes("386")
+	}
+	// 当前架构一定可用；另一架构缺失时页面会隐藏对应链接。
+	if runtime.GOARCH == "386" && len(s.i386) == 0 {
+		s.i386 = s.amd64
 	}
 }
 
 func (s *Share) serve(w http.ResponseWriter, r *http.Request) {
 	switch strings.ToLower(r.URL.Path) {
-	case "/agent.exe", "/fardesk-agent-amd64.exe":
+	case "/fardesk.exe", "/agent.exe", "/fardesk-agent-amd64.exe":
 		s.serveAgent(w, r, false)
-	case "/agent32.exe", "/fardesk-agent-386.exe":
+	case "/fardesk-x86.exe", "/agent32.exe", "/fardesk-agent-386.exe":
 		s.serveAgent(w, r, true)
 	case "/", "/index.html":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -149,10 +155,10 @@ func (s *Share) serveAgent(w http.ResponseWriter, r *http.Request, is386 bool) {
 	key := r.URL.Query().Get("s")
 	s.mu.Lock()
 	data := s.amd64
-	name := "agent.exe"
+	name := "FarDesk.exe"
 	if is386 {
 		data = s.i386
-		name = "agent32.exe"
+		name = "FarDesk-x86.exe"
 	}
 	cfg, ok := s.cfgs[key]
 	if !ok {
@@ -160,7 +166,7 @@ func (s *Share) serveAgent(w http.ResponseWriter, r *http.Request, is386 bool) {
 	}
 	s.mu.Unlock()
 	if len(data) == 0 {
-		http.Error(w, "agent 不可用", http.StatusNotFound)
+		http.Error(w, "该架构版本不可用", http.StatusNotFound)
 		return
 	}
 	if ok {
@@ -179,8 +185,8 @@ func sharePageHTML(key string) string {
 	if key != "" {
 		suffix = "?s=" + url.QueryEscape(key)
 	}
-	page := strings.ReplaceAll(sharePage, "{{AGENT64}}", "/agent.exe"+suffix)
-	return strings.ReplaceAll(page, "{{AGENT32}}", "/agent32.exe"+suffix)
+	page := strings.ReplaceAll(sharePage, "{{AGENT64}}", "/FarDesk.exe"+suffix)
+	return strings.ReplaceAll(page, "{{AGENT32}}", "/FarDesk-x86.exe"+suffix)
 }
 
 // sharePage 目标机浏览器打开下载地址时看到的说明页。
@@ -207,11 +213,11 @@ const sharePage = `<!doctype html>
 <body>
 <div class="card">
   <h1>FarDesk 受控端</h1>
-  <p>下载后直接双击运行，无需安装、无需输入地址或密码，会自动连回主控端。</p>
-  <a class="btn" href="{{AGENT64}}">下载 agent.exe（64 位）</a>
-  <p class="alt">32 位系统请下载 <a href="{{AGENT32}}">agent32.exe</a></p>
-  <p class="tip">若 Windows 提示「已保护你的电脑」，点「更多信息」→「仍要运行」。
-  运行后可在受控端窗口查看连接状态与日志。</p>
+  <p>与主控端是同一个 FarDesk.exe，下载后直接双击运行，无需安装、无需输入地址或密码，会自动连回主控端。</p>
+  <a class="btn" href="{{AGENT64}}">下载 FarDesk.exe（64 位）</a>
+  <p class="alt">32 位系统请下载 <a href="{{AGENT32}}">FarDesk-x86.exe</a></p>
+  <p class="tip">运行时若弹出用户账户控制（UAC），请选「是」以启用完整的远程控制能力。
+  若 Windows 提示「已保护你的电脑」，点「更多信息」→「仍要运行」。</p>
 </div>
 </body>
 </html>

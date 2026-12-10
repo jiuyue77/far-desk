@@ -63,6 +63,8 @@ type Hello struct {
 	Transport string `json:"transport"`
 	// Resident 由登录自启动/手工安装的常驻 agent 置位，主控端据此用固定配对密码校验
 	Resident bool `json:"resident,omitempty"`
+	// DeviceCode 受控端设备码，主控端记录后用于核对目标机；连接仍按 IP 进行
+	DeviceCode string `json:"deviceCode,omitempty"`
 }
 
 // SessionInfo 握手成功后下发的会话参数

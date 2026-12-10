@@ -15,7 +15,6 @@ import (
 	"io"
 	"log"
 	"net"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -37,11 +36,12 @@ import (
 	"fardesk/internal/session"
 	"fardesk/internal/store"
 	"fardesk/internal/transport"
+	"fardesk/internal/winui"
 	"fardesk/internal/xfer"
 )
 
 // Version 主控端版本
-const Version = "0.9.3"
+const Version = "0.9.6"
 
 // tbButton 按钮条中的按钮与其对应菜单动作。
 type tbButton struct {
@@ -157,6 +157,8 @@ func Run() error {
 	}
 	i18n.SetLang(settings.Language)
 	activePalette = resolvePalette(settings.Theme)
+	// 进程级深色模式必须在创建菜单和窗口前设置，否则标题栏/菜单不跟随。
+	winui.SetAppDarkMode(activePalette.Dark)
 	// 清理上次运行遗留的剪贴板暂存文件。
 	xfer.CleanupStaging(24 * time.Hour)
 
@@ -386,6 +388,9 @@ func (a *App) buildWindow() error {
 	}
 	a.treeView = tv
 	a.tree = newDeviceTree()
+	// 行内连接按钮：状态查询与点击动作由 App 提供。
+	treeDeviceState = a.deviceConnectionState
+	treeDeviceClick = a.toggleDeviceConnect
 	if err := tv.SetModel(a.tree); err != nil {
 		return err
 	}
@@ -557,6 +562,10 @@ func (a *App) buildSessionWindow() error {
 		a.attachBarDrag(grip)
 	}
 	a.attachBarDrag(sessBar)
+	// 拖动手柄与操作区分隔。
+	if _, err = newBarDivider(sessBar); err != nil {
+		return err
+	}
 
 	// 显示器选择：仅多显示器目标机且 agent 版本支持时显示。
 	if a.displaySel, err = newOverlaySelect(sessBar, 190, a.selectDisplay); err != nil {
@@ -589,6 +598,10 @@ func (a *App) buildSessionWindow() error {
 	if a.btnAudio, err = newOverlayButtonSized(sessBar, audioLabel, 92, 32, a.toggleAudio); err != nil {
 		return err
 	}
+	// 传输/显示控制与会话操作分隔。
+	if _, err = newBarDivider(sessBar); err != nil {
+		return err
+	}
 	if a.btnSessionSettings, err = newOverlayButtonSized(sessBar, i18n.T("session.settings"),
 		68, 32, a.openSessionSettings); err != nil {
 		return err
@@ -607,7 +620,7 @@ func (a *App) buildSessionWindow() error {
 		68, 32, a.disconnect); err != nil {
 		return err
 	}
-	if a.btnBarHide, err = newOverlayButtonSized(sessBar, "×", 30, 32, func() {
+	if a.btnBarHide, err = newOverlayButtonSized(sessBar, "▾", 30, 32, func() {
 		a.setSessionBarVisible(false)
 	}); err != nil {
 		return err
@@ -949,12 +962,17 @@ func (a *App) layoutTabs() {
 	list := append([]*sessionView(nil), a.sessions...)
 	a.sessMu.Unlock()
 	for _, s := range list {
+		// 单会话时窗口标题栏 × 已经能关闭它，标签上的 × 隐藏，避免重复入口。
+		showClose := len(list) > 1 && s.tabClose != nil
+		if s.tabClose != nil {
+			s.tabClose.SetVisible(showClose)
+		}
 		if s.tabBtn != nil {
 			w := walk.IntFrom96DPI(150, dpi)
 			_ = s.tabBtn.SetBoundsPixels(walk.Rectangle{X: x, Y: y, Width: w, Height: h})
 			x += w + gap
 		}
-		if s.tabClose != nil {
+		if showClose {
 			w := walk.IntFrom96DPI(24, dpi)
 			_ = s.tabClose.SetBoundsPixels(walk.Rectangle{X: x, Y: y, Width: w, Height: h})
 			x += w + gap*2
@@ -1372,6 +1390,14 @@ func (a *App) buildTreeMenu() {
 	a.treeView.SetContextMenu(menu)
 
 	a.treeView.MouseDown().Attach(func(x, y int, button walk.MouseButton) {
+		if button == walk.LeftButton {
+			// 设备行右侧是「连接/断开连接」按钮，点击后不再走默认的选中逻辑。
+			if n := treeRowButtonHit(a.treeView, x, y); n != nil {
+				_ = a.treeView.SetCurrentItem(n)
+				a.toggleDeviceConnect(n.device.ID)
+			}
+			return
+		}
 		if button != walk.RightButton {
 			return
 		}
@@ -2254,6 +2280,10 @@ func (a *App) updateActions() {
 			b.btn.SetActive(b.act.Enabled())
 		}
 	}
+	// 连接状态变化后重绘设备树，行内按钮文字（连接/断开连接）随之更新。
+	if a.treeView != nil {
+		a.treeView.Invalidate()
+	}
 	a.refreshSessionBar()
 }
 
@@ -2265,7 +2295,12 @@ func (a *App) connectSelected() {
 		walk.MsgBox(a.mw, i18n.T("common.info"), i18n.T("connect.noSelection"), walk.MsgBoxIconInformation|walk.MsgBoxOK)
 		return
 	}
-	if s := a.sessionOfDevice(dev.ID); s != nil {
+	a.connectDevice(*dev)
+}
+
+// connectDevice 用设备自身的凭据发起连接；设备已有会话时切到对应标签。
+func (a *App) connectDevice(target devmgr.Device) {
+	if s := a.sessionOfDevice(target.ID); s != nil {
 		a.showSessionWindow(s)
 		return
 	}
@@ -2278,8 +2313,6 @@ func (a *App) connectSelected() {
 	if a.sessWin == nil {
 		return
 	}
-	target := *dev
-
 	pass, err := a.devices.Credential(target)
 	if err != nil {
 		pass = ""
@@ -2313,6 +2346,52 @@ func (a *App) connectSelected() {
 	}
 	sv := a.addSession(target)
 	sv.startConnect(user, pass)
+}
+
+// deviceConnectionState 返回设备当前会话状态，供设备树行内按钮绘制。
+func (a *App) deviceConnectionState(id string) (connected, connecting bool) {
+	s := a.sessionOfDevice(id)
+	if s == nil {
+		return false, false
+	}
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	return s.viewer.IsActive(), s.connecting
+}
+
+// toggleDeviceConnect 设备树行内按钮：已有会话则断开，否则发起连接。
+func (a *App) toggleDeviceConnect(id string) {
+	if s := a.sessionOfDevice(id); s != nil {
+		s.connMu.Lock()
+		connecting := s.connecting
+		s.connMu.Unlock()
+		// 连接中不响应，避免重复点击取消或叠加推送。
+		if connecting {
+			return
+		}
+		s.close()
+		return
+	}
+	dev := a.deviceByID(id)
+	if dev == nil {
+		return
+	}
+	if n := a.tree.devices[id]; n != nil {
+		_ = a.treeView.SetCurrentItem(n)
+	}
+	a.connectDevice(*dev)
+}
+
+// deviceByID 按 ID 从设备库快照中取设备。
+func (a *App) deviceByID(id string) *devmgr.Device {
+	lib := a.devices.Snapshot()
+	for i := range lib.Devices {
+		if lib.Devices[i].ID == id {
+			d := lib.Devices[i]
+			return &d
+		}
+	}
+	return nil
 }
 
 // disconnect 断开当前标签页的会话。
@@ -2401,7 +2480,7 @@ func (a *App) addGroup() {
 	a.refreshTree()
 }
 
-// importDevices 从 JSON 文件导入设备与分组（不含保存的密码）。
+// importDevices 从 JSON 设备库或通用地址簿 CSV 导入设备与分组（不含保存的密码）。
 func (a *App) importDevices() {
 	dlg := &walk.FileDialog{
 		Title:       i18n.T("devices.import.title"),
@@ -2416,7 +2495,12 @@ func (a *App) importDevices() {
 	if !ok {
 		return
 	}
-	st, err := a.devices.ImportFrom(dlg.FilePath)
+	var st devmgr.PortableStats
+	if strings.EqualFold(filepath.Ext(dlg.FilePath), ".csv") {
+		st, err = a.devices.ImportCSV(dlg.FilePath)
+	} else {
+		st, err = a.devices.ImportFrom(dlg.FilePath)
+	}
 	if err != nil {
 		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
 		return
@@ -2432,7 +2516,7 @@ func (a *App) importDevices() {
 func (a *App) exportDevices() {
 	dlg := &walk.FileDialog{
 		Title:       i18n.T("devices.export.title"),
-		Filter:      i18n.T("devices.filter"),
+		Filter:      i18n.T("devices.export.filter"),
 		FilterIndex: 1,
 		FilePath:    "fardesk-devices.json",
 	}
@@ -2563,14 +2647,6 @@ func (a *App) openHistory() {
 
 func (a *App) about() {
 	walk.MsgBox(a.mw, i18n.T("about.title"), i18n.T("about.text", "version", Version), walk.MsgBoxIconInformation|walk.MsgBoxOK)
-}
-
-func exeDir() (string, error) {
-	exe, err := os.Executable()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Dir(exe), nil
 }
 
 func randomPassword() string {

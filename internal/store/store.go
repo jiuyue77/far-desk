@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"fardesk/internal/proto"
 )
@@ -98,6 +99,8 @@ type Settings struct {
 	RateKBps int `json:"rateKBps"`
 	// Conflict 同名冲突策略：rename（默认）/ overwrite / skip
 	Conflict string `json:"conflict"`
+	// InstallDir 受控端在目标机的安装/落地目录，默认 D:\app
+	InstallDir string `json:"installDir"`
 }
 
 // DefaultSettings 返回默认设置
@@ -123,6 +126,7 @@ func DefaultSettings() Settings {
 		PermMask:         proto.PermAll,
 		ApprovalRequired: true,
 		Conflict:         "rename",
+		InstallDir:       `D:\app`,
 	}
 }
 
@@ -225,7 +229,22 @@ func LoadSettings() Settings {
 	default:
 		s.Conflict = "rename"
 	}
+	s.InstallDir = NormalizeInstallDir(s.InstallDir)
 	return s
+}
+
+// NormalizeInstallDir 规范化受控端安装目录：只接受盘符绝对路径，非法值回退 D:\app。
+func NormalizeInstallDir(dir string) string {
+	dir = strings.Trim(strings.TrimSpace(dir), `"`)
+	dir = strings.TrimRight(dir, `\/`)
+	if len(dir) < 2 || dir[1] != ':' {
+		return `D:\app`
+	}
+	c := dir[0]
+	if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z') {
+		return `D:\app`
+	}
+	return dir
 }
 
 // SaveSettings 保存设置

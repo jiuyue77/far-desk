@@ -30,7 +30,7 @@ type Portable struct {
 type PortableStats struct {
 	Groups  int
 	Devices int
-	Skipped int // 导入时因同 IP 同名已存在而跳过的设备数
+	Skipped int // 导入时跳过重复设备与不支持的行数
 }
 
 // ExportTo 把设备库导出到 path。
@@ -47,6 +47,7 @@ func (m *Manager) ExportTo(path string) (PortableStats, error) {
 
 	for i := range p.Devices {
 		p.Devices[i].PasswordEnc = ""
+		p.Devices[i].EmptyPassword = false
 		p.Devices[i].Status = ""
 	}
 
@@ -121,28 +122,55 @@ func (m *Manager) merge(p Portable) PortableStats {
 		}
 	}
 
-	existing := make(map[string]bool, len(m.lib.Devices))
-	for _, d := range m.lib.Devices {
-		existing[d.IP+"\x00"+d.Name] = true
-	}
+	existing := m.deviceIndex()
 	for _, d := range p.Devices {
-		d.IP = trim(d.IP)
-		if d.IP == "" {
+		if trim(d.IP) == "" {
 			continue
 		}
-		if trim(d.Name) == "" {
-			d.Name = d.IP
-		}
-		if existing[d.IP+"\x00"+d.Name] {
+		d.GroupID = idMap[d.GroupID]
+		if !m.addDevice(d, existing) {
 			st.Skipped++
 			continue
 		}
-		d.ID = newID("d")
-		d.GroupID = idMap[d.GroupID]
-		d.PasswordEnc = ""
-		d.Status = StatusUnknown
-		m.lib.Devices = append(m.lib.Devices, d)
 		st.Devices++
 	}
 	return st
+}
+
+// deviceKey 设备去重键：同 IP 同名视为同一台设备。
+func deviceKey(ip, name string) string {
+	return trim(ip) + "\x00" + trim(name)
+}
+
+// deviceIndex 返回当前库中已有设备的去重键集合。
+func (m *Manager) deviceIndex() map[string]bool {
+	idx := make(map[string]bool, len(m.lib.Devices))
+	for _, d := range m.lib.Devices {
+		idx[deviceKey(d.IP, d.Name)] = true
+	}
+	return idx
+}
+
+// addDevice 把一条导入设备并入当前库；IP 为空或同 IP 同名已存在时返回 false。
+// 导入设备一律不带密码，首次连接时重新输入。
+func (m *Manager) addDevice(d Device, existing map[string]bool) bool {
+	d.IP = trim(d.IP)
+	if d.IP == "" {
+		return false
+	}
+	d.Name = trim(d.Name)
+	if d.Name == "" {
+		d.Name = d.IP
+	}
+	key := deviceKey(d.IP, d.Name)
+	if existing[key] {
+		return false
+	}
+	d.ID = newID("d")
+	d.PasswordEnc = ""
+	d.EmptyPassword = false
+	d.Status = StatusUnknown
+	m.lib.Devices = append(m.lib.Devices, d)
+	existing[key] = true
+	return true
 }

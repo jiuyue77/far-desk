@@ -12,10 +12,10 @@ import (
 	"github.com/lxn/walk"
 	"github.com/lxn/win"
 	"golang.org/x/sys/windows"
-	"golang.org/x/sys/windows/registry"
 
 	"fardesk/internal/i18n"
 	"fardesk/internal/view"
+	"fardesk/internal/winui"
 )
 
 // themePalette 一套界面配色（walk.Color 为 COLORREF：0x00BBGGRR）。
@@ -75,10 +75,10 @@ func lightPalette() themePalette {
 		Success:       walk.RGB(0x22, 0xA0, 0x6B),
 		VideoBg:       walk.RGB(0x0B, 0x0F, 0x16),
 		Placeholder:   walk.RGB(0x9C, 0xA3, 0xAF),
-		BarBg:         walk.RGB(0x1B, 0x23, 0x32),
-		BarBorder:     walk.RGB(0x2E, 0x3A, 0x4E),
-		BarText:       walk.RGB(0xE8, 0xEE, 0xF8),
-		BarHover:      walk.RGB(0x26, 0x31, 0x43),
+		BarBg:         walk.RGB(0xFF, 0xFF, 0xFF),
+		BarBorder:     walk.RGB(0xDC, 0xE1, 0xE8),
+		BarText:       walk.RGB(0x1F, 0x23, 0x29),
+		BarHover:      walk.RGB(0xF0, 0xF2, 0xF5),
 	}
 }
 
@@ -127,28 +127,31 @@ func resolvePalette(mode string) themePalette {
 	return lightPalette()
 }
 
-// systemPrefersDark 读取「应用使用浅色主题」注册表项，缺省按浅色处理。
-func systemPrefersDark() bool {
-	k, err := registry.OpenKey(registry.CURRENT_USER,
-		`Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`, registry.QUERY_VALUE)
-	if err != nil {
-		return false
-	}
-	defer k.Close()
-	v, _, err := k.GetIntegerValue("AppsUseLightTheme")
-	if err != nil {
-		return false
-	}
-	return v == 0
-}
+// systemPrefersDark 读取系统「应用主题」设置，缺省按浅色处理。
+func systemPrefersDark() bool { return winui.SystemPrefersDark() }
 
 var (
 	treeNotifyMu    sync.Mutex
 	treeNotifyPrev  = map[win.HWND]uintptr{}
 	treeNotifyChild = map[win.HWND]win.HWND{}
+	treeByHwnd      = map[win.HWND]*walk.TreeView{}
 
 	treeSelBg   = walk.RGB(0x4C, 0x9A, 0xFF)
 	treeSelText = walk.RGB(0xFF, 0xFF, 0xFF)
+)
+
+// 设备行右侧连接按钮：绘制在树的自绘阶段，动作与状态由 App 注入。
+const (
+	treeButtonWidth  = 72 // 逻辑像素，需容纳英文 Disconnect
+	treeButtonHeight = 22
+	treeButtonMargin = 12
+	tvgnNext         = 1
+	tvgnFirstVisible = 5
+)
+
+var (
+	treeDeviceState func(deviceID string) (connected, connecting bool)
+	treeDeviceClick func(deviceID string)
 )
 
 var treeWndProcPtr = syscall.NewCallback(treeNotifyProc)
@@ -173,6 +176,7 @@ func installTreeFullRowSelect(tv *walk.TreeView) {
 	treeNotifyMu.Lock()
 	_, ok := treeNotifyPrev[h]
 	treeNotifyChild[h] = tv.Handle()
+	treeByHwnd[tv.Handle()] = tv
 	treeNotifyMu.Unlock()
 	if ok {
 		return
@@ -205,8 +209,14 @@ func treeNotifyProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
 					cd.UItemState &^= win.CDIS_SELECTED
 					cd.ClrText = win.COLORREF(treeSelText)
 					cd.ClrTextBk = win.COLORREF(treeSelBg)
-					return win.CDRF_NEWFONT
+					return win.CDRF_NEWFONT | win.CDRF_NOTIFYPOSTPAINT
 				}
+				return win.CDRF_NOTIFYPOSTPAINT
+			case win.CDDS_ITEMPOSTPAINT:
+				if tv := treeViewFor(nm.HwndFrom); tv != nil {
+					drawTreeRowButton(tv, win.HDC(cd.Hdc), cd.Rc, cd.UItemState&win.CDIS_SELECTED != 0)
+				}
+				return win.CDRF_DODEFAULT
 			}
 		}
 		if prev == 0 {
@@ -226,6 +236,113 @@ func treeNotifyProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
 // setTreeSelectionColors 在切换主题时同步整行选中的配色。
 func setTreeSelectionColors(bg, fg walk.Color) {
 	treeSelBg, treeSelText = bg, fg
+}
+
+// treeViewFor 返回自绘树对应的 Walk 控件。
+func treeViewFor(hwnd win.HWND) *walk.TreeView {
+	treeNotifyMu.Lock()
+	tv := treeByHwnd[hwnd]
+	treeNotifyMu.Unlock()
+	return tv
+}
+
+// treeNodeAtRect 用行矩形反查树节点：Walk 没有暴露条目句柄到模型的映射，
+// 但同一行左侧的命中测试总能取到对应节点。
+func treeNodeAtRect(tv *walk.TreeView, rc win.RECT) *treeNode {
+	if tv == nil {
+		return nil
+	}
+	mid := int(rc.Top) + int(rc.Bottom-rc.Top)/2
+	n, _ := tv.ItemAt(int(rc.Left)+2, mid).(*treeNode)
+	if n == nil || n.device == nil {
+		return nil
+	}
+	return n
+}
+
+// treeRowRectAtY 按纵坐标查找可见行的矩形。
+func treeRowRectAtY(tv *walk.TreeView, y int) (win.RECT, bool) {
+	h := win.HTREEITEM(tv.SendMessage(win.TVM_GETNEXTITEM, tvgnFirstVisible, 0))
+	for h != 0 {
+		var rc win.RECT
+		// TVM_GETITEMRECT 约定：发送前把条目句柄写进 RECT.left。
+		*(*win.HTREEITEM)(unsafe.Pointer(&rc)) = h
+		if tv.SendMessage(win.TVM_GETITEMRECT, 1, uintptr(unsafe.Pointer(&rc))) != 0 {
+			if int32(y) >= rc.Top && int32(y) < rc.Bottom {
+				return rc, true
+			}
+			if int32(y) < rc.Top {
+				break
+			}
+		}
+		h = win.HTREEITEM(tv.SendMessage(win.TVM_GETNEXTITEM, tvgnNext, uintptr(h)))
+	}
+	return win.RECT{}, false
+}
+
+// treeRowButtonHit 判断鼠标是否落在设备行的连接按钮上。
+func treeRowButtonHit(tv *walk.TreeView, x, y int) *treeNode {
+	if tv == nil || treeDeviceClick == nil {
+		return nil
+	}
+	rc, ok := treeRowRectAtY(tv, y)
+	if !ok {
+		return nil
+	}
+	bounds := tv.ClientBoundsPixels()
+	w := walk.IntFrom96DPI(treeButtonWidth, tv.DPI())
+	margin := walk.IntFrom96DPI(treeButtonMargin, tv.DPI())
+	if x < bounds.Width-margin-w {
+		return nil
+	}
+	return treeNodeAtRect(tv, rc)
+}
+
+// drawTreeRowButton 在设备行右侧绘制「连接 / 连接中 / 断开连接」按钮。
+func drawTreeRowButton(tv *walk.TreeView, hdc win.HDC, rc win.RECT, selected bool) {
+	n := treeNodeAtRect(tv, rc)
+	if n == nil || treeDeviceState == nil {
+		return
+	}
+	connected, connecting := treeDeviceState(n.device.ID)
+	p := activePalette
+	var client win.RECT
+	win.GetClientRect(tv.Handle(), &client)
+	dpi := tv.DPI()
+	w := walk.IntFrom96DPI(treeButtonWidth, dpi)
+	h := walk.IntFrom96DPI(treeButtonHeight, dpi)
+	margin := walk.IntFrom96DPI(treeButtonMargin, dpi)
+	x := int(client.Right) - margin - w
+	y := int(rc.Top) + (int(rc.Bottom-rc.Top)-h)/2
+	if x <= int(rc.Left) {
+		return
+	}
+	label := i18n.T("tree.connect")
+	fill, border, fg := p.Field, p.Border, p.Text
+	switch {
+	case connected:
+		label = i18n.T("tree.disconnect")
+		fill, border, fg = p.Accent, p.AccentHover, p.AccentText
+	case connecting:
+		label = i18n.T("tree.connecting")
+		fill, border, fg = p.Surface, p.Border, p.Dim
+	}
+	bg := p.Surface
+	if selected {
+		bg = treeSelBg
+		border = p.AccentText
+		if !connected {
+			fill = p.AccentPressed
+			fg = p.AccentText
+		}
+	}
+	// 先盖住按钮区域可能延伸过来的行文字，再画按钮本体。
+	view.FillRect(windows.Handle(hdc), x-walk.IntFrom96DPI(4, dpi), int(rc.Top),
+		int(rc.Right)-x+walk.IntFrom96DPI(4, dpi), int(rc.Bottom-rc.Top), uint32(bg))
+	view.FillRoundRect(windows.Handle(hdc), x, y, w, h,
+		walk.IntFrom96DPI(4, dpi), uint32(fill), uint32(border))
+	view.DrawTextCentered(windows.Handle(hdc), x, y, w, h,
+		walk.IntFrom96DPI(12, dpi), label, uint32(fg))
 }
 
 // setCueBanner 设置输入框占位文字；与 Walk 默认实现不同，获得焦点时也保持显示。
@@ -252,12 +369,20 @@ func themeBrush(c walk.Color) *walk.SolidColorBrush {
 func (a *App) applyTheme(mode string) {
 	p := resolvePalette(mode)
 	activePalette = p
+	// 进程级主题必须在重建菜单前生效，否则菜单栏仍是系统浅色。
+	winui.SetAppDarkMode(p.Dark)
 	if a.mw == nil {
 		return
 	}
 	themeAll(a.mw, p)
 	if a.sessWin != nil {
 		themeAll(a.sessWin, p)
+	}
+	if a.mw != nil {
+		win.DrawMenuBar(a.mw.Handle())
+	}
+	if a.sessWin != nil {
+		win.DrawMenuBar(a.sessWin.Handle())
 	}
 	if a.sessBar != nil {
 		// 悬浮工具条覆盖在画面上，固定使用深色，与任何窗口主题都能形成层次。
@@ -362,15 +487,26 @@ func themeWidget(w walk.Window, p themePalette) {
 		win.SendMessage(c.Handle(), win.TVM_SETINDENT, uintptr(walk.IntFrom96DPI(16, c.DPI())), 0)
 		setTreeSelectionColors(p.Accent, p.AccentText)
 		installTreeFullRowSelect(c)
+		winui.ApplyTheme(uintptr(c.Handle()), p.Dark)
 	case *walk.TableView:
 		c.SetBackground(themeBrush(p.Surface))
+		winui.ApplyTheme(uintptr(c.Handle()), p.Dark)
 	case *walk.LineEdit:
 		c.SetBackground(themeBrush(p.Field))
 		c.SetTextColor(p.Text)
 		removeEditEdges(c.Handle())
+		winui.ApplyTheme(uintptr(c.Handle()), p.Dark)
 	case *walk.TextEdit:
 		c.SetBackground(themeBrush(p.Field))
 		c.SetTextColor(p.Text)
+		winui.ApplyTheme(uintptr(c.Handle()), p.Dark)
+	case *walk.ComboBox:
+		// 原生下拉框的列表与滚动条由系统绘制，单独套用原生深色主题。
+		winui.ApplyTheme(uintptr(c.Handle()), p.Dark)
+		return
+	case *walk.ScrollView:
+		c.SetBackground(themeBrush(p.Bg))
+		winui.ApplyTheme(uintptr(c.Handle()), p.Dark)
 	case *walk.Label:
 		// 透明背景让标签自动融入所在卡片，避免深色模式出现色块。
 		c.SetBackground(walk.NullBrush())
@@ -386,14 +522,35 @@ func themeWidget(w walk.Window, p themePalette) {
 		c.SetBackground(themeBrush(effectiveBg(c, p)))
 	case *walk.MainWindow:
 		c.SetBackground(themeBrush(p.Bg))
+		winui.DarkFrame(uintptr(c.Handle()), p.Dark)
+		winui.ApplyTheme(uintptr(c.Handle()), p.Dark)
 	case *walk.Dialog:
 		c.SetBackground(themeBrush(p.Bg))
+		winui.DarkFrame(uintptr(c.Handle()), p.Dark)
+		winui.ApplyTheme(uintptr(c.Handle()), p.Dark)
 	case *walk.GroupBox:
 		c.SetBackground(themeBrush(effectiveBg(c, p)))
 	case *walk.ProgressBar:
 		// 进度条按主题着色，避免深色界面里出现亮色系统底槽。
 		win.SendMessage(c.Handle(), win.PBM_SETBKCOLOR, 0, uintptr(p.Field))
 		win.SendMessage(c.Handle(), win.PBM_SETBARCOLOR, 0, uintptr(p.Accent))
+	case *flatButton:
+		// 自绘按钮按 activePalette 取色，切换主题后必须重绘，否则沿用旧配色。
+		_ = c.Invalidate()
+	case *flatCheck:
+		_ = c.Invalidate()
+	case *flatSelect:
+		_ = c.Invalidate()
+	case *brandWidget:
+		_ = c.Invalidate()
+	case *statusPill:
+		_ = c.Invalidate()
+	case *searchIconWidget:
+		_ = c.Invalidate()
+	case *emptyStateView:
+		_ = c.Invalidate()
+	case *barDivider:
+		_ = c.Invalidate()
 	default:
 		// 原生按钮/下拉框/复选框自行绘制，跳过以免破坏系统主题。
 		switch w.(type) {
@@ -588,6 +745,31 @@ func drawIcon(hdc windows.Handle, name string, x, y, size int, color uint32) {
 		view.DrawLine(hdc, px(12), py(17), px(12), py(20), stroke, color)
 		view.DrawLine(hdc, px(8), py(20), px(16), py(20), stroke, color)
 	}
+}
+
+// barDivider 悬浮工具条中的分组分隔线。
+type barDivider struct{ *walk.CustomWidget }
+
+func newBarDivider(parent walk.Container) (*barDivider, error) {
+	d := &barDivider{}
+	cw, err := walk.NewCustomWidgetPixels(parent, 0, d.paint)
+	if err != nil {
+		return nil, err
+	}
+	d.CustomWidget = cw
+	cw.SetPaintMode(walk.PaintNoErase)
+	_ = cw.SetMinMaxSize(walk.Size{Width: 1, Height: 20}, walk.Size{Width: 1, Height: 20})
+	return d, nil
+}
+
+func (d *barDivider) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
+	p := activePalette
+	cb := d.ClientBoundsPixels()
+	h := int(cb.Height)
+	line := walk.IntFrom96DPI(16, canvas.DPI())
+	y := (h - line) / 2
+	view.FillRect(windows.Handle(canvas.HDC()), 0, y, 1, line, uint32(p.BarBorder))
+	return nil
 }
 
 // brandWidget 顶部工作台的品牌区：集成 Logo、产品名与副标题。

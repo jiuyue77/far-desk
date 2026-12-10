@@ -209,7 +209,7 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 	if !isNew {
 		titleKey = "device.edit.title"
 	}
-	dlg, _ := newDialogScaffold(owner, i18n.T(titleKey), 460, 360)
+	dlg, _ := newDialogScaffold(owner, i18n.T(titleKey), 460, 396)
 	if dlg == nil {
 		return dev, "", false, false
 	}
@@ -244,6 +244,15 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 	groupCombo.SetCurrentIndex(groupIdx)
 	noteEdit, _ := newFieldEdit(noteCell)
 	noteEdit.SetText(dev.Note)
+
+	codeEdit, _ := newFieldEdit(fieldStack(card, i18n.T("device.field.code")))
+	codeText := dev.DeviceCode
+	if codeText == "" {
+		codeText = i18n.T("device.code.unset")
+	}
+	codeEdit.SetText(codeText)
+	_ = codeEdit.SetReadOnly(true)
+	_ = codeEdit.SetToolTipText(i18n.T("device.code.tip"))
 
 	saveChk, _ := newFlatCheck(card, i18n.T("device.field.saveCredential"), dev.SaveCredential, 300, nil)
 
@@ -431,8 +440,11 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	transportCombo.SetCurrentIndex(transportIdx)
 	transportCombo.SetToolTipText(i18n.T("settings.transport.tip"))
 
-	// 安全与传输：连接审批、传输限速、同名冲突策略。
+	// 安全与传输：连接审批、受控端安装目录、传输限速、同名冲突策略。
 	approvalChk, _ := newFlatCheck(conn, i18n.T("settings.approval"), in.ApprovalRequired, 380, nil)
+	installEdit, _ := newFieldEdit(fieldStack(conn, i18n.T("settings.installDir")))
+	installEdit.SetText(in.InstallDir)
+	installEdit.SetToolTipText(i18n.T("settings.installDir.tip"))
 	rateCell, conflictCell := fieldPair(conn, i18n.T("settings.rateLimit"), i18n.T("settings.conflict"))
 	rateEdit, _ := newFieldEdit(rateCell)
 	rateEdit.SetText(strconv.Itoa(in.RateKBps))
@@ -531,6 +543,7 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 		out.MaxSessions = maxSessions
 		out.RateKBps = rate
 		out.ApprovalRequired = approvalChk.Checked()
+		out.InstallDir = store.NormalizeInstallDir(installEdit.Text())
 		if i := conflictCombo.CurrentIndex(); i >= 0 && i < len(conflicts) {
 			out.Conflict = conflicts[i]
 		}
@@ -691,18 +704,23 @@ func formatDetails(d session.Details) string {
 	}
 	lines := []string{
 		i18n.T("details.host") + ": " + d.Hostname,
-		i18n.T("details.os") + ": " + d.OS,
-		i18n.T("details.addr") + ": " + d.RemoteAddr,
-		i18n.T("details.protocol") + ": " + protoText,
-		i18n.T("details.resolution") + ": " + res,
+	}
+	if d.DeviceCode != "" {
+		lines = append(lines, i18n.T("details.code")+": "+d.DeviceCode)
+	}
+	lines = append(lines,
+		i18n.T("details.os")+": "+d.OS,
+		i18n.T("details.addr")+": "+d.RemoteAddr,
+		i18n.T("details.protocol")+": "+protoText,
+		i18n.T("details.resolution")+": "+res,
 		fmt.Sprintf("%s: %.1f", i18n.T("details.fps"), d.FPS),
 		fmt.Sprintf("%s: %.0f KB/s", i18n.T("details.kbps"), d.KBps),
 		fmt.Sprintf("%s: %.1f ms", i18n.T("details.encode"), d.EncodeMS),
 		fmt.Sprintf("%s: %.1f ms", i18n.T("details.rtt"), d.RTTMS),
-		i18n.T("details.duration") + ": " + d.Duration.Truncate(time.Second).String(),
-		i18n.T("details.agent") + ": " + d.Agent,
+		i18n.T("details.duration")+": "+d.Duration.Truncate(time.Second).String(),
+		i18n.T("details.agent")+": "+d.Agent,
 		fmt.Sprintf("%s: v%d", i18n.T("details.proto"), proto.ProtocolVersion),
-	}
+	)
 	return strings.Join(lines, "\r\n")
 }
 
@@ -754,10 +772,10 @@ func showDetails(owner walk.Form, get func() session.Details) {
 // humanBytes 人类可读字节数。
 func humanBytes(n int64) string { return filectl.HumanBytes(n) }
 
-// showManualDialog 自动推送失败时的兜底窗口：只给出内网下载地址（agent 已
-// 内置本次会话参数，目标机下载后双击即可连接）。
-func showManualDialog(s *sessionView, owner walk.Form, errText, url string) {
-	dlg, _ := newDialogScaffold(owner, i18n.T("connect.manual.title"), 700, 480)
+// showManualDialog 自动推送失败或等待超时的兜底窗口：给出内网下载地址
+// （下载版已内置本次会话参数，目标机下载后双击即可连接）。
+func showManualDialog(s *sessionView, owner walk.Form, title, errText, url string) {
+	dlg, _ := newDialogScaffold(owner, title, 700, 480)
 	if dlg == nil {
 		return
 	}
@@ -765,7 +783,7 @@ func showManualDialog(s *sessionView, owner walk.Form, errText, url string) {
 	tip, _ := walk.NewLabel(dlg)
 	tip.SetText(i18n.T("connect.manual.tip"))
 
-	card := sectionCard(dlg, i18n.T("connect.manual.title"))
+	card := sectionCard(dlg, title)
 	reason, _ := walk.NewTextEdit(card)
 	reason.SetReadOnly(true)
 	reason.SetText(errText)

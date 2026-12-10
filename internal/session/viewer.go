@@ -20,7 +20,9 @@ import (
 
 // Details 连接详情（技术方案 §7.6）
 type Details struct {
-	Hostname   string
+	Hostname string
+	// DeviceCode 受控端上报的设备码，用于核对目标机；旧版 agent 为空
+	DeviceCode string
 	OS         string
 	Agent      string
 	Protocol   string // 实际传输方式：tcp / udp / quic
@@ -134,6 +136,7 @@ func (v *Viewer) Handle(c proto.FrameConn, hello *proto.Hello) error {
 
 	base := Details{
 		Hostname:   hello.Hostname,
+		DeviceCode: hello.DeviceCode,
 		OS:         hello.OS,
 		Agent:      hello.Agent,
 		Protocol:   c.Method(),
