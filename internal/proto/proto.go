@@ -53,7 +53,12 @@ const (
 	CtrlSetDisplay    uint8 = 16 // viewer → agent，index(1)：切换采集显示器
 	CtrlSetPerms      uint8 = 17 // viewer → agent，bits(1)：运行时收回/恢复会话权限
 	CtrlSetRate       uint8 = 18 // viewer → agent，KB/s(4)：文件传输限速，0 表示不限
+	CtrlDirectOffer   uint8 = 19 // viewer → 无人值守受控端，JSON DirectOffer：直连会话参数
+	CtrlDirectResult  uint8 = 20 // 无人值守受控端 → viewer，JSON DirectResult：是否已拉起会话
 )
+
+// DefaultControlPort 无人值守受控端默认控制端口（直连入口，与主控端监听端口区分）。
+const DefaultControlPort = 48733
 
 // video 通道消息类型
 const (

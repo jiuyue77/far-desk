@@ -48,6 +48,8 @@ func (m *Manager) ExportTo(path string) (PortableStats, error) {
 	for i := range p.Devices {
 		p.Devices[i].PasswordEnc = ""
 		p.Devices[i].EmptyPassword = false
+		// 连接密码同为 DPAPI 密文本机账户绑定，跨电脑不可用，不导出。
+		p.Devices[i].ConnectKeyEnc = ""
 		p.Devices[i].Status = ""
 	}
 
@@ -127,6 +129,10 @@ func (m *Manager) merge(p Portable) PortableStats {
 		if trim(d.IP) == "" {
 			continue
 		}
+		// 导入设备一律不带密码与连接密码（DPAPI 密文本机绑定，跨电脑无法解密）。
+		d.PasswordEnc = ""
+		d.EmptyPassword = false
+		d.ConnectKeyEnc = ""
 		d.GroupID = idMap[d.GroupID]
 		if !m.addDevice(d, existing) {
 			st.Skipped++

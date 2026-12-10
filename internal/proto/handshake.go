@@ -65,6 +65,9 @@ type Hello struct {
 	Resident bool `json:"resident,omitempty"`
 	// DeviceCode 受控端设备码，主控端记录后用于核对目标机；连接仍按 IP 进行
 	DeviceCode string `json:"deviceCode,omitempty"`
+	// Role 标识本次连接的角色：agent（受控端回连）或 viewer（主控端直连）。
+	// 旧版本不携带，按 agent 处理。
+	Role string `json:"role,omitempty"`
 }
 
 // SessionInfo 握手成功后下发的会话参数
@@ -76,6 +79,28 @@ type SessionInfo struct {
 	PermSet bool   `json:"permSet,omitempty"`
 	// RateKBps 传输限速（KB/s），0 表示不限速
 	RateKBps int `json:"rateKBps,omitempty"`
+	// 以下字段仅在无人值守直连时由受控端回填，主控端可用于核对目标机。
+	Hostname    string `json:"hostname,omitempty"`
+	OS          string `json:"os,omitempty"`
+	Agent       string `json:"agent,omitempty"`
+	DeviceCode  string `json:"deviceCode,omitempty"`
+	ControlPort int    `json:"controlPort,omitempty"`
+}
+
+// DirectOffer 主控端直连无人值守受控端时提交的会话参数。
+// 受控端校验固定配对密码通过后，据此在控制台会话内拉起一个反向回连的 agent。
+type DirectOffer struct {
+	ViewerAddr string `json:"viewerAddr"`
+	Password   string `json:"password"`
+	Mode       string `json:"mode,omitempty"`
+	FPS        int    `json:"fps,omitempty"`
+	Quality    int    `json:"quality,omitempty"`
+}
+
+// DirectResult 无人值守受控端对直连请求的处理结果。
+type DirectResult struct {
+	OK      bool   `json:"ok"`
+	Message string `json:"message,omitempty"`
 }
 
 func authMAC(password string, nonce []byte) []byte {

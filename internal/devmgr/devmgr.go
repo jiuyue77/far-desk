@@ -50,6 +50,12 @@ type Device struct {
 	DeviceCode string `json:"deviceCode,omitempty"`
 	// DisplayIndex 上次使用的显示器序号，连接时自动切到该显示器
 	DisplayIndex int `json:"displayIndex,omitempty"`
+	// ConnectKeyEnc 无人值守配对密码（目标机本机配对密码）密文，DPAPI 加密
+	ConnectKeyEnc string `json:"connectKeyEnc,omitempty"`
+	// CtrlPort 目标机无人值守控制端口，0 表示默认 48733
+	CtrlPort int `json:"ctrlPort,omitempty"`
+	// ConnectKey 运行时明文，不持久化
+	ConnectKey string `json:"-"`
 
 	// Status 运行时状态，不持久化
 	Status string `json:"-"`
@@ -424,6 +430,36 @@ func (m *Manager) Credential(d Device) (string, error) {
 		return "", nil
 	}
 	return store.Unprotect(d.PasswordEnc)
+}
+
+// SetConnectKey 保存设备的无人值守配对密码；空串表示清除。
+func (m *Manager) SetConnectKey(id, key string) error {
+	enc, err := store.Protect(strings.TrimSpace(key))
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.lib.Devices {
+		if m.lib.Devices[i].ID != id {
+			continue
+		}
+		m.lib.Devices[i].ConnectKeyEnc = enc
+		return m.save()
+	}
+	return fmt.Errorf("设备不存在")
+}
+
+// DecodeConnectKey 解密设备保存的无人值守配对密码；旧记录或解密失败时返回空串。
+func DecodeConnectKey(d Device) string {
+	if d.ConnectKeyEnc == "" {
+		return ""
+	}
+	key, err := store.Unprotect(d.ConnectKeyEnc)
+	if err != nil {
+		return ""
+	}
+	return key
 }
 
 // StartProbe 启动周期探测；间隔按设置。fn 在探测完成一轮后回调（后台协程）。

@@ -35,7 +35,7 @@ import (
 	"fardesk/internal/xfer"
 )
 
-const agentVersion = "0.9.6"
+const agentVersion = "0.9.8"
 
 // 当前推流画面尺寸（可能已按主控端要求缩放），输入与光标坐标都以此为基准。
 var (
@@ -175,7 +175,7 @@ func IsAgentMode(args []string) bool {
 			name = name[:i]
 		}
 		switch name {
-		case "c", "pass", "key", "headless", "resident", "install", "uninstall", "ui", "noelevate":
+		case "c", "pass", "key", "headless", "resident", "install", "uninstall", "ui", "noelevate", "listen", "unattended":
 			return true
 		}
 	}
@@ -237,8 +237,39 @@ func run() {
 		resident  = flag.Bool("resident", false, "常驻模式：使用固定配对密码校验（登录自启动安装时写入）")
 		approve   = flag.String("approve", "ask", "连接审批：ask 每次询问 / always 始终允许 / deny 拒绝")
 		_         = flag.Bool("noelevate", false, "不再请求管理员权限（由服务/计划任务拉起时使用）")
+		listen    = flag.Bool("listen", false, "无人值守监听模式：校验固定配对密码并接受主控端直连")
+		unatt     = flag.String("unattended", "", "无人值守配置操作：install / uninstall")
+		pairKeyF  = flag.String("pairkey", "", "无人值守配对密码（install 时写入）")
+		ctlPort   = flag.Int("port", 0, "无人值守控制端口（install 时写入，默认 48733）")
+		retryMax  = flag.Int("retry", 0, "连接主控端失败的最大尝试次数，0 表示一直重试")
 	)
 	flag.Parse()
+
+	// 界面通过 UAC 拉起的配置进程：只做安装/卸载，随后立即退出。
+	if strings.TrimSpace(*unatt) != "" {
+		code := 0
+		switch strings.ToLower(strings.TrimSpace(*unatt)) {
+		case "install", "on":
+			if err := InstallUnattended(*pairKeyF, *ctlPort); err != nil {
+				log.Printf("开启无人值守失败: %v", err)
+				code = 1
+			}
+		case "uninstall", "off":
+			if err := UninstallUnattended(); err != nil {
+				log.Printf("关闭无人值守失败: %v", err)
+				code = 1
+			}
+		default:
+			log.Printf("未知的无人值守操作 %q", *unatt)
+			code = 1
+		}
+		os.Exit(code)
+	}
+	// 无人值守监听由开机任务的 SYSTEM 进程常驻运行，不需要进入控制台会话。
+	if *listen {
+		serveUnattended(*pass)
+		return
+	}
 
 	// 双击下载到的 agent.exe（无命令行参数）或显式 -ui 时显示受控端界面；
 	// 主控端推送/服务启动都带参数，仍按无界面模式运行。
@@ -369,6 +400,10 @@ func run() {
 		}
 		if attempt <= 3 || attempt%10 == 0 {
 			log.Printf("连接主控端失败（第 %d 次）: %v", attempt, err)
+		}
+		if *retryMax > 0 && attempt >= *retryMax {
+			log.Printf("连接主控端失败 %d 次，放弃本次会话", attempt)
+			return
 		}
 		time.Sleep(backoff)
 		if backoff < 10*time.Second {

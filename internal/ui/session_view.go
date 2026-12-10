@@ -16,6 +16,7 @@ import (
 
 	"github.com/lxn/walk"
 
+	"fardesk/internal/agent"
 	"fardesk/internal/audio"
 	"fardesk/internal/audit"
 	"fardesk/internal/clipboard"
@@ -364,7 +365,7 @@ func (s *sessionView) setPlaceholder(text string) {
 }
 
 // connectPromptDelay 点击连接后多久仍未回连就弹出下载提示。
-const connectPromptDelay = 20 * time.Second
+const connectPromptDelay = 5 * time.Second
 
 // startConnect 发起会话：登记连接参数、下发部署并等待 agent 回连。
 func (s *sessionView) startConnect(user, pass string) {
@@ -435,6 +436,64 @@ func (s *sessionView) startConnect(user, pass string) {
 	}
 
 	go func() {
+		// 目标机已开启无人值守时优先直连：固定配对密码鉴权，无需登录、无需人工确认。
+		if key := dev.ConnectKey; key != "" {
+			port := dev.CtrlPort
+			if port <= 0 || port > 65535 {
+				port = proto.DefaultControlPort
+			}
+			app.ui(func() {
+				s.connMu.Lock()
+				still := s.connecting
+				s.connMu.Unlock()
+				if still {
+					app.setStatus(i18n.T("status.direct", "ip", dev.IP))
+				}
+			})
+			log.Printf("尝试直连 %s:%d（无人值守）", dev.IP, port)
+			derr := agent.DirectConnect(dev.IP, port, key, viewerAddr, sessPass,
+				app.settings.Transport, app.settings.FPS, app.settings.EffectiveQuality())
+			if derr == nil {
+				log.Printf("直连 %s 成功，等待目标机会话回连", dev.IP)
+				s.waitConnectedFor(app)
+				return
+			}
+			if app.closing.Load() {
+				return
+			}
+			log.Printf("直连 %s 失败，回退推送受控端: %v", dev.IP, derr)
+		}
+
+		// 推送需要管理员凭据；只有配对密码（未保存管理员密码）时在这里补一次输入。
+		if user == "" {
+			var u, p string
+			var ok bool
+			app.mw.Synchronize(func() {
+				u, p, ok = showCredentials(app.mw, dev.IP, user)
+			})
+			if !ok {
+				app.ui(func() {
+					if !app.closing.Load() {
+						s.showManual(errors.New(i18n.T("connect.needCredential")))
+					}
+				})
+				return
+			}
+			user, pass = u, p
+			s.connMu.Lock()
+			s.user, s.pass = user, pass
+			s.connMu.Unlock()
+			if dev.SaveCredential {
+				saved := dev
+				saved.AdminUser = user
+				if serr := app.devices.UpdateDevice(saved, pass, true); serr != nil {
+					log.Printf("保存目标机凭据失败: %v", serr)
+				} else {
+					app.ui(func() { app.refreshTree() })
+				}
+			}
+		}
+
 		var res deploy.Result
 		var pushErr error
 		for attempt := 0; ; attempt++ {
@@ -496,17 +555,7 @@ func (s *sessionView) startConnect(user, pass string) {
 			}
 		}
 
-		// 目标机服务启动/杀软扫描可能很慢；不能把 connecting 置 false，
-		// 否则迟到的 agent 会被 matchSession 当成「未知来源」拒绝。
-		for !s.viewer.IsActive() && !app.closing.Load() {
-			s.connMu.Lock()
-			still := s.connecting
-			s.connMu.Unlock()
-			if !still {
-				return
-			}
-			time.Sleep(300 * time.Millisecond)
-		}
+		s.waitConnectedFor(app)
 	}()
 
 	// 20 秒仍未回连就弹出下载兜底提示；关闭后主控端继续等待，不影响迟到的 agent。
@@ -522,6 +571,20 @@ func (s *sessionView) startConnect(user, pass string) {
 				i18n.T("connect.manual.timeoutText"))
 		})
 	}()
+}
+
+// waitConnectedFor 等待目标机回连或用户取消。
+// 期间不能把 connecting 置 false，否则迟到的 agent 会被 matchSession 当成「未知来源」拒绝。
+func (s *sessionView) waitConnectedFor(app *App) {
+	for !s.viewer.IsActive() && !app.closing.Load() {
+		s.connMu.Lock()
+		still := s.connecting
+		s.connMu.Unlock()
+		if !still {
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
 }
 
 // showManual 推送失败时的兜底提示（UI 线程调用）。
@@ -557,8 +620,7 @@ func (s *sessionView) showDownloadPrompt(title, message string) {
 }
 
 // manualURL 生成目标机可直接输入的下载地址。
-// 不带会话 key：Share 会用最近一次 SetSession 的配置，地址更短、便于手输；
-// 多会话并行时以最后一次下发会话为准。
+// 带上本次会话参数 key：多会话并行时下载到的一定是当前会话的配置。
 func (s *sessionView) manualURL() string {
 	app := s.app
 	if app.share == nil {
@@ -578,7 +640,7 @@ func (s *sessionView) manualURL() string {
 	if _, err := app.share.Ensure(); err != nil {
 		return ""
 	}
-	return app.share.URL(localIP, "")
+	return app.share.URL(localIP, key)
 }
 
 // markConnected 首次收到会话统计时标记设备已连接，并补发一次会话设置。
@@ -781,8 +843,8 @@ func (s *sessionView) onEnd(d session.Details, err error) {
 	}
 	_ = history.Append(rec, 500)
 
-	retry := !userEnded && !app.closing.Load() && err != nil && pass != "" && dev.ID != "" &&
-		!s.viewer.IsActive() && s.reconnect.Load() < 2
+	retry := !userEnded && !app.closing.Load() && err != nil && (pass != "" || dev.ConnectKey != "") &&
+		dev.ID != "" && !s.viewer.IsActive() && s.reconnect.Load() < 2
 	restart := s.restarting.Swap(false)
 
 	app.ui(func() {
@@ -848,8 +910,9 @@ func (s *sessionView) onEnd(d session.Details, err error) {
 func (s *sessionView) restart() {
 	s.connMu.Lock()
 	user, pass, connecting := s.user, s.pass, s.connecting
+	connectKey := s.dev.ConnectKey
 	s.connMu.Unlock()
-	if user == "" && pass == "" {
+	if user == "" && pass == "" && connectKey == "" {
 		return
 	}
 	s.reconnect.Store(0)

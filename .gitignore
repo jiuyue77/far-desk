@@ -13,4 +13,5 @@
 # IDE 与临时目录
 .idea/
 .vscode/
+.trae/
 .screenshots/

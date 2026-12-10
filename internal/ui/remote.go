@@ -48,6 +48,12 @@ func newRemoteView(parent walk.Container, sess *sessionView) (*remoteView, error
 	cw.SetInvalidatesOnResize(true)
 
 	cw.MouseMove().Attach(func(x, y int, button walk.MouseButton) {
+		// 全屏时鼠标移到画面顶部唤出工具条（mstsc 的连接栏交互）；
+		// 这一段属于本机界面，不再把光标送到受控端顶部。
+		if rv.sess.app.sessionHotZone(cw, y) {
+			rv.sess.app.revealFullscreenBar()
+			return
+		}
 		rv.onMove(x, y)
 	})
 	cw.MouseDown().Attach(func(x, y int, button walk.MouseButton) {
@@ -67,6 +73,10 @@ func newRemoteView(parent walk.Container, sess *sessionView) (*remoteView, error
 		}
 	})
 	cw.KeyDown().Attach(func(key walk.Key) {
+		// F11 切换全屏、全屏下 Esc 退出，其余按键转发给受控端。
+		if rv.sess.app.handleSessionShortcut(key) {
+			return
+		}
 		rv.sess.sendKey(uint32(key), true)
 	})
 	cw.KeyUp().Attach(func(key walk.Key) {

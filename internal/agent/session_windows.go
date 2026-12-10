@@ -3,12 +3,14 @@
 package agent
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -98,16 +100,22 @@ func promoteOnce(password string) bool {
 }
 
 // beenLogged 记录已输出过的会话探测错误，避免 20 秒轮询刷屏。
-var beenLogged = map[uint32]bool{}
+var (
+	beenLoggedMu sync.Mutex
+	beenLogged   = map[uint32]bool{}
+)
 
 // systemTried 保证「以 SYSTEM 身份进入会话」每进程只尝试一次。
 var systemTried bool
 
 func logOnce(sid uint32, format string, args ...any) {
+	beenLoggedMu.Lock()
 	if beenLogged[sid] {
+		beenLoggedMu.Unlock()
 		return
 	}
 	beenLogged[sid] = true
+	beenLoggedMu.Unlock()
 	log.Printf(format, args...)
 }
 
@@ -117,13 +125,22 @@ func startWithToken(token windows.Token, password string, sid uint32) bool {
 	if err != nil {
 		return false
 	}
-	args := make([]string, 0, len(os.Args)+2)
-	args = append(args, os.Args...)
+	args := append([]string{exe}, os.Args[1:]...)
 	args = append(args, "-pass", password)
-	for i := range args {
-		args[i] = syscall.EscapeArg(args[i])
+	return startProcessInSession(token, args, sid)
+}
+
+// startProcessInSession 用给定主令牌在目标会话创建本程序实例。
+func startProcessInSession(token windows.Token, args []string, sid uint32) bool {
+	exe, err := os.Executable()
+	if err != nil {
+		return false
 	}
-	cmdLine, err := windows.UTF16PtrFromString(strings.Join(args, " "))
+	escaped := make([]string, len(args))
+	for i := range args {
+		escaped[i] = syscall.EscapeArg(args[i])
+	}
+	cmdLine, err := windows.UTF16PtrFromString(strings.Join(escaped, " "))
 	if err != nil {
 		return false
 	}
@@ -161,6 +178,18 @@ const tokenSessionID = 12
 // 关键差异：只有 SYSTEM 进程才有权限打开该会话的 Winlogon 桌面，
 // 因此锁屏状态下只有这条路径能采集画面并注入解锁按键。
 func spawnSystemInSession(sid uint32, password string) bool {
+	exe, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	args := append([]string{exe}, os.Args[1:]...)
+	args = append(args, "-pass", password)
+	return spawnSelfInSystemSession(sid, args)
+}
+
+// spawnSelfInSystemSession 复制当前 SYSTEM 令牌、改到目标会话后启动本程序。
+// args 为完整命令行（含 argv[0]）。
+func spawnSelfInSystemSession(sid uint32, args []string) bool {
 	if own, err := currentSession(); err != nil || own != 0 {
 		return false
 	}
@@ -184,7 +213,63 @@ func spawnSystemInSession(sid uint32, password string) bool {
 		logOnce(0x302, "设置令牌会话 ID 失败: %v", err)
 		return false
 	}
-	return startWithToken(dup, password, sid)
+	return startProcessInSession(dup, args, sid)
+}
+
+// spawnAgentInConsoleSession 在控制台（登录界面或已登录用户）会话内拉起一个
+// 会话 agent，供无人值守监听把直连请求转成反向回连。返回实际使用的会话 ID。
+// 目标会话无人登录时同样可用：SYSTEM 进程能进入 Winlogon 桌面。
+func spawnAgentInConsoleSession(extra []string) (uint32, error) {
+	sid := consoleSessionID()
+	if sid == 0 {
+		return 0, fmt.Errorf("未找到可用的控制台会话")
+	}
+	// CreateProcessAsUser 需要这些特权；任务计划以 SYSTEM 启动时默认只有部分启用。
+	enablePrivileges(
+		"SeAssignPrimaryTokenPrivilege",
+		"SeIncreaseQuotaPrivilege",
+		"SeTcbPrivilege",
+		"SeImpersonatePrivilege",
+	)
+	exe, err := os.Executable()
+	if err != nil {
+		return 0, err
+	}
+	args := append([]string{exe}, extra...)
+	if spawnSelfInSystemSession(sid, args) {
+		return sid, nil
+	}
+	var tok windows.Token
+	if err := windows.WTSQueryUserToken(sid, &tok); err != nil {
+		return 0, fmt.Errorf("会话 %d 取用户令牌失败: %v", sid, err)
+	}
+	defer tok.Close()
+	var primary windows.Token
+	if err := windows.DuplicateTokenEx(tok, windows.MAXIMUM_ALLOWED, nil,
+		windows.SecurityImpersonation, windows.TokenPrimary, &primary); err != nil {
+		return 0, fmt.Errorf("会话 %d 复制用户令牌失败: %v", sid, err)
+	}
+	defer primary.Close()
+	if !startProcessInSession(primary, args, sid) {
+		return 0, fmt.Errorf("会话 %d 内启动受控端失败", sid)
+	}
+	return sid, nil
+}
+
+// consoleSessionID 返回控制台会话 ID；没有活动控制台时回退到首个用户会话。
+func consoleSessionID() uint32 {
+	if active := windows.WTSGetActiveConsoleSessionId(); active != 0xFFFFFFFF && active != 0 {
+		return active
+	}
+	for _, s := range enumerateSessions() {
+		if s.ID == 0 || strings.Contains(strings.ToLower(s.Name), "service") {
+			continue
+		}
+		if s.State == 0 || s.State == 1 {
+			return s.ID
+		}
+	}
+	return 0
 }
 
 func currentSession() (uint32, error) {

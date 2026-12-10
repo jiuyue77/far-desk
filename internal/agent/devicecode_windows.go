@@ -25,6 +25,9 @@ type deviceCodeConfig struct {
 	Code string `json:"code"`
 }
 
+// DeviceCode 返回本机设备码（供主控端界面展示），未生成时生成并保存。
+func DeviceCode() string { return deviceCode() }
+
 // deviceCode 读取本机设备码；未设置或内容非法时生成稳定短码并写入。
 func deviceCode() string {
 	path, err := deviceCodePath()

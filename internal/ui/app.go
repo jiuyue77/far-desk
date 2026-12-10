@@ -26,6 +26,7 @@ import (
 	"github.com/lxn/walk"
 	"github.com/lxn/win"
 
+	"fardesk/internal/agent"
 	"fardesk/internal/audit"
 	"fardesk/internal/clipboard"
 	"fardesk/internal/deploy"
@@ -41,7 +42,7 @@ import (
 )
 
 // Version 主控端版本
-const Version = "0.9.6"
+const Version = "0.9.8"
 
 // tbButton 按钮条中的按钮与其对应菜单动作。
 type tbButton struct {
@@ -78,6 +79,7 @@ type App struct {
 	info        *walk.LinkLabel
 	quality     *walk.Label
 	settingsBtn *flatButton
+	localBtn    *flatButton
 
 	actAddDevice   *walk.Action
 	actAddGroup    *walk.Action
@@ -91,6 +93,7 @@ type App struct {
 	actDeleteGroup *walk.Action
 	actDetails     *walk.Action
 	actSettings    *walk.Action
+	actLocal       *walk.Action
 	actProbe       *walk.Action
 
 	tbButtons []tbButton
@@ -112,6 +115,7 @@ type App struct {
 	tabStrip             *walk.Composite
 	stage                *walk.Composite
 	sessBar              *walk.Composite
+	sessFoot             *walk.Composite
 	sessGrip             *walk.Label
 	sessInfo             *walk.LinkLabel
 	sessQuality          *walk.Label
@@ -120,6 +124,7 @@ type App struct {
 	btnCombo             *flatButton
 	btnAudio             *flatButton
 	displaySel           *flatSelect
+	btnFullscreen        *flatButton
 	btnSessionSettings   *flatButton
 	btnSessionFiles      *flatButton
 	btnCancelXfer        *flatButton
@@ -131,6 +136,14 @@ type App struct {
 	barX, barY           int  // 悬浮工具条在视频容器内的像素坐标
 	barPlaced            bool // 用户是否手动拖动过工具条
 	barHidden            bool // 本次会话是否隐藏了工具条
+
+	// 全屏：切换前保存窗口样式与位置，退出时原样还原
+	fullscreen  bool
+	fsStyle     uintptr
+	fsExStyle   uintptr
+	fsPlace     win.WINDOWPLACEMENT
+	fsMaximized bool
+	fsBarTimer  *time.Timer
 
 	stopProbe chan struct{}
 	closing   atomic.Bool
@@ -581,6 +594,12 @@ func (a *App) buildSessionWindow() error {
 	}
 	_ = a.btnCombo.SetToolTipText(i18n.T("session.combo.tip"))
 
+	if a.btnFullscreen, err = newOverlayButtonSized(sessBar, i18n.T("session.fullscreen"),
+		96, 32, a.toggleSessionFullscreen); err != nil {
+		return err
+	}
+	_ = a.btnFullscreen.SetToolTipText(i18n.T("session.fullscreen.tip"))
+
 	audioLabel := i18n.T("session.audio.off")
 	if a.audioOn {
 		audioLabel = i18n.T("session.audio.on")
@@ -632,6 +651,7 @@ func (a *App) buildSessionWindow() error {
 	if err != nil {
 		return err
 	}
+	a.sessFoot = foot
 	footHBox := walk.NewHBoxLayout()
 	footHBox.SetMargins(walk.Margins{HNear: 12, VNear: 5, HFar: 12, VFar: 5})
 	footHBox.SetSpacing(12)
@@ -936,9 +956,12 @@ func (a *App) showSessionWindow(s *sessionView) {
 	}
 	win.BringWindowToTop(a.sessWin.Handle())
 	win.SetForegroundWindow(a.sessWin.Handle())
-	a.barHidden = false
-	if a.sessBar != nil {
-		a.sessBar.SetVisible(true)
+	// 全屏时工具条保持隐藏，鼠标移到画面顶部再唤出。
+	if !a.fullscreen {
+		a.barHidden = false
+		if a.sessBar != nil {
+			a.sessBar.SetVisible(true)
+		}
 	}
 	a.layoutTabs()
 	a.layoutSessionVideo()
@@ -1287,6 +1310,9 @@ func (a *App) toggleSessionBar() {
 
 // hideSessionWindow 隐藏会话窗口（断开后主窗口仍保留）。
 func (a *App) hideSessionWindow() {
+	if a.fullscreen {
+		a.setSessionFullscreen(false)
+	}
 	if a.sessWin != nil {
 		a.sessWin.SetVisible(false)
 	}
@@ -1334,6 +1360,8 @@ func (a *App) buildMenu() {
 	add(fileMenu, walk.NewSeparatorAction())
 	a.actSettings = newAction("menu.file.settings", a.openSettings)
 	add(fileMenu, a.actSettings)
+	a.actLocal = newAction("menu.file.local", a.openLocal)
+	add(fileMenu, a.actLocal)
 	add(fileMenu, walk.NewSeparatorAction())
 	add(fileMenu, newAction("menu.file.exit", func() { a.mw.Close() }))
 
@@ -1437,6 +1465,9 @@ func (a *App) retranslate() {
 	if a.settingsBtn != nil {
 		_ = a.settingsBtn.SetToolTipText(i18n.T("tb.settings"))
 	}
+	if a.localBtn != nil {
+		_ = a.localBtn.SetToolTipText(i18n.T("tb.local"))
+	}
 	if a.btnSessionSettings != nil {
 		a.btnSessionSettings.SetText(i18n.T("session.settings"))
 	}
@@ -1451,6 +1482,14 @@ func (a *App) retranslate() {
 	}
 	if a.btnBarHide != nil {
 		_ = a.btnBarHide.SetToolTipText(i18n.T("session.toolbar.hide"))
+	}
+	if a.btnFullscreen != nil {
+		if a.fullscreen {
+			a.btnFullscreen.SetText(i18n.T("session.fullscreen.exit"))
+		} else {
+			a.btnFullscreen.SetText(i18n.T("session.fullscreen"))
+		}
+		_ = a.btnFullscreen.SetToolTipText(i18n.T("session.fullscreen.tip"))
 	}
 	if a.btnToolbarShow != nil {
 		a.btnToolbarShow.SetText(i18n.T("session.toolbar.show"))
@@ -1515,6 +1554,9 @@ func (a *App) buildButtonBar() {
 			continue
 		}
 		a.tbButtons = append(a.tbButtons, tbButton{btn: btn, act: op.act, key: op.key})
+	}
+	if btn, err := newFlatIconButton(a.bar, "monitor", 32, 32, i18n.T("tb.local"), a.openLocal); err == nil {
+		a.localBtn = btn
 	}
 	if btn, err := newFlatIconButton(a.bar, "settings", 32, 32, i18n.T("tb.settings"), a.openSettings); err == nil {
 		a.settingsBtn = btn
@@ -2170,6 +2212,14 @@ func (a *App) refreshSessionBar() {
 	a.btnSessionSettings.SetActive(active)
 	a.btnSessionFiles.SetActive(active && s != nil && s.hasPerm(proto.PermFiles))
 	a.btnSessionDisconnect.SetActive(active)
+	if a.btnFullscreen != nil {
+		a.btnFullscreen.SetActive(s != nil)
+		if a.fullscreen {
+			a.btnFullscreen.SetText(i18n.T("session.fullscreen.exit"))
+		} else {
+			a.btnFullscreen.SetText(i18n.T("session.fullscreen"))
+		}
+	}
 	if a.btnCancelXfer != nil {
 		a.btnCancelXfer.SetActive(active)
 		a.btnCancelXfer.SetVisible(active && s.xferBusy.Load())
@@ -2313,34 +2363,44 @@ func (a *App) connectDevice(target devmgr.Device) {
 	if a.sessWin == nil {
 		return
 	}
-	pass, err := a.devices.Credential(target)
-	if err != nil {
-		pass = ""
-	}
-	user := target.AdminUser
-	// 空密码也是有效凭据：设备里标记过 EmptyPassword 就不再重复弹框要密码。
-	hasCred := user != "" && (pass != "" || target.EmptyPassword)
-	if !hasCred {
-		// 先尝试复用本机凭据管理器中 mstsc 保存的凭据，省去重复输入
-		if u, p, ok := deploy.SavedCredential(target.IP); ok {
+	// 无人值守直连不依赖管理员凭据：只有回退推送时才需要，缺失时由 startConnect 里补问。
+	target.ConnectKey = devmgr.DecodeConnectKey(target)
+	var user, pass string
+	if target.ConnectKey != "" {
+		user = target.AdminUser
+		if p, err := a.devices.Credential(target); err == nil {
+			pass = p
+		}
+	} else {
+		pass, err := a.devices.Credential(target)
+		if err != nil {
+			pass = ""
+		}
+		user = target.AdminUser
+		// 空密码也是有效凭据：设备里标记过 EmptyPassword 就不再重复弹框要密码。
+		hasCred := user != "" && (pass != "" || target.EmptyPassword)
+		if !hasCred {
+			// 先尝试复用本机凭据管理器中 mstsc 保存的凭据，省去重复输入
+			if u, p, ok := deploy.SavedCredential(target.IP); ok {
+				user, pass = u, p
+				hasCred = true
+				a.setStatus(i18n.T("connect.savedCred", "user", user))
+			}
+		}
+		if !hasCred {
+			u, p, ok := showCredentials(a.mw, target.IP, user)
+			if !ok {
+				a.setStatus(i18n.T("connect.cancel"))
+				return
+			}
 			user, pass = u, p
-			hasCred = true
-			a.setStatus(i18n.T("connect.savedCred", "user", user))
-		}
-	}
-	if !hasCred {
-		u, p, ok := showCredentials(a.mw, target.IP, user)
-		if !ok {
-			a.setStatus(i18n.T("connect.cancel"))
-			return
-		}
-		user, pass = u, p
-		if target.SaveCredential {
-			target.AdminUser = user
-			if err := a.devices.UpdateDevice(target, pass, true); err != nil {
-				walk.MsgBox(a.mw, i18n.T("common.warning"), err.Error(), walk.MsgBoxIconWarning|walk.MsgBoxOK)
-			} else {
-				a.refreshTree()
+			if target.SaveCredential {
+				target.AdminUser = user
+				if err := a.devices.UpdateDevice(target, pass, true); err != nil {
+					walk.MsgBox(a.mw, i18n.T("common.warning"), err.Error(), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+				} else {
+					a.refreshTree()
+				}
 			}
 		}
 	}
@@ -2420,14 +2480,20 @@ func (a *App) addDevice() {
 	if g := a.currentGroup(); g != nil {
 		groupID = g.ID
 	}
-	dev := devmgr.Device{GroupID: groupID, SaveCredential: a.settings.SaveCredential}
-	out, pass, _, ok := showDeviceDialog(a.mw, a.devices.Snapshot(), dev, true)
-	if !ok {
+	dev := devmgr.Device{GroupID: groupID, SaveCredential: a.settings.SaveCredential, CtrlPort: proto.DefaultControlPort}
+	res := showDeviceDialog(a.mw, a.devices.Snapshot(), dev, true)
+	if !res.Confirmed {
 		return
 	}
-	if _, err := a.devices.AddDevice(out, pass); err != nil {
+	added, err := a.devices.AddDevice(res.Device, res.Password)
+	if err != nil {
 		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
 		return
+	}
+	if res.ConnectKey != "" {
+		if err := a.devices.SetConnectKey(added.ID, res.ConnectKey); err != nil {
+			walk.MsgBox(a.mw, i18n.T("common.warning"), err.Error(), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+		}
 	}
 	a.refreshTree()
 }
@@ -2437,13 +2503,20 @@ func (a *App) editDevice() {
 	if dev == nil {
 		return
 	}
-	out, pass, changed, ok := showDeviceDialog(a.mw, a.devices.Snapshot(), *dev, false)
-	if !ok {
+	editing := *dev
+	editing.ConnectKey = devmgr.DecodeConnectKey(editing)
+	res := showDeviceDialog(a.mw, a.devices.Snapshot(), editing, false)
+	if !res.Confirmed {
 		return
 	}
-	if err := a.devices.UpdateDevice(out, pass, changed); err != nil {
+	if err := a.devices.UpdateDevice(res.Device, res.Password, res.PasswordChanged); err != nil {
 		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
 		return
+	}
+	if res.ConnectChanged {
+		if err := a.devices.SetConnectKey(res.Device.ID, res.ConnectKey); err != nil {
+			walk.MsgBox(a.mw, i18n.T("common.warning"), err.Error(), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+		}
 	}
 	a.refreshTree()
 }
@@ -2496,9 +2569,12 @@ func (a *App) importDevices() {
 		return
 	}
 	var st devmgr.PortableStats
-	if strings.EqualFold(filepath.Ext(dlg.FilePath), ".csv") {
+	switch strings.ToLower(filepath.Ext(dlg.FilePath)) {
+	case ".rdp":
+		st, err = a.devices.ImportRDP(dlg.FilePath)
+	case ".csv":
 		st, err = a.devices.ImportCSV(dlg.FilePath)
-	} else {
+	default:
 		st, err = a.devices.ImportFrom(dlg.FilePath)
 	}
 	if err != nil {
@@ -2603,6 +2679,65 @@ func (a *App) openSettings() {
 			s.files.SetConflict(out.Conflict)
 		}
 	}
+}
+
+// openLocal 本机无人值守设置：配对密码、控制端口与开机自启开关。
+// 开启/关闭会写系统计划任务与 ProgramData，需要提权，因此交给提权子进程完成。
+func (a *App) openLocal() {
+	st := agent.UnattendedStatusOf()
+	enabled, key, port, ok := showLocalDialog(a.mw, st)
+	if !ok {
+		return
+	}
+	if !enabled {
+		if !st.Enabled {
+			return
+		}
+		a.setStatus(i18n.T("local.installing"))
+		go func() {
+			err := agent.RunElevated([]string{"-unattended=uninstall"}, 2*time.Minute)
+			a.ui(func() {
+				if err != nil {
+					walk.MsgBox(a.mw, i18n.T("common.error"),
+						i18n.T("local.failed", "err", err.Error()), walk.MsgBoxIconError|walk.MsgBoxOK)
+					return
+				}
+				a.setStatus(i18n.T("local.uninstallOk"))
+				walk.MsgBox(a.mw, i18n.T("common.info"), i18n.T("local.uninstallOk"),
+					walk.MsgBoxIconInformation|walk.MsgBoxOK)
+			})
+		}()
+		return
+	}
+	args := []string{"-unattended=install", "-pairkey=" + key, "-port=" + fmt.Sprint(port)}
+	a.setStatus(i18n.T("local.installing"))
+	go func() {
+		err := agent.RunElevated(args, 2*time.Minute)
+		running := false
+		if err == nil {
+			// 任务刚启动时监听进程可能还没就绪，短暂轮询后再给出结论。
+			for i := 0; i < 12; i++ {
+				if agent.UnattendedStatusOf().Running {
+					running = true
+					break
+				}
+				time.Sleep(300 * time.Millisecond)
+			}
+		}
+		a.ui(func() {
+			if err != nil {
+				walk.MsgBox(a.mw, i18n.T("common.error"),
+					i18n.T("local.failed", "err", err.Error()), walk.MsgBoxIconError|walk.MsgBoxOK)
+				return
+			}
+			msg := i18n.T("local.installOk", "key", key, "port", fmt.Sprint(port))
+			if !running {
+				msg = i18n.T("local.installPending", "key", key, "port", fmt.Sprint(port))
+			}
+			a.setStatus(msg)
+			walk.MsgBox(a.mw, i18n.T("common.info"), msg, walk.MsgBoxIconInformation|walk.MsgBoxOK)
+		})
+	}()
 }
 
 func (a *App) openFiles() {

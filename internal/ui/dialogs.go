@@ -11,6 +11,7 @@ import (
 
 	"github.com/lxn/walk"
 
+	"fardesk/internal/agent"
 	"fardesk/internal/clipboard"
 	"fardesk/internal/devmgr"
 	"fardesk/internal/filectl"
@@ -203,15 +204,26 @@ func groupNames(lib devmgr.Library) ([]string, []string) {
 	return names, ids
 }
 
-// showDeviceDialog 添加/编辑设备。返回设备、密码、密码是否变更、是否确认。
-func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, isNew bool) (devmgr.Device, string, bool, bool) {
+// deviceDialogResult 设备对话框的返回值。
+type deviceDialogResult struct {
+	Device          devmgr.Device
+	Password        string
+	PasswordChanged bool
+	ConnectKey      string
+	ConnectChanged  bool
+	Confirmed       bool
+}
+
+// showDeviceDialog 添加/编辑设备。
+func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, isNew bool) deviceDialogResult {
+	res := deviceDialogResult{Device: dev}
 	titleKey := "device.add.title"
 	if !isNew {
 		titleKey = "device.edit.title"
 	}
-	dlg, _ := newDialogScaffold(owner, i18n.T(titleKey), 460, 396)
+	dlg, _ := newDialogScaffold(owner, i18n.T(titleKey), 460, 470)
 	if dlg == nil {
-		return dev, "", false, false
+		return res
 	}
 	card := sectionCard(dlg, i18n.T(titleKey))
 
@@ -245,6 +257,17 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 	noteEdit, _ := newFieldEdit(noteCell)
 	noteEdit.SetText(dev.Note)
 
+	keyCell, portCell := fieldPair(card, i18n.T("device.field.connectKey"), i18n.T("device.field.ctrlPort"))
+	keyEdit, _ := newFieldEdit(keyCell)
+	keyEdit.SetText(dev.ConnectKey)
+	_ = keyEdit.SetToolTipText(i18n.T("device.field.connectKey.tip"))
+	portEdit, _ := newFieldEdit(portCell)
+	port := dev.CtrlPort
+	if port <= 0 || port > 65535 {
+		port = proto.DefaultControlPort
+	}
+	portEdit.SetText(strconv.Itoa(port))
+
 	codeEdit, _ := newFieldEdit(fieldStack(card, i18n.T("device.field.code")))
 	codeText := dev.DeviceCode
 	if codeText == "" {
@@ -275,6 +298,10 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 		if idx := groupCombo.CurrentIndex(); idx >= 0 && idx < len(ids) {
 			result.GroupID = ids[idx]
 		}
+		result.CtrlPort, _ = strconv.Atoi(strings.TrimSpace(portEdit.Text()))
+		if result.CtrlPort <= 0 || result.CtrlPort > 65535 {
+			result.CtrlPort = proto.DefaultControlPort
+		}
 		password = passEdit.Text()
 		passwordChanged = password != ""
 		if !result.SaveCredential {
@@ -286,7 +313,92 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 
 	themeAll(dlg, activePalette)
 	dlg.Run()
-	return result, password, passwordChanged, confirmed
+	res.Device = result
+	res.Password = password
+	res.PasswordChanged = passwordChanged
+	res.ConnectKey = strings.ToUpper(strings.TrimSpace(keyEdit.Text()))
+	res.ConnectChanged = res.ConnectKey != dev.ConnectKey
+	res.Confirmed = confirmed
+	return res
+}
+
+// showLocalDialog 本机无人值守设置：设备码、配对密码、控制端口与开机自启开关。
+func showLocalDialog(owner walk.Form, st agent.UnattendedStatus) (enabled bool, pairKey string, port int, ok bool) {
+	enabled, pairKey, port = st.Enabled, st.PairKey, st.Port
+	dlg, _ := newDialogScaffold(owner, i18n.T("local.title"), 540, 452)
+	if dlg == nil {
+		return enabled, pairKey, port, false
+	}
+	card := sectionCard(dlg, i18n.T("local.title"))
+
+	copyRow(card, i18n.T("local.code"), agent.DeviceCode())
+
+	keyCell := fieldStack(card, i18n.T("local.pairKey"))
+	keyRow, _ := walk.NewComposite(keyCell)
+	keyBox := walk.NewHBoxLayout()
+	keyBox.SetMargins(walk.Margins{})
+	keyBox.SetSpacing(8)
+	keyRow.SetLayout(keyBox)
+	keyEdit, _ := newFieldEdit(keyRow)
+	keyText := st.PairKey
+	if keyText == "" {
+		keyText = agent.NewPairKey()
+	}
+	keyEdit.SetText(keyText)
+	_ = keyEdit.SetToolTipText(i18n.T("local.pairKey.tip"))
+	if btn, err := newFlatButtonSized(keyRow, i18n.T("local.random"), false, 92, 30, func() {
+		keyEdit.SetText(agent.NewPairKey())
+	}); err == nil {
+		_ = btn
+	}
+
+	portEdit, _ := newFieldEdit(fieldStack(card, i18n.T("local.port")))
+	p := st.Port
+	if p <= 0 || p > 65535 {
+		p = proto.DefaultControlPort
+	}
+	portEdit.SetText(strconv.Itoa(p))
+
+	enableChk, _ := newFlatCheck(card, i18n.T("local.enable"), st.Enabled, 460, nil)
+
+	statusText := i18n.T("local.status.off")
+	switch {
+	case st.Enabled && st.Running:
+		statusText = i18n.T("local.status.on", "port", strconv.Itoa(st.Port))
+	case st.Enabled:
+		statusText = i18n.T("local.status.pending", "port", strconv.Itoa(st.Port))
+	}
+	if lbl, err := walk.NewLabel(card); err == nil {
+		lbl.SetName("dim")
+		lbl.SetText(statusText)
+	}
+	for _, key := range []string{"local.hint1", "local.hint2"} {
+		if hint, err := walk.NewLabel(dlg); err == nil {
+			hint.SetName("dim")
+			hint.SetText(i18n.T(key))
+		}
+	}
+
+	dialogButtons(dlg, i18n.T("common.ok"), i18n.T("common.cancel"), func() {
+		key := strings.ToUpper(strings.TrimSpace(keyEdit.Text()))
+		if enableChk.Checked() {
+			if _, valid := agent.NormalizePairKey(key); !valid {
+				walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("local.err.key"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+				return
+			}
+		}
+		portNum, _ := strconv.Atoi(strings.TrimSpace(portEdit.Text()))
+		if portNum <= 0 || portNum > 65535 {
+			portNum = proto.DefaultControlPort
+		}
+		enabled, pairKey, port = enableChk.Checked(), key, portNum
+		ok = true
+		dlg.Accept()
+	})
+
+	themeAll(dlg, activePalette)
+	dlg.Run()
+	return enabled, pairKey, port, ok
 }
 
 // showGroupDialog 添加/重命名分组。
