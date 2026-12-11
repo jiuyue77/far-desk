@@ -664,6 +664,8 @@ type flatButton struct {
 	iconSize    int // 逻辑像素，0 表示默认 16
 	primary     bool
 	overlay     bool // 深色悬浮工具条上的浅色按钮
+	menu        bool // 菜单栏按钮：静止时无底色无描边，悬停/展开才着色
+	menuOpen    bool
 	enabled     bool
 	hoverAmount float64
 	pressed     bool
@@ -686,6 +688,17 @@ func (b *flatButton) SetPrimary(on bool) {
 // newFlatButtonSized 创建指定尺寸的扁平按钮，供会话工具条等紧凑布局使用。
 func newFlatButtonSized(parent walk.Container, text string, primary bool, width, height int, onClick func()) (*flatButton, error) {
 	return newFlatButtonStyle(parent, text, primary, false, width, height, onClick)
+}
+
+// newMenuButton 创建菜单栏按钮：静止状态与命令栏同色且无描边，
+// 悬停与菜单展开时只填充浅色底，避免顶部菜单看起来像一排立体按钮。
+func newMenuButton(parent walk.Container, text string, width, height int, onClick func()) (*flatButton, error) {
+	b, err := newFlatButtonStyle(parent, text, false, false, width, height, onClick)
+	if err != nil {
+		return nil, err
+	}
+	b.menu = true
+	return b, nil
 }
 
 // newOverlayButtonSized 创建悬浮工具条上的深色按钮。
@@ -1313,6 +1326,15 @@ func (b *flatButton) setHovered(hover bool) {
 	b.Invalidate()
 }
 
+// setMenuOpen 标记菜单展开状态；展开期间按钮保持浅色底，与弹出的菜单连成一体。
+func (b *flatButton) setMenuOpen(open bool) {
+	if b.menuOpen == open {
+		return
+	}
+	b.menuOpen = open
+	b.Invalidate()
+}
+
 func (b *flatButton) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 	p := activePalette
 	cb := b.ClientBoundsPixels()
@@ -1327,7 +1349,18 @@ func (b *flatButton) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 	if b.primary {
 		fill, border, text = p.Accent, p.Accent, p.AccentText
 	}
-	if b.hoverAmount > 0 && b.enabled {
+	if b.menu {
+		// 菜单栏按钮与命令栏同色、不画描边；只有悬停或展开时才显示浅色底。
+		fill, border = back, back
+		if b.enabled && b.hoverAmount > 0 {
+			fill = blendColor(p.Active, back, b.hoverAmount)
+			border = fill
+		}
+		if b.pressed || b.menuOpen {
+			fill, border = p.Active, p.Active
+		}
+	}
+	if !b.menu && b.hoverAmount > 0 && b.enabled {
 		amount := b.hoverAmount
 		if b.primary {
 			fill = blendColor(p.AccentHover, p.Accent, amount)
@@ -1340,7 +1373,7 @@ func (b *flatButton) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 			border = blendColor(p.Accent, p.Border, amount)
 		}
 	}
-	if b.pressed {
+	if !b.menu && b.pressed {
 		if b.primary {
 			fill = p.AccentPressed
 		} else if b.overlay {
@@ -1350,13 +1383,23 @@ func (b *flatButton) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 		}
 	}
 	if !b.enabled {
-		fill, border, text = back, p.Border, p.Disabled
+		if b.menu {
+			fill, border = back, back
+		} else {
+			fill, border = back, p.Border
+		}
+		text = p.Disabled
 	}
 
 	view.FillRect(hdc, 0, 0, w, h, uint32(back))
 	radius := radiusControl * canvas.DPI() / 96
 	view.FillRoundRect(hdc, 0, 0, w, h, radius, uint32(fill), uint32(border))
-	drawFocusRing(hdc, b.Handle(), 0, 0, w, h, radius, p.Accent, back)
+	if b.menu {
+		// 菜单栏用弱描边表示键盘焦点，避免强调色圆环破坏菜单栏的平静观感。
+		drawFocusRing(hdc, b.Handle(), 0, 0, w, h, radius, p.BorderStrong, back)
+	} else {
+		drawFocusRing(hdc, b.Handle(), 0, 0, w, h, radius, p.Accent, back)
+	}
 	size := fontTitle * canvas.DPI() / 96
 	textW := view.TextWidth(hdc, size, b.text)
 	iconSize := b.iconSize

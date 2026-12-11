@@ -135,7 +135,8 @@ func drawMenuItem(di *win.DRAWITEMSTRUCT, item menuPaintItem) {
 	disabled := di.ItemState&(win.ODS_DISABLED|win.ODS_GRAYED) != 0 || !item.entry.enabled
 	fill, text := p.Surface, p.Text
 	if di.ItemState&win.ODS_SELECTED != 0 && !disabled {
-		fill = p.Hover
+		// 选中行用稍深的 Active 而不是 Hover：深色主题下 Hover 与卡片色几乎重合。
+		fill = p.Active
 	}
 	if disabled {
 		text = p.Disabled
@@ -172,6 +173,19 @@ func popupMenuAt(owner walk.Form, entries []menuEntry, anchor walk.Window) uint3
 		return 0
 	}
 	defer win.DestroyMenu(hmenu)
+	// 弹层默认背景是系统白色，深色主题下菜单项四周会露出白边；
+	// 用主题卡片色作为菜单背景刷，菜单边缘与菜单项保持同色。
+	if brush := win.CreateBrushIndirect(&win.LOGBRUSH{
+		LbStyle: win.BS_SOLID,
+		LbColor: win.COLORREF(activePalette.Surface),
+	}); brush != 0 {
+		win.SetMenuInfo(hmenu, &win.MENUINFO{
+			CbSize:  uint32(unsafe.Sizeof(win.MENUINFO{})),
+			FMask:   win.MIM_BACKGROUND,
+			HbrBack: brush,
+		})
+		defer win.DeleteObject(win.HGDIOBJ(brush))
+	}
 
 	dpi := owner.DPI()
 	itemKeys := make([]uintptr, len(entries))
@@ -260,7 +274,7 @@ func (a *App) buildCommandBar(parent walk.Container) error {
 	for i := range a.menus {
 		menuIndex := i
 		menu := &a.menus[i]
-		button, err := newFlatButtonSized(bar, i18n.T(menu.key), false, 76, 30, func() {
+		button, err := newMenuButton(bar, i18n.T(menu.key), 76, 30, func() {
 			a.showCommandMenu(menuIndex)
 		})
 		if err != nil {
@@ -297,7 +311,11 @@ func (a *App) showCommandMenu(index int) {
 	if menu.button == nil {
 		return
 	}
+	// 先立即重绘为展开态，再进入模态菜单循环；TrackPopupMenuEx 返回后恢复。
+	menu.button.setMenuOpen(true)
+	win.UpdateWindow(menu.button.Handle())
 	id := popupMenuAt(a.mw, menu.entries, menu.button)
+	menu.button.setMenuOpen(false)
 	for _, entry := range menu.entries {
 		if entry.id == id && entry.action != nil && entry.action.Enabled() && entry.run != nil {
 			entry.run()
