@@ -230,6 +230,11 @@ func Run() error {
 
 	app.mw.Show()
 	app.buildChrome()
+	// 首个可聚焦控件默认是命令栏「文件」按钮，会把焦点框画成一个常驻描边；
+	// 启动后把焦点交给搜索框，既不画描边也方便直接输入过滤。
+	if app.search != nil {
+		app.search.SetFocus()
+	}
 	app.applyTheme(settings.Theme)
 	app.updateActions()
 	app.startShare()
@@ -2728,7 +2733,10 @@ func (a *App) connectDevice(target devmgr.Device) {
 		return
 	}
 	// 无人值守直连不依赖管理员凭据：只有回退推送时才需要，缺失时由 startConnect 里补问。
-	target.ConnectKey = devmgr.DecodeConnectKey(target)
+	// 刚添加的配对码设备调用方已带明文密码，只有空值时才回落到解码后的密文。
+	if k := devmgr.DecodeConnectKey(target); k != "" {
+		target.ConnectKey = k
+	}
 	// 连接前自检：直连可用则静默通过；需要注入临时受控端时先展示自检结论并确认。
 	if !a.farDeskPreflight(target) {
 		a.setStatus(i18n.T("connect.cancel"))

@@ -8,8 +8,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/lxn/walk"
+	"github.com/lxn/win"
+	"golang.org/x/sys/windows"
 
 	"fardesk/internal/agent"
 	"fardesk/internal/clipboard"
@@ -19,6 +22,7 @@ import (
 	"fardesk/internal/proto"
 	"fardesk/internal/session"
 	"fardesk/internal/store"
+	"fardesk/internal/view"
 )
 
 // newDialogScaffold 创建带统一留白与间距的固定尺寸对话框。
@@ -116,6 +120,95 @@ func fieldStack(parent walk.Container, caption string) *walk.Composite {
 		_ = lbl.SetMinMaxSize(walk.Size{Width: 1}, walk.Size{})
 	}
 	return cell
+}
+
+// dimParagraph 添加按像素宽度预先折行的说明文字。
+// Walk 的 Label 不自动换行，长文案会把固定尺寸对话框撑宽，这里按可用宽度切行。
+func dimParagraph(parent walk.Container, text string, width int) *walk.Composite {
+	box, err := walk.NewComposite(parent)
+	if err != nil {
+		return nil
+	}
+	vb := walk.NewVBoxLayout()
+	vb.SetMargins(walk.Margins{})
+	vb.SetSpacing(0)
+	box.SetLayout(vb)
+	size := fontBody * parent.DPI() / 96
+	for _, line := range wrapLines(text, width, size) {
+		lbl, lerr := walk.NewLabel(box)
+		if lerr != nil {
+			break
+		}
+		lbl.SetName("dim")
+		lbl.SetText(line)
+		// 每行都是单行标签，宽度交给布局处理，避免长行继续撑宽对话框。
+		_ = lbl.SetMinMaxSize(walk.Size{Width: 1}, walk.Size{})
+	}
+	return box
+}
+
+// wrapLines 按像素宽度折行：逐行二分测量，英文尽量在空格处断开。
+func wrapLines(text string, width, size int) []string {
+	if width <= 0 {
+		return []string{text}
+	}
+	hdc := windows.Handle(win.GetDC(0))
+	if hdc == 0 {
+		return []string{text}
+	}
+	defer win.ReleaseDC(0, win.HDC(hdc))
+	fits := func(s string) bool { return view.TextWidth(hdc, size, s) <= width }
+
+	var out []string
+	for _, para := range strings.Split(text, "\n") {
+		rest := []rune(para)
+		if len(rest) == 0 {
+			out = append(out, "")
+			continue
+		}
+		for len(rest) > 0 {
+			if fits(string(rest)) {
+				out = append(out, string(rest))
+				break
+			}
+			lo, hi := 1, len(rest)
+			for lo < hi {
+				mid := (lo + hi + 1) / 2
+				if fits(string(rest[:mid])) {
+					lo = mid
+				} else {
+					hi = mid - 1
+				}
+			}
+			if lo <= 0 {
+				lo = 1
+			}
+			// 英文单词不从中间断开：回退到最近的空格。
+			if lo < len(rest) && isWordRune(rest[lo]) && isWordRune(rest[lo-1]) {
+				cut := lo
+				for cut > 0 && isWordRune(rest[cut-1]) {
+					cut--
+				}
+				if cut > 0 {
+					lo = cut
+				}
+			}
+			// 中文避头标点：句号、逗号等不放到行首，宁可让本行多占一个字符。
+			if lo < len(rest) && strings.ContainsRune("。，、；：！？）】》」』”’…", rest[lo]) {
+				lo++
+			}
+			out = append(out, strings.TrimRight(string(rest[:lo]), " "))
+			rest = rest[lo:]
+			for len(rest) > 0 && rest[0] == ' ' {
+				rest = rest[1:]
+			}
+		}
+	}
+	return out
+}
+
+func isWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r)
 }
 
 // fieldPair 创建一行两列的字段区，两列等宽。
@@ -418,9 +511,8 @@ func showPairDialog(owner walk.Form, defaultPort int) pairDialogResult {
 	if dlg == nil {
 		return res
 	}
-	hint, _ := walk.NewLabel(dlg)
-	hint.SetName("dim")
-	hint.SetText(i18n.T("pair.hint"))
+	// 提示文案较长，按对话框可用宽度折行，避免把 520 宽的对话框撑开。
+	dimParagraph(dlg, i18n.T("pair.hint"), 480)
 
 	card := sectionCard(dlg, "")
 	nameCell, codeCell := fieldPair(card, i18n.T("pair.field.name"), i18n.T("pair.field.code"))
@@ -440,12 +532,8 @@ func showPairDialog(owner walk.Form, defaultPort int) pairDialogResult {
 	keyEdit, _ := newFieldEdit(fieldStack(card, i18n.T("pair.field.key")))
 	_ = keyEdit.SetToolTipText(i18n.T("pair.key.tip"))
 
-	keyHint, _ := walk.NewLabel(dlg)
-	keyHint.SetName("dim")
-	keyHint.SetText(i18n.T("pair.key.tip"))
-	natHint, _ := walk.NewLabel(dlg)
-	natHint.SetName("dim")
-	natHint.SetText(i18n.T("pair.nat.tip"))
+	dimParagraph(dlg, i18n.T("pair.key.tip"), 480)
+	dimParagraph(dlg, i18n.T("pair.nat.tip"), 480)
 
 	confirmed := false
 	dialogButtons(dlg, i18n.T("common.ok"), i18n.T("common.cancel"), func() {

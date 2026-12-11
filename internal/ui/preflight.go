@@ -106,9 +106,8 @@ func showPrecheckDialog(owner walk.Form, summary, advice string) bool {
 		}
 	}
 	adviceCard := sectionCard(dlg, i18n.T("precheck.advice"))
-	if lbl, err := walk.NewLabel(adviceCard); err == nil {
-		lbl.SetText(advice)
-	}
+	// 建议文案较长，按对话框内容宽度折行，避免把对话框撑出屏幕。
+	dimParagraph(adviceCard, advice, 552)
 
 	row, _ := walk.NewComposite(dlg)
 	hb := walk.NewHBoxLayout()
@@ -117,11 +116,11 @@ func showPrecheckDialog(owner walk.Form, summary, advice string) bool {
 	row.SetLayout(hb)
 	_ = row.SetMinMaxSize(walk.Size{}, walk.Size{Height: 36})
 	_, _ = walk.NewHSpacer(row)
-	_, _ = newFlatButtonSized(row, i18n.T("common.cancel"), false, 96, 36, func() { dlg.Cancel() })
 	_, _ = newFlatButtonSized(row, i18n.T("precheck.continue"), true, 120, 36, func() {
 		proceed = true
 		dlg.Accept()
 	})
+	_, _ = newFlatButtonSized(row, i18n.T("common.cancel"), false, 96, 36, func() { dlg.Cancel() })
 	bindDialogKeys(dlg, nil, func() { dlg.Cancel() })
 
 	themeAll(dlg, activePalette)

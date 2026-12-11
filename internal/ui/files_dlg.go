@@ -177,7 +177,7 @@ func (d *fileDialog) build(owner walk.Form, title string) error {
 	paneBox.SetMargins(walk.Margins{})
 	paneBox.SetSpacing(10)
 	panes.SetLayout(paneBox)
-	_ = bodyBox.SetStretchFactor(panes, 1)
+	_ = bodyBox.SetStretchFactor(panes, 1000)
 
 	// 受控端
 	remoteGroup := sectionCard(panes, i18n.T("files.remote"))
@@ -210,7 +210,7 @@ func (d *fileDialog) build(owner walk.Form, title string) error {
 	_ = tv.SetMultiSelection(true)
 	tv.SetCellStyler(&themeStyler{tv: tv})
 	if cvb, ok := remoteGroup.Layout().(*walk.BoxLayout); ok {
-		_ = cvb.SetStretchFactor(tv, 1)
+		_ = cvb.SetStretchFactor(tv, 1000)
 	}
 	tv.ItemActivated().Attach(func() {
 		if e, ok := d.pick(d.remoteTV, d.remoteModel); ok {
@@ -228,7 +228,7 @@ func (d *fileDialog) build(owner walk.Form, title string) error {
 		d.remoteGrid = grid
 		grid.SetVisible(false)
 		if cvb, ok := remoteGroup.Layout().(*walk.BoxLayout); ok {
-			_ = cvb.SetStretchFactor(grid, 1)
+			_ = cvb.SetStretchFactor(grid, 1000)
 		}
 	}
 
@@ -261,7 +261,7 @@ func (d *fileDialog) build(owner walk.Form, title string) error {
 	_ = ltv.SetMultiSelection(true)
 	ltv.SetCellStyler(&themeStyler{tv: ltv})
 	if cvb, ok := localGroup.Layout().(*walk.BoxLayout); ok {
-		_ = cvb.SetStretchFactor(ltv, 1)
+		_ = cvb.SetStretchFactor(ltv, 1000)
 	}
 	ltv.ItemActivated().Attach(func() {
 		if e, ok := d.pick(d.localTV, d.localModel); ok {
@@ -279,13 +279,13 @@ func (d *fileDialog) build(owner walk.Form, title string) error {
 		d.localGrid = grid
 		grid.SetVisible(false)
 		if cvb, ok := localGroup.Layout().(*walk.BoxLayout); ok {
-			_ = cvb.SetStretchFactor(grid, 1)
+			_ = cvb.SetStretchFactor(grid, 1000)
 		}
 	}
 	// 两张卡片均分多余高度，底栏高度固定。
 	_ = paneBox.SetStretchFactor(remoteGroup, 1)
 	_ = paneBox.SetStretchFactor(localGroup, 1)
-	_ = vb.SetStretchFactor(body, 1)
+	_ = vb.SetStretchFactor(body, 1000)
 
 	// 传输队列抽屉：宽 240，可折叠，关闭后文件区占满整行。
 	queuePanel, _ := walk.NewComposite(body)
@@ -315,7 +315,7 @@ func (d *fileDialog) build(owner walk.Form, title string) error {
 	d.queueText, _ = walk.NewTextEdit(queuePanel)
 	if d.queueText != nil {
 		d.queueText.SetReadOnly(true)
-		_ = queueLayout.SetStretchFactor(d.queueText, 1)
+		_ = queueLayout.SetStretchFactor(d.queueText, 1000)
 	}
 	queuePanel.SetVisible(false)
 
@@ -333,6 +333,8 @@ func (d *fileDialog) build(owner walk.Form, title string) error {
 		d.progress = pbar
 		pbar.SetRange(0, 100)
 		pbar.SetValue(0)
+		// 空闲时不显示进度条，避免底栏出现一条空白轨道。
+		pbar.SetVisible(false)
 		_ = pbar.SetMinMaxSize(walk.Size{Width: 220, Height: 18}, walk.Size{Width: 220, Height: 18})
 	}
 	retryBtn, _ := newFlatButtonSized(bottom, i18n.T("files.retry"), false, 84, 30, func() { d.retryFailed() })
@@ -1016,6 +1018,9 @@ func (d *fileDialog) kick() {
 	}
 	d.setBusy(true)
 	d.setProgress(0)
+	if d.progress != nil {
+		d.progress.SetVisible(true)
+	}
 	d.throttleVideo(true)
 	go d.runQueue()
 }
@@ -1136,6 +1141,9 @@ func (d *fileDialog) finishQueue() {
 			return
 		}
 		if failed > 0 {
+			if d.progress != nil {
+				d.progress.SetVisible(false)
+			}
 			if d.retryBtn != nil {
 				d.retryBtn.SetVisible(true)
 			}
@@ -1147,6 +1155,9 @@ func (d *fileDialog) finishQueue() {
 			d.retryBtn.SetVisible(false)
 		}
 		d.setProgress(0)
+		if d.progress != nil {
+			d.progress.SetVisible(false)
+		}
 		if total > 0 {
 			d.sv.app.notifyT(notifySuccess, "toast.title.transfer", "files.queueDone", "n", strconv.Itoa(done))
 		}
