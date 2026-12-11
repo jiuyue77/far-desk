@@ -51,7 +51,7 @@ func (a *App) openToolbox() {
 		a.setStatus(i18n.T("status.noPermission"))
 		return
 	}
-	if !proto.SupportTools(s.detailsSnapshot().Agent) {
+	if !s.detailsSnapshot().Supports(proto.CapsTools, proto.SupportTools) {
 		a.setStatus(i18n.T("toolbox.unsupported"))
 		return
 	}

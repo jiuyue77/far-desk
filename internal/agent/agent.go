@@ -362,6 +362,7 @@ func run() {
 		Transport:  tpMode,
 		Resident:   *resident,
 		DeviceCode: code,
+		Caps:       proto.AgentCaps(),
 	}
 	// 点对点直连（P2P 组网模型）：auto 依次尝试 QUIC → UDP → TCP。
 	order := []string{tpMode}

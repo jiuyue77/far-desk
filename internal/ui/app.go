@@ -9,6 +9,7 @@ package ui
 
 import (
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -1874,9 +1875,16 @@ func (a *App) acceptConn(c proto.FrameConn) {
 	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
 	hello, err := proto.ReadHello(c)
 	if err != nil {
+		// TCP 传输强制 TLS 1.3：旧版受控端按明文发送 HELLO，会停在 TLS 握手阶段。
+		var rhe tls.RecordHeaderError
+		if errors.As(err, &rhe) {
+			log.Printf("来源 %s 的受控端未启用加密传输（版本过旧），请更新受控端后重试", ip)
+		}
 		_ = c.Close()
 		return
 	}
+	// 能力位图取交集：旧受控端未上报（0），后续门控回退版本判断。
+	hello.Caps &= session.ViewerCaps()
 	sv := a.matchSession(c, hello.Hostname)
 	if sv == nil {
 		log.Printf("收到未知来源的 agent 连接（%s / %s），已拒绝", c.RemoteAddr(), hello.Hostname)
@@ -1893,13 +1901,14 @@ func (a *App) acceptConn(c proto.FrameConn) {
 		Perm:     sv.permSnapshot(),
 		PermSet:  true,
 		RateKBps: a.settings.RateKBps,
+		Caps:     hello.Caps,
 	}
 	if err := proto.ServerHandshake(c, password, cfg); err != nil {
 		a.auth.fail(ip)
 		detail := err.Error()
-		// 0.9.2 之前的 agent 没有 resident 标记，常驻模式只会用固定密码回连，
+		// 旧 agent 没有 resident 标记与能力位，常驻模式只会用固定密码回连，
 		// 这里给出明确升级提示，避免用户误判为密码错误。
-		if !hello.Resident && !proto.SupportResident(hello.Agent) {
+		if !hello.Resident && !hello.Caps.Supports(proto.CapsResident, hello.Agent, proto.SupportResident) {
 			detail += "（agent 版本 " + hello.Agent + " 过旧，常驻模式需 0.9.2+）"
 			a.notifyAgentTooOld(sv, hello.Agent)
 		}
@@ -2415,7 +2424,7 @@ func (a *App) togglePrivacy() {
 		a.setStatus(i18n.T("status.noPermission"))
 		return
 	}
-	if !proto.SupportPrivacy(s.detailsSnapshot().Agent) {
+	if !s.detailsSnapshot().Supports(proto.CapsPrivacy, proto.SupportPrivacy) {
 		a.setStatus(i18n.T("status.privacyUnsupported"))
 		return
 	}
@@ -2430,14 +2439,14 @@ func (a *App) togglePrivacy() {
 func (a *App) showSessionMoreMenu() {
 	s := a.activeSession()
 	active := s != nil && s.viewer.IsActive()
-	agentVer := ""
 	permControl := false
+	var details session.Details
 	if s != nil {
-		agentVer = s.detailsSnapshot().Agent
+		details = s.detailsSnapshot()
 		permControl = s.hasPerm(proto.PermControl)
 	}
-	toolboxEnabled := active && permControl && proto.SupportTools(agentVer)
-	privacyEnabled := active && permControl && proto.SupportPrivacy(agentVer)
+	toolboxEnabled := active && permControl && details.Supports(proto.CapsTools, proto.SupportTools)
+	privacyEnabled := active && permControl && details.Supports(proto.CapsPrivacy, proto.SupportPrivacy)
 	privacyText := i18n.T("session.privacy.off")
 	if s != nil && s.privacyOn.Load() {
 		privacyText = i18n.T("session.privacy.on")
@@ -2527,7 +2536,7 @@ func (a *App) refreshDisplaySelect(s *sessionView) {
 	if a.displaySel == nil {
 		return
 	}
-	if s == nil || !proto.SupportMultiDisplay(s.detailsSnapshot().Agent) {
+	if s == nil || !s.detailsSnapshot().Supports(proto.CapsMultiDisplay, proto.SupportMultiDisplay) {
 		a.displaySel.SetVisible(false)
 		a.displaySel.SetActive(false)
 		a.layoutSessionVideo()

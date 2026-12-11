@@ -23,9 +23,11 @@ import (
 type Details struct {
 	Hostname string
 	// DeviceCode 受控端上报的设备码，用于核对目标机；旧版 agent 为空
-	DeviceCode  string
-	OS          string
-	Agent       string
+	DeviceCode string
+	OS         string
+	Agent      string
+	// Caps 双方能力交集；0 表示旧受控端未上报能力位图，门控回退版本判断。
+	Caps        proto.Caps
 	Protocol    string // 实际传输方式：tcp / udp / quic
 	Mode        string // 受控端选择的模式：tcp / udp / quic / auto
 	RemoteAddr  string
@@ -51,6 +53,11 @@ type Details struct {
 	Duration time.Duration
 	Bytes    int64
 	Started  time.Time
+}
+
+// Supports 判断本次会话是否具备 bit；旧受控端未上报能力位图时回退版本门控。
+func (d Details) Supports(bit proto.Caps, fallback func(string) bool) bool {
+	return d.Caps.Supports(bit, d.Agent, fallback)
 }
 
 // Viewer 主控端会话
@@ -106,6 +113,8 @@ type Viewer struct {
 
 	// agentVer 受控端版本，用于能力判断（SetRemoteEncoder）。
 	agentVer string
+	// caps 双方能力交集；0 表示旧受控端未上报，能力门控回退版本判断。
+	caps proto.Caps
 	// decMask 本机解码能力：bit0=H.264，bit1=H.265。
 	decMask uint8
 	// dec 当前 H.264/H.265 码流的解码器；JPEG 路径为 nil。
@@ -172,6 +181,7 @@ func (v *Viewer) Handle(c proto.FrameConn, hello *proto.Hello) error {
 		DeviceCode: hello.DeviceCode,
 		OS:         hello.OS,
 		Agent:      hello.Agent,
+		Caps:       hello.Caps,
 		Protocol:   c.Method(),
 		Mode:       hello.Transport,
 		RemoteAddr: c.RemoteAddr().String(),
@@ -179,6 +189,7 @@ func (v *Viewer) Handle(c proto.FrameConn, hello *proto.Hello) error {
 	}
 	st := &connStats{started: started, last: started}
 	v.agentVer = hello.Agent
+	v.caps = hello.Caps
 	v.decMask = localDecoderMask()
 
 	v.drainInbox()
@@ -616,7 +627,7 @@ func (v *Viewer) SetRemoteRate(kbps int) {
 // SetRemoteEncoder 请求受控端使用自动编码（硬件 H.264/H.265 优先）或强制 JPEG。
 // 旧受控端不支持该指令，直接忽略。
 func (v *Viewer) SetRemoteEncoder(mode string) {
-	if !v.active.Load() || !proto.SupportHardwareCodec(v.agentVer) {
+	if !v.active.Load() || !v.caps.Supports(proto.CapsHardwareCodec, v.agentVer, proto.SupportHardwareCodec) {
 		return
 	}
 	m := uint8(1)
@@ -626,18 +637,42 @@ func (v *Viewer) SetRemoteEncoder(mode string) {
 	v.sendCtrl(proto.CtrlSetEncoder, []byte{m, v.decMask})
 }
 
+// ViewerCaps 主控端能力集：协议基础能力 + 本机解码器支持的编码。
+func ViewerCaps() proto.Caps {
+	caps := proto.ViewerCaps()
+	mask := localDecoderMask()
+	if mask&1 != 0 {
+		caps |= proto.CapsH264
+	}
+	if mask&2 != 0 {
+		caps |= proto.CapsH265
+	}
+	if mask != 0 {
+		// 没有可用解码器时不声明码流能力，受控端继续走 JPEG。
+		caps |= proto.CapsHardwareCodec
+	}
+	return caps
+}
+
+// 解码器探测结果在进程内不变，缓存避免每次握手重复枚举 MFT。
+var (
+	decMaskOnce sync.Once
+	decMaskVal  uint8
+)
+
 // localDecoderMask 探测本机可用的解码器，供受控端选择码流格式。
 func localDecoderMask() uint8 {
-	var mask uint8
-	for _, c := range mf.ProbeDecoders() {
-		switch c {
-		case "h264":
-			mask |= 1
-		case "hevc":
-			mask |= 2
+	decMaskOnce.Do(func() {
+		for _, c := range mf.ProbeDecoders() {
+			switch c {
+			case "h264":
+				decMaskVal |= 1
+			case "hevc":
+				decMaskVal |= 2
+			}
 		}
-	}
-	return mask
+	})
+	return decMaskVal
 }
 
 // applyStreamConfig 受控端切换码流格式：重建解码器并等待关键帧。

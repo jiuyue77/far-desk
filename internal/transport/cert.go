@@ -15,7 +15,7 @@ import (
 // NextProto QUIC TLS ALPN 标识
 const NextProto = "fardesk"
 
-// generateTLSConfig 生成自签证书（QUIC 内建 TLS1.3 加密，身份认证由应用层密码挑战完成）
+// generateTLSConfig 生成服务端 TLS 配置与自签证书（QUIC 与 TCP 共用；身份认证由应用层密码挑战完成）
 func generateTLSConfig() (*tls.Config, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -46,4 +46,13 @@ func generateTLSConfig() (*tls.Config, error) {
 		NextProtos: []string{NextProto},
 		MinVersion: tls.VersionTLS13,
 	}, nil
+}
+
+// clientTLSConfig 客户端 TLS 配置：自签证书跳过校验，对端身份由应用层密码挑战保证。
+func clientTLSConfig() *tls.Config {
+	return &tls.Config{
+		InsecureSkipVerify: true, // 自签证书且不引入 CA 分发，身份靠 HMAC 挑战
+		NextProtos:         []string{NextProto},
+		MinVersion:         tls.VersionTLS13,
+	}
 }

@@ -11,12 +11,14 @@ import (
 	"testing"
 	"time"
 	"unicode/utf16"
+
+	"fardesk/internal/transport"
 )
 
 // TestDirectHandshake 验证无人值守直连协议：配对密码鉴权、会话参数下发、
 // 会话 agent 拉起参数与结果回传，两端（主控端 DirectConnect / 受控端监听）可互通。
 func TestDirectHandshake(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := transport.ListenTCP("127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("监听失败: %v", err)
 	}
@@ -29,7 +31,7 @@ func TestDirectHandshake(t *testing.T) {
 		return 3, nil
 	}
 	go func() {
-		c, err := ln.Accept()
+		c, err := ln.AcceptRaw()
 		if err != nil {
 			return
 		}
@@ -87,7 +89,7 @@ func TestTaskXML(t *testing.T) {
 }
 
 func TestDirectWrongKey(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := transport.ListenTCP("127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("监听失败: %v", err)
 	}
@@ -96,7 +98,7 @@ func TestDirectWrongKey(t *testing.T) {
 
 	spawned := make(chan struct{}, 1)
 	go func() {
-		c, err := ln.Accept()
+		c, err := ln.AcceptRaw()
 		if err != nil {
 			return
 		}

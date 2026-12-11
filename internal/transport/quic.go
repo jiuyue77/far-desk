@@ -2,7 +2,6 @@ package transport
 
 import (
 	"context"
-	"crypto/tls"
 	"net"
 	"sync"
 	"time"
@@ -117,11 +116,7 @@ func DialQUIC(addr string, timeout time.Duration) (proto.FrameConn, error) {
 	_ = udpConn.SetReadBuffer(4 << 20)
 	_ = udpConn.SetWriteBuffer(4 << 20)
 
-	tlsCfg := &tls.Config{
-		InsecureSkipVerify: true, // 自签证书，身份由应用层 HMAC 挑战保证
-		NextProtos:         []string{NextProto},
-		MinVersion:         tls.VersionTLS13,
-	}
+	tlsCfg := clientTLSConfig()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	conn, err := quic.Dial(ctx, udpConn, raddr, tlsCfg, quicConfig())

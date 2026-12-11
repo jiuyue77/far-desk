@@ -820,7 +820,7 @@ func (s *sessionView) syncControls() {
 	s.connMu.Lock()
 	displayIndex := s.dev.DisplayIndex
 	s.connMu.Unlock()
-	if proto.SupportMultiDisplay(s.detailsSnapshot().Agent) {
+	if s.detailsSnapshot().Supports(proto.CapsMultiDisplay, proto.SupportMultiDisplay) {
 		s.viewer.SetRemoteDisplay(displayIndex)
 	}
 }
@@ -1068,7 +1068,7 @@ func (s *sessionView) updateAudio(active bool, on bool) {
 
 // fileClipboardSupported 目标机 agent 是否支持文件剪贴板与拖拽上传。
 func (s *sessionView) fileClipboardSupported() bool {
-	return proto.SupportFileClipboard(s.detailsSnapshot().Agent)
+	return s.detailsSnapshot().Supports(proto.CapsClipboardFiles, proto.SupportFileClipboard)
 }
 
 // pushClipboardFiles 把本机复制的文件传到目标机剪贴板暂存目录。

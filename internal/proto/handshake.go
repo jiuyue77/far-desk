@@ -83,6 +83,8 @@ type Hello struct {
 	// Role 标识本次连接的角色：agent（受控端回连）或 viewer（主控端直连）。
 	// 旧版本不携带，按 agent 处理。
 	Role string `json:"role,omitempty"`
+	// Caps 受控端能力位图；旧版本不携带（0），主控端回退版本门控。
+	Caps Caps `json:"caps,omitempty"`
 }
 
 // SessionInfo 握手成功后下发的会话参数
@@ -100,6 +102,8 @@ type SessionInfo struct {
 	Agent       string `json:"agent,omitempty"`
 	DeviceCode  string `json:"deviceCode,omitempty"`
 	ControlPort int    `json:"controlPort,omitempty"`
+	// Caps 双方能力交集；0 表示旧受控端未上报能力位图。
+	Caps Caps `json:"caps,omitempty"`
 }
 
 // DirectOffer 主控端直连无人值守受控端时提交的会话参数。

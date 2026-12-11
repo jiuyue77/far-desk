@@ -468,7 +468,8 @@ func serveUnattended(passOverride string) {
 	if port <= 0 || port > 65535 {
 		port = proto.DefaultControlPort
 	}
-	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+	// 与控制连接同一条安全基线：无人值守直连也走 TLS 1.3，无明文回退。
+	ln, err := transport.ListenTCP(fmt.Sprintf(":%d", port))
 	if err != nil {
 		log.Printf("无人值守监听端口 %d 失败: %v", port, err)
 		return
@@ -496,7 +497,7 @@ func serveUnattended(passOverride string) {
 	}()
 
 	for {
-		c, err := ln.Accept()
+		c, err := ln.AcceptRaw()
 		if err != nil {
 			return
 		}
@@ -531,6 +532,8 @@ func handleUnattendedConnWith(c net.Conn, key string, port int, spawn func([]str
 		Agent:       agentVersion,
 		DeviceCode:  deviceCode(),
 		ControlPort: port,
+		// 能力位图取交集：主控端未上报（旧版本）时为 0，对方回退版本门控。
+		Caps: hello.Caps & proto.AgentCaps(),
 	}
 	if err := proto.ServerHandshake(conn, key, info); err != nil {
 		log.Printf("直连认证失败（%s）: %v", remote, err)
@@ -590,6 +593,7 @@ func DirectConnect(ip string, port int, key, viewerAddr, sessPass, mode string, 
 		Hostname: hostname,
 		Agent:    agentVersion,
 		Role:     "viewer",
+		Caps:     proto.ViewerCaps(),
 	}
 	if _, err := proto.ClientHandshake(conn, hello, key); err != nil {
 		return err
