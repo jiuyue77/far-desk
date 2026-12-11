@@ -76,7 +76,7 @@ type App struct {
 	tree        *deviceTree
 	treeView    *walk.TreeView
 	status      *statusText
-	info        *walk.LinkLabel
+	info        *walk.Label
 	quality     *walk.Label
 	settingsBtn *flatButton
 	localBtn    *flatButton
@@ -116,8 +116,8 @@ type App struct {
 	stage                *walk.Composite
 	sessBar              *walk.Composite
 	sessFoot             *walk.Composite
-	sessGrip             *walk.Label
-	sessInfo             *walk.LinkLabel
+	sessGrip             *barGrip
+	sessInfo             *walk.Label
 	sessQuality          *walk.Label
 	btnQualityDown       *flatButton
 	btnQualityUp         *flatButton
@@ -449,15 +449,16 @@ func (a *App) buildWindow() error {
 	if a.status, err = newStatusText(footer); err != nil {
 		return err
 	}
-	if a.info, err = walk.NewLinkLabel(footer); err != nil {
+	if a.info, err = walk.NewLabel(footer); err != nil {
 		return err
 	}
+	a.info.SetName("link")
 	if a.quality, err = walk.NewLabel(footer); err != nil {
 		return err
 	}
-	// 中间段只展示关键指标，且整段做成链接：点击后弹出完整连接详情。
+	// 中间段只展示关键指标，点击后弹出完整连接详情。
 	_ = a.info.SetToolTipText(i18n.T("status.infoTooltip"))
-	a.info.LinkActivated().Attach(func(*walk.LinkLabelLink) {
+	makeLabelClickable(a.info, func() {
 		if s := a.activeSession(); s != nil && !s.detailsSnapshot().Started.IsZero() {
 			a.openDetails()
 		}
@@ -553,16 +554,13 @@ func (a *App) buildSessionWindow() error {
 	a.sessBar = sessBar
 	// 尺寸与位置由 layoutSessionVideo 按 DPI 和按钮内容计算。
 	_ = sessBar.SetBoundsPixels(walk.Rectangle{X: 8, Y: 8, Width: 528, Height: 40})
+	// 命名后主题切换会延续悬浮条的固定深色，不会被画面区底色覆盖。
+	sessBar.SetName("bar")
 	sessBar.SetBackground(themeBrush(activePalette.BarBg))
 
-	grip, gerr := walk.NewLabel(sessBar)
+	grip, gerr := newBarGrip(sessBar)
 	if gerr == nil {
-		grip.SetText("≡")
-		grip.SetTextAlignment(walk.AlignCenter)
 		grip.SetToolTipText(i18n.T("session.toolbar.drag"))
-		_ = grip.SetMinMaxSize(walk.Size{Width: 20}, walk.Size{Width: 20})
-		grip.SetBackground(themeBrush(activePalette.BarBg))
-		grip.SetTextColor(activePalette.BarText)
 		a.sessGrip = grip
 		a.attachBarDrag(grip)
 	}
@@ -663,16 +661,17 @@ func (a *App) buildSessionWindow() error {
 	footHBox.SetMargins(walk.Margins{HNear: 12, VNear: 5, HFar: 12, VFar: 5})
 	footHBox.SetSpacing(12)
 	foot.SetLayout(footHBox)
-	if a.sessInfo, err = walk.NewLinkLabel(foot); err != nil {
+	if a.sessInfo, err = walk.NewLabel(foot); err != nil {
 		return err
 	}
+	a.sessInfo.SetName("link")
 	if a.sessQuality, err = walk.NewLabel(foot); err != nil {
 		return err
 	}
 	if err := a.sessQuality.SetTextAlignment(walk.AlignFar); err != nil {
 		return err
 	}
-	a.sessInfo.LinkActivated().Attach(func(*walk.LinkLabelLink) {
+	makeLabelClickable(a.sessInfo, func() {
 		if s := a.activeSession(); s != nil && !s.detailsSnapshot().Started.IsZero() {
 			a.openDetails()
 		}
@@ -716,6 +715,9 @@ func (a *App) buildSessionWindow() error {
 		*canceled = true
 		a.disconnectAll()
 	})
+	// 会话窗口不经过设置页，创建后立即套用当前主题：
+	// 否则深色模式下信息栏等原生控件仍是系统浅色。
+	themeAll(sw, activePalette)
 	return nil
 }
 

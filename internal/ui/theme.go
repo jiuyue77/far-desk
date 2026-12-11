@@ -372,7 +372,7 @@ func (a *App) applyTheme(mode string) {
 	}
 	if a.sessGrip != nil {
 		a.sessGrip.SetBackground(themeBrush(p.BarBg))
-		a.sessGrip.SetTextColor(p.BarText)
+		a.sessGrip.Invalidate()
 	}
 	for _, s := range a.sessions {
 		if s.remote != nil {
@@ -415,6 +415,9 @@ func effectiveBg(w walk.Window, p themePalette) walk.Color {
 		case "field":
 			// 输入框外框 Composite 填充边框色，内嵌 LineEdit 四周留出 1px 描边。
 			return p.Border
+		case "bar":
+			// 悬浮工具条覆盖在远程画面上，始终保持深色。
+			return p.BarBg
 		}
 		if parent := c.Parent(); parent != nil {
 			return effectiveBg(parent, p)
@@ -503,6 +506,8 @@ func themeWidget(w walk.Window, p themePalette) {
 		c.SetBackground(walk.NullBrush())
 		switch c.Name() {
 		case "section":
+			c.SetTextColor(p.Accent)
+		case "link":
 			c.SetTextColor(p.Accent)
 		case "dim":
 			c.SetTextColor(p.Dim)
@@ -797,6 +802,97 @@ func (b *brandWidget) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 	titleH := h * 9 / 16
 	view.DrawTextLeftWeight(hdc, tx, -1, w-tx, titleH+1, fontHeading*dpi/96, "FarDesk", uint32(p.Text), 600)
 	view.DrawTextLeft(hdc, tx, titleH-2*dpi/96, w-tx, h-titleH+2*dpi/96, fontCaption*dpi/96, i18n.T("app.subtitle"), uint32(p.Dim))
+	return nil
+}
+
+// 信息栏可点击指标：静态控件本身不发送鼠标事件，子类化窗口过程补上
+// 左键点击与手型光标。原生 SysLink 在深色主题下仍是系统配色，因此不用它。
+var (
+	linkMu     sync.Mutex
+	linkCalls  = map[win.HWND]func(){}
+	linkPrev   = map[win.HWND]uintptr{}
+	linkProc   = syscall.NewCallback(linkWndProc)
+	handCursor = win.LoadCursor(0, win.MAKEINTRESOURCE(win.IDC_HAND))
+)
+
+// makeLabelClickable 让标签可点击，用于底部信息栏的会话指标。
+func makeLabelClickable(label *walk.Label, fn func()) {
+	if label == nil || fn == nil {
+		return
+	}
+	h := win.HWND(label.Handle())
+	style := win.GetWindowLong(h, win.GWL_STYLE)
+	win.SetWindowLong(h, win.GWL_STYLE, style|win.SS_NOTIFY)
+	linkMu.Lock()
+	linkCalls[h] = fn
+	_, installed := linkPrev[h]
+	linkMu.Unlock()
+	if installed {
+		return
+	}
+	prev := win.SetWindowLongPtr(h, win.GWLP_WNDPROC, linkProc)
+	linkMu.Lock()
+	linkPrev[h] = prev
+	linkMu.Unlock()
+}
+
+func linkWndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
+	linkMu.Lock()
+	prev := linkPrev[hwnd]
+	fn := linkCalls[hwnd]
+	linkMu.Unlock()
+	switch msg {
+	case win.WM_LBUTTONUP:
+		if fn != nil {
+			fn()
+		}
+	case win.WM_SETCURSOR:
+		win.SetCursor(handCursor)
+		return 1
+	}
+	if prev == 0 {
+		return win.DefWindowProc(hwnd, msg, wParam, lParam)
+	}
+	return win.CallWindowProc(prev, hwnd, msg, wParam, lParam)
+}
+
+// barGrip 悬浮工具条左侧的拖动手柄：自绘 2×3 圆点，
+// 不依赖字体里是否存在「≡」这类符号，避免出现方块占位。
+type barGrip struct {
+	*walk.CustomWidget
+}
+
+func newBarGrip(parent walk.Container) (*barGrip, error) {
+	g := &barGrip{}
+	cw, err := walk.NewCustomWidgetPixels(parent, 0, g.paint)
+	if err != nil {
+		return nil, err
+	}
+	g.CustomWidget = cw
+	cw.SetPaintMode(walk.PaintNoErase)
+	_ = cw.SetMinMaxSize(walk.Size{Width: 20, Height: 32}, walk.Size{Width: 20, Height: 32})
+	return g, nil
+}
+
+func (g *barGrip) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
+	p := activePalette
+	cb := g.ClientBoundsPixels()
+	w, h := int(cb.Width), int(cb.Height)
+	hdc := windows.Handle(canvas.HDC())
+	view.FillRect(hdc, 0, 0, w, h, uint32(p.BarBg))
+	dpi := canvas.DPI()
+	dot := 2 * dpi / 96
+	if dot < 2 {
+		dot = 2
+	}
+	gap := 3 * dpi / 96
+	cx := (w - (2*dot + gap)) / 2
+	cy := (h - (3*dot + 2*gap)) / 2
+	for col := 0; col < 2; col++ {
+		for row := 0; row < 3; row++ {
+			view.FillRect(hdc, cx+col*(dot+gap), cy+row*(dot+gap), dot, dot, uint32(p.Dim))
+		}
+	}
 	return nil
 }
 
