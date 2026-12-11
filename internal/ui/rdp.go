@@ -48,9 +48,43 @@ const (
 	rdpChoiceFix
 )
 
+// connectRDPDevice 连接 RDP 设备。已确认家庭版时不再探测或尝试修复，
+// 直接提示不支持 RDP 主机并给出改用自研方式的选项。
+func (a *App) connectRDPDevice(dev devmgr.Device) {
+	if devmgr.IsHomeEdition(dev.Edition) {
+		a.promptRDPUnsupported(dev)
+		return
+	}
+	sv := a.addSession(dev)
+	user := dev.AdminUser
+	pass, _ := a.devices.Credential(dev)
+	sv.startRDP(user, pass)
+}
+
+// promptRDPUnsupported 提示家庭版不支持 RDP 主机；用户选择后把设备切回
+// 自研方式并立即连接（家庭版之间也能用配对码互控）。
+func (a *App) promptRDPUnsupported(dev devmgr.Device) {
+	if !showRDPUnsupportedDialog(a.mw, dev) {
+		return
+	}
+	dev.ConnMode = devmgr.ModeDirect
+	if err := a.devices.UpdateDevice(dev, "", false); err != nil {
+		log.Printf("切换设备为自研方式失败: %v", err)
+	}
+	a.refreshTree()
+	a.connectDevice(dev)
+}
+
 // startRDP 以外部 mstsc 方式连接目标机。
 // 先探测 3389；未开放时提供「自动修复并连接」（经自研会话下发修复清单）或直接打开。
 func (s *sessionView) startRDP(user, pass string) {
+	// 已知家庭版：没有远程桌面主机，直接结束标签，避免反复探测/修复。
+	if devmgr.IsHomeEdition(s.dev.Edition) {
+		walk.MsgBox(s.app.mw, i18n.T("rdp.homeTitle"), i18n.T("rdp.homeText"),
+			walk.MsgBoxIconWarning|walk.MsgBoxOK)
+		s.app.removeSession(s)
+		return
+	}
 	s.connMu.Lock()
 	s.user, s.pass = user, pass
 	s.connMu.Unlock()
@@ -60,6 +94,7 @@ func (s *sessionView) startRDP(user, pass string) {
 	s.setPlaceholder(i18n.T("rdp.probing", "ip", s.dev.IP))
 	go func() {
 		if rdpPortOpen(s.dev.IP) {
+			app.saveCheckReport(s.dev, i18n.T("rdp.checkOpen", "ip", s.dev.IP), "")
 			app.ui(func() {
 				if app.hasSession(s) {
 					s.launchRDP()
@@ -67,6 +102,8 @@ func (s *sessionView) startRDP(user, pass string) {
 			})
 			return
 		}
+		app.saveCheckReport(s.dev, i18n.T("rdp.checkClosed", "ip", s.dev.IP),
+			i18n.T("rdp.checkClosedAdvice"))
 		var choice int
 		app.mw.Synchronize(func() { choice = showRDPUnavailableDialog(app.mw, s.dev) })
 		app.ui(func() {
@@ -76,7 +113,13 @@ func (s *sessionView) startRDP(user, pass string) {
 			}
 			switch choice {
 			case rdpChoiceFix:
-				s.setRDPFix(true)
+				// 先展示具体改动清单，由用户勾选后再建立自研会话下发修复。
+				mask := showRDPFixDialog(app.mw, s.dev)
+				if mask == 0 {
+					app.removeSession(s)
+					return
+				}
+				s.setRDPFix(mask)
 				s.startConnect(user, pass)
 			case rdpChoiceOpen:
 				s.launchRDP()
@@ -87,11 +130,13 @@ func (s *sessionView) startRDP(user, pass string) {
 	}()
 }
 
-// setRDPFix 标记本次连接用于自动修正 RDP 配置，修复成功后自动打开远程桌面。
-func (s *sessionView) setRDPFix(on bool) {
+// setRDPFix 标记本次连接用于修正 RDP 配置，mask 为勾选的修复项；
+// 修复成功后自动打开远程桌面。
+func (s *sessionView) setRDPFix(mask uint8) {
 	s.connMu.Lock()
-	s.rdpFixPending = on
-	s.rdpAutoOpen = on
+	s.rdpFixPending = mask != 0
+	s.rdpFixMask = mask
+	s.rdpAutoOpen = mask != 0
 	s.connMu.Unlock()
 }
 
@@ -208,6 +253,7 @@ func (s *sessionView) stopRDP() {
 func (s *sessionView) maybeRequestRDPPrep(agentVer string) {
 	s.connMu.Lock()
 	pending := s.rdpFixPending
+	mask := s.rdpFixMask
 	s.rdpFixPending = false
 	s.connMu.Unlock()
 	if !pending {
@@ -220,7 +266,7 @@ func (s *sessionView) maybeRequestRDPPrep(agentVer string) {
 		})
 		return
 	}
-	s.viewer.RequestRDPPrep()
+	s.viewer.RequestRDPPrep(mask)
 	s.app.ui(func() { s.app.setStatus(i18n.T("rdp.fixing")) })
 }
 
@@ -243,6 +289,22 @@ func (s *sessionView) onRDPPrep(r proto.RDPPrepResult) {
 	}
 	log.Printf("远程桌面配置修正：%s 成功=%d 失败=%d 端口=%v", r.Edition, len(r.Applied), len(r.Errors), r.PortOpen)
 
+	// 把本次自检/修复结果与建议写回设备配置，供下次连接参考。
+	portText := i18n.T("rdp.reportPortClosed")
+	if r.PortOpen {
+		portText = i18n.T("rdp.reportPortOpen")
+	}
+	summary := i18n.T("rdp.reportSummary", "edition", r.Edition,
+		"ok", fmt.Sprint(len(r.Applied)), "fail", fmt.Sprint(len(r.Errors)), "port", portText)
+	advice := ""
+	switch {
+	case r.Home:
+		advice = i18n.T("rdp.homeText")
+	case !r.OK:
+		advice = strings.Join(r.Errors, "；")
+	}
+	app.saveCheckReport(dev, summary, advice)
+
 	app.ui(func() {
 		var owner walk.Form = app.mw
 		if app.sessWin != nil {
@@ -254,8 +316,11 @@ func (s *sessionView) onRDPPrep(r proto.RDPPrepResult) {
 				walk.MsgBoxIconWarning|walk.MsgBoxOK)
 			return
 		case r.OK:
-			walk.MsgBox(owner, i18n.T("rdp.fixDoneTitle"),
-				i18n.T("rdp.fixDoneText", "edition", r.Edition, "items", strings.Join(r.Applied, "；")),
+			text := i18n.T("rdp.fixDoneText", "edition", r.Edition, "items", strings.Join(r.Applied, "；"))
+			if len(r.Skipped) > 0 {
+				text += "\n\n" + i18n.T("rdp.fixSkipped", "items", strings.Join(r.Skipped, "；"))
+			}
+			walk.MsgBox(owner, i18n.T("rdp.fixDoneTitle"), text,
 				walk.MsgBoxIconInformation|walk.MsgBoxOK)
 		default:
 			walk.MsgBox(owner, i18n.T("rdp.fixFailTitle"),
@@ -337,6 +402,114 @@ func runQuiet(name string, args ...string) {
 	_ = cmd.Run()
 }
 
+// showRDPUnsupportedDialog 家庭版不支持 RDP 主机时的提示。
+// 返回 true 表示用户选择改用 FarDesk 自研方式连接。
+func showRDPUnsupportedDialog(owner walk.Form, dev devmgr.Device) bool {
+	useDirect := false
+	dlg, _ := newDialogScaffold(owner, i18n.T("rdp.homeTitle"), 580, 300)
+	if dlg == nil {
+		return false
+	}
+	tip, _ := walk.NewLabel(dlg)
+	tip.SetText(i18n.T("rdp.homeUnsupported", "ip", dev.IP))
+
+	card := sectionCard(dlg, "")
+	if lbl, err := walk.NewLabel(card); err == nil {
+		lbl.SetName("dim")
+		lbl.SetText(i18n.T("rdp.homeOptions"))
+	}
+
+	row, _ := walk.NewComposite(dlg)
+	hb := walk.NewHBoxLayout()
+	hb.SetMargins(walk.Margins{})
+	hb.SetSpacing(10)
+	row.SetLayout(hb)
+	_ = row.SetMinMaxSize(walk.Size{}, walk.Size{Height: 36})
+	_, _ = walk.NewHSpacer(row)
+	_, _ = newFlatButtonSized(row, i18n.T("common.cancel"), false, 96, 36, func() { dlg.Cancel() })
+	_, _ = newFlatButtonSized(row, i18n.T("rdp.switchToDirect"), true, 150, 36, func() {
+		useDirect = true
+		dlg.Accept()
+	})
+	bindDialogKeys(dlg, nil, func() { dlg.Cancel() })
+
+	themeAll(dlg, activePalette)
+	dlg.Run()
+	return useDirect
+}
+
+// saveCheckReport 把最近一次连接前自检的结论与建议写入设备配置。
+func (a *App) saveCheckReport(dev devmgr.Device, summary, advice string) {
+	if dev.ID == "" {
+		return
+	}
+	if err := a.devices.SetCheckReport(dev.ID, time.Now().Format(time.RFC3339), summary, advice); err != nil {
+		log.Printf("保存自检结果失败: %v", err)
+	}
+}
+
+// showRDPFixDialog 展示具体改动清单并让用户勾选要执行的修复项。
+// 返回 0 表示取消；否则返回 proto.RDPFix* 位掩码。
+func showRDPFixDialog(owner walk.Form, dev devmgr.Device) uint8 {
+	var mask uint8
+	dlg, _ := newDialogScaffold(owner, i18n.T("rdp.fixConfirmTitle"), 640, 520)
+	if dlg == nil {
+		return 0
+	}
+	intro, _ := walk.NewLabel(dlg)
+	intro.SetText(i18n.T("rdp.fixConfirmIntro", "ip", dev.IP))
+
+	card := sectionCard(dlg, i18n.T("rdp.fixConfirmChanges"))
+	type item struct {
+		bit  uint8
+		text string
+	}
+	items := []item{
+		{proto.RDPFixRemoteDesktop, i18n.T("rdp.fixItemRDP")},
+		{proto.RDPFixNLA, i18n.T("rdp.fixItemNLA")},
+		{proto.RDPFixFirewall, i18n.T("rdp.fixItemFirewall")},
+		{proto.RDPFixUsers, i18n.T("rdp.fixItemUsers")},
+		{proto.RDPFixService, i18n.T("rdp.fixItemService")},
+	}
+	boxes := make([]*flatCheck, len(items))
+	for i, it := range items {
+		boxes[i], _ = newFlatCheck(card, it.text, true, 560, nil)
+	}
+
+	note, _ := walk.NewLabel(dlg)
+	note.SetName("dim")
+	note.SetText(i18n.T("rdp.fixConfirmNote"))
+
+	row, _ := walk.NewComposite(dlg)
+	hb := walk.NewHBoxLayout()
+	hb.SetMargins(walk.Margins{})
+	hb.SetSpacing(10)
+	row.SetLayout(hb)
+	_ = row.SetMinMaxSize(walk.Size{}, walk.Size{Height: 36})
+	_, _ = walk.NewHSpacer(row)
+	_, _ = newFlatButtonSized(row, i18n.T("common.cancel"), false, 96, 36, func() { dlg.Cancel() })
+	_, _ = newFlatButtonSized(row, i18n.T("rdp.confirmConnect"), true, 120, 36, func() {
+		var sel uint8
+		for i, it := range items {
+			if boxes[i] != nil && boxes[i].Checked() {
+				sel |= it.bit
+			}
+		}
+		if sel == 0 {
+			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("rdp.fixNoneSelected"),
+				walk.MsgBoxIconWarning|walk.MsgBoxOK)
+			return
+		}
+		mask = sel
+		dlg.Accept()
+	})
+	bindDialogKeys(dlg, nil, func() { dlg.Cancel() })
+
+	themeAll(dlg, activePalette)
+	dlg.Run()
+	return mask
+}
+
 // showRDPUnavailableDialog 3389 未开放时的处理选择窗口。
 func showRDPUnavailableDialog(owner walk.Form, dev devmgr.Device) int {
 	choice := rdpChoiceCancel
@@ -345,7 +518,11 @@ func showRDPUnavailableDialog(owner walk.Form, dev devmgr.Device) int {
 		return rdpChoiceCancel
 	}
 	tip, _ := walk.NewLabel(dlg)
-	tip.SetText(i18n.T("rdp.unavailableText", "ip", dev.IP))
+	edition := strings.TrimSpace(dev.Edition)
+	if edition == "" {
+		edition = i18n.T("precheck.unknown")
+	}
+	tip.SetText(i18n.T("rdp.unavailableText", "ip", dev.IP, "edition", edition))
 
 	card := sectionCard(dlg, "")
 	if lbl, err := walk.NewLabel(card); err == nil {

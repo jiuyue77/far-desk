@@ -567,13 +567,14 @@ func (v *Viewer) RequestSysPrep() {
 	v.sendCtrl(proto.CtrlSysPrep, nil)
 }
 
-// RequestRDPPrep 请求受控端修正 Windows 远程桌面配置（开启 RDP、3389 防火墙、
-// NLA 与 Remote Desktop Users）。受控端完成后回 CtrlRDPPrepResult。
-func (v *Viewer) RequestRDPPrep() {
+// RequestRDPPrep 请求受控端按 mask 修正 Windows 远程桌面配置（开启 RDP、3389 防火墙、
+// NLA 与 Remote Desktop Users）。mask 为 0 表示全部。受控端完成后回 CtrlRDPPrepResult。
+func (v *Viewer) RequestRDPPrep(mask uint8) {
 	if !v.active.Load() {
 		return
 	}
-	v.sendCtrl(proto.CtrlRDPPrep, nil)
+	payload, _ := json.Marshal(proto.RDPPrepRequest{Fix: mask})
+	v.sendCtrl(proto.CtrlRDPPrep, payload)
 }
 
 // SetRemoteDisplay 请求受控端切换采集显示器（多显示器目标机）。

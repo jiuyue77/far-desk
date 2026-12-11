@@ -32,8 +32,11 @@ func TestImportRDP(t *testing.T) {
 
 	if st, err := m.importRDP("同机", "10.0.0.9", ""); err != nil {
 		t.Fatalf("导入 RDP 失败: %v", err)
-	} else if st.Devices != 0 || st.Skipped != 1 {
-		t.Fatalf("同 IP 设备应跳过: %+v", st)
+	} else if st.Devices != 1 || st.Skipped != 0 {
+		t.Fatalf("同 IP 设备应更新为 RDP 方式: %+v", st)
+	}
+	if m.lib.Devices[0].ConnMode != ModeRDP {
+		t.Fatalf("同 IP 设备未切换为 RDP 方式: %+v", m.lib.Devices[0])
 	}
 
 	st, err := m.importRDP("研发机", "10.0.0.10", "administrator")
@@ -46,6 +49,9 @@ func TestImportRDP(t *testing.T) {
 	last := m.lib.Devices[len(m.lib.Devices)-1]
 	if last.IP != "10.0.0.10" || last.Name != "研发机" || last.AdminUser != "administrator" {
 		t.Fatalf("设备字段未正确映射: %+v", last)
+	}
+	if last.ConnMode != ModeRDP {
+		t.Fatalf("RDP 导入的设备应默认为 RDP 方式: %+v", last)
 	}
 	if last.PasswordEnc != "" || last.EmptyPassword {
 		t.Fatalf("RDP 导入不应带密码: %+v", last)

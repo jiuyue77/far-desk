@@ -40,13 +40,26 @@ func (m *Manager) ImportRDP(path string) (PortableStats, error) {
 }
 
 // importRDP 把解析结果并入设备库，调用方需持写锁。
+// .rdp 代表一台远程桌面主机，导入的设备默认为 RDP 连接方式；
+// 已存在同 IP 设备时改为 RDP 方式并补全用户名，避免重复添加。
 func (m *Manager) importRDP(name, host, user string) (PortableStats, error) {
-	for _, d := range m.lib.Devices {
-		if strings.EqualFold(d.IP, host) {
-			return PortableStats{Skipped: 1}, nil
+	user = strings.TrimSpace(user)
+	for i := range m.lib.Devices {
+		if !strings.EqualFold(m.lib.Devices[i].IP, host) {
+			continue
 		}
+		changed := m.lib.Devices[i].ConnMode != ModeRDP
+		if user != "" && strings.TrimSpace(m.lib.Devices[i].AdminUser) == "" {
+			m.lib.Devices[i].AdminUser = user
+			changed = true
+		}
+		if changed {
+			m.lib.Devices[i].ConnMode = ModeRDP
+			return PortableStats{Devices: 1}, nil
+		}
+		return PortableStats{Skipped: 1}, nil
 	}
-	d := Device{IP: host, Name: name, AdminUser: strings.TrimSpace(user)}
+	d := Device{IP: host, Name: name, AdminUser: user, ConnMode: ModeRDP}
 	if !m.addDevice(d, m.deviceIndex()) {
 		return PortableStats{Skipped: 1}, nil
 	}

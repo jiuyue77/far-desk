@@ -2495,7 +2495,12 @@ func (a *App) fixRDP() {
 			walk.MsgBoxIconWarning|walk.MsgBoxOK)
 		return
 	}
-	s.viewer.RequestRDPPrep()
+	// 展示具体改动清单，用户勾选后才下发；不再无条件修改所有配置。
+	mask := showRDPFixDialog(a.mw, s.dev)
+	if mask == 0 {
+		return
+	}
+	s.viewer.RequestRDPPrep(mask)
 	a.setStatus(i18n.T("rdp.fixing"))
 }
 
@@ -2659,6 +2664,11 @@ func (a *App) connectDevice(target devmgr.Device) {
 	}
 	// 无人值守直连不依赖管理员凭据：只有回退推送时才需要，缺失时由 startConnect 里补问。
 	target.ConnectKey = devmgr.DecodeConnectKey(target)
+	// 连接前自检：直连可用则静默通过；需要注入临时受控端时先展示自检结论并确认。
+	if !a.farDeskPreflight(target) {
+		a.setStatus(i18n.T("connect.cancel"))
+		return
+	}
 	var user, pass string
 	if target.ConnectKey != "" {
 		user = target.AdminUser

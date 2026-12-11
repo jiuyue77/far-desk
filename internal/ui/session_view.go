@@ -74,6 +74,8 @@ type sessionView struct {
 	rdp *rdpState
 	// rdpFixPending 本次连接是为修正目标机 RDP 配置而建立，连上后自动下发修复清单
 	rdpFixPending bool
+	// rdpFixMask 用户在修复确认框中勾选的修复项（proto.RDPFix* 位掩码）
+	rdpFixMask uint8
 	// rdpAutoOpen 修复成功后自动打开 RDP 外部窗口（仅一次）
 	rdpAutoOpen bool
 

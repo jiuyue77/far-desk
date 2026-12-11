@@ -66,6 +66,10 @@ type Device struct {
 	ConnMode string `json:"connMode,omitempty"`
 	// Edition 目标机 Windows 版本标识（如 Core 家庭版 / Professional 专业版），由受控端上报
 	Edition string `json:"edition,omitempty"`
+	// LastCheckAt/Summary/Advice 最近一次连接前自检的时间、结论与修复建议
+	LastCheckAt      string `json:"lastCheckAt,omitempty"`
+	LastCheckSummary string `json:"lastCheckSummary,omitempty"`
+	LastCheckAdvice  string `json:"lastCheckAdvice,omitempty"`
 	// ConnectKey 运行时明文，不持久化
 	ConnectKey string `json:"-"`
 
@@ -428,6 +432,23 @@ func (m *Manager) SetEdition(id, edition string) error {
 			return nil
 		}
 		m.lib.Devices[i].Edition = edition
+		return m.save()
+	}
+	return fmt.Errorf("设备不存在")
+}
+
+// SetCheckReport 保存最近一次连接前自检的结论与修复建议。
+// at 为 RFC3339 时间字符串；summary/advice 为空时表示清空。
+func (m *Manager) SetCheckReport(id, at, summary, advice string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.lib.Devices {
+		if m.lib.Devices[i].ID != id {
+			continue
+		}
+		m.lib.Devices[i].LastCheckAt = at
+		m.lib.Devices[i].LastCheckSummary = summary
+		m.lib.Devices[i].LastCheckAdvice = advice
 		return m.save()
 	}
 	return fmt.Errorf("设备不存在")

@@ -31,9 +31,10 @@ import (
 )
 
 const (
-	remoteRootDefault = `C:\ProgramData\FarDesk`
-	taskName          = "FarDeskAgent"
-	svcName           = "FarDeskAgentSvc"
+	remoteRootDefault   = `C:\ProgramData\FarDesk`
+	taskName            = "FarDeskAgent"
+	svcName             = "FarDeskAgentSvc"
+	serviceCleanupDelay = 2 * time.Minute
 
 	resourcetypeDisk = 0x00000001
 )
@@ -84,7 +85,7 @@ func (o Options) stage(s string) {
 type Result struct {
 	RemoteDir  string
 	ViewerAddr string
-	Agents     []string
+	Agents     []string // Agent executables and session key files to clean up
 	// Notes 本次为打通链路在目标机自动修复的项目（用户无需手工处理）
 	Notes []string
 }
@@ -193,10 +194,15 @@ func Push(t Target, opt Options) (Result, error) {
 	log.Printf("推送 %s：已拷贝 %s（%v）", ip, name, time.Since(copyStart).Round(time.Millisecond))
 
 	viewerAddr := net.JoinHostPort(opt.LocalIP, fmt.Sprintf("%d", opt.Port))
+	keyName, err := newAgentKeyName()
+	if err != nil {
+		return Result{}, err
+	}
 	keyPath := remoteAbs + `\` + keyName
 	if err := os.WriteFile(filepath.Join(remoteDir, keyName), []byte(opt.Password), 0o644); err != nil {
 		return Result{}, fmt.Errorf("写入连接密码文件失败: %w", err)
 	}
+	copied = append(copied, keyName)
 	exePath := remoteAbs + `\` + name
 	mode := opt.Mode
 	if mode != "udp" && mode != "quic" && mode != "auto" {
@@ -214,6 +220,7 @@ func Push(t Target, opt Options) (Result, error) {
 	if err := runService(ip, exePath, args); err != nil {
 		log.Printf("推送 %s：服务启动失败（%v），改用计划任务", ip, err)
 		if terr := runTask(ip, t.User, t.Password, exePath, args); terr != nil {
+			_ = os.Remove(filepath.Join(remoteDir, keyName))
 			return Result{}, fmt.Errorf("%v；改用计划任务启动也失败: %v", err, terr)
 		}
 	}
@@ -291,9 +298,13 @@ func driveShare(abs string) (share, rel string, ok bool) {
 	return share, rel, true
 }
 
-const (
-	keyName = "agent.key"
-)
+func newAgentKeyName() (string, error) {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("生成会话密钥文件名失败: %w", err)
+	}
+	return "agent-" + hex.EncodeToString(b) + ".key", nil
+}
 
 // randSuffix 生成本次推送用的随机后缀。
 func randSuffix() string {
@@ -371,7 +382,6 @@ func Cleanup(t Target, dir string, files []string) {
 			time.Sleep(time.Second)
 		}
 	}
-	_ = os.Remove(base + `\` + keyName)
 }
 
 // LocalIPFor 通过 UDP 路由查询本机到目标的可达 IP（不实际发包）。
@@ -612,7 +622,7 @@ func runService(ip, exePath, args string) error {
 	// agent 不实现服务控制处理器，SCM 会报启动超时；进程已经被拉起，忽略该错误。
 	go func() { _, _ = sc(ip, "start", name) }()
 	go func() {
-		time.Sleep(25 * time.Second)
+		time.Sleep(serviceCleanupDelay)
 		_, _ = scQuick(ip, "stop", name)
 		_, _ = scQuick(ip, "delete", name)
 	}()

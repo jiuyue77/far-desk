@@ -19,9 +19,12 @@ import (
 	"fardesk/internal/proto"
 )
 
-// applyRDPPrep 修正本机远程桌面配置并返回结果。
-func applyRDPPrep() proto.RDPPrepResult {
+// applyRDPPrep 按主控端勾选的修复项修正本机远程桌面配置并返回结果。
+func applyRDPPrep(fix uint8) proto.RDPPrepResult {
 	var res proto.RDPPrepResult
+	if fix == 0 {
+		fix = proto.RDPFixAll
+	}
 	res.Edition = windowsEditionID()
 	res.Home = isHomeEdition(res.Edition)
 	if res.Home {
@@ -31,21 +34,26 @@ func applyRDPPrep() proto.RDPPrepResult {
 	}
 
 	type step struct {
+		bit   uint8
 		label string
 		name  string
 		args  []string
 	}
 	steps := []step{
-		{"开启远程桌面", "reg", []string{
+		{proto.RDPFixRemoteDesktop, "开启远程桌面（fDenyTSConnections=0）", "reg", []string{
 			"add", `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server`,
 			"/v", "fDenyTSConnections", "/t", "REG_DWORD", "/d", "0", "/f",
 		}},
-		{"启用网络级身份验证", "reg", []string{
+		{proto.RDPFixNLA, "启用网络级身份验证（UserAuthentication=1）", "reg", []string{
 			"add", `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp`,
 			"/v", "UserAuthentication", "/t", "REG_DWORD", "/d", "1", "/f",
 		}},
 	}
 	for _, s := range steps {
+		if fix&s.bit == 0 {
+			res.Skipped = append(res.Skipped, s.label)
+			continue
+		}
 		if out, err := runHidden(s.name, s.args...); err != nil {
 			res.Errors = append(res.Errors, s.label+"："+firstLine(out, err))
 		} else {
@@ -54,28 +62,34 @@ func applyRDPPrep() proto.RDPPrepResult {
 	}
 
 	// 防火墙：优先启用系统内置「远程桌面」规则组（系统语言不同，逐个尝试）。
-	fwOK := false
-	for _, group := range []string{"远程桌面", "Remote Desktop"} {
-		if _, err := runHidden("netsh", "advfirewall", "firewall", "set", "rule",
-			"group="+group, "new", "enable=Yes"); err == nil {
-			fwOK = true
-			break
-		}
-	}
-	// 组策略隐藏内置规则组时上面的命令会失败，这里再补一条端口规则兜底。
-	if _, err := runHidden("netsh", "advfirewall", "firewall", "add", "rule",
-		"name=FarDesk-RDP-3389", "dir=in", "action=allow", "protocol=TCP",
-		"localport=3389", "profile=any"); err == nil {
-		fwOK = true
-	}
-	if fwOK {
-		res.Applied = append(res.Applied, "防火墙放行远程桌面（3389）")
+	if fix&proto.RDPFixFirewall == 0 {
+		res.Skipped = append(res.Skipped, "防火墙放行远程桌面（3389）")
 	} else {
-		res.Errors = append(res.Errors, "防火墙放行远程桌面：未找到规则组且端口规则添加失败")
+		fwOK := false
+		for _, group := range []string{"远程桌面", "Remote Desktop"} {
+			if _, err := runHidden("netsh", "advfirewall", "firewall", "set", "rule",
+				"group="+group, "new", "enable=Yes"); err == nil {
+				fwOK = true
+				break
+			}
+		}
+		// 组策略隐藏内置规则组时上面的命令会失败，这里再补一条端口规则兜底。
+		if _, err := runHidden("netsh", "advfirewall", "firewall", "add", "rule",
+			"name=FarDesk-RDP-3389", "dir=in", "action=allow", "protocol=TCP",
+			"localport=3389", "profile=any"); err == nil {
+			fwOK = true
+		}
+		if fwOK {
+			res.Applied = append(res.Applied, "防火墙放行远程桌面（3389）")
+		} else {
+			res.Errors = append(res.Errors, "防火墙放行远程桌面：未找到规则组且端口规则添加失败")
+		}
 	}
 
 	// 把当前交互用户加入 Remote Desktop Users，避免非管理员账号无法登录。
-	if user := strings.TrimSpace(os.Getenv("USERNAME")); user != "" {
+	if fix&proto.RDPFixUsers == 0 {
+		res.Skipped = append(res.Skipped, "当前用户加入 Remote Desktop Users")
+	} else if user := strings.TrimSpace(os.Getenv("USERNAME")); user != "" {
 		added := false
 		for _, group := range []string{"Remote Desktop Users", "远程桌面用户"} {
 			out, err := runHidden("net", "localgroup", group, user, "/add")
@@ -97,18 +111,22 @@ func applyRDPPrep() proto.RDPPrepResult {
 		}
 	}
 
-	// 终端服务未运行时远程桌面不会监听；已在运行视为成功。
-	if out, err := runHidden("sc", "start", "TermService"); err != nil &&
-		!strings.Contains(out, "1056") && !strings.Contains(out, "已经") &&
-		!strings.Contains(strings.ToLower(out), "already") {
-		res.Errors = append(res.Errors, "启动终端服务："+firstLine(out, err))
+	// 终端服务未运行时远程桌面不会监听；未勾选时不启动/重启服务。
+	if fix&proto.RDPFixService == 0 {
+		res.Skipped = append(res.Skipped, "启动/重启终端服务")
 	} else {
-		res.Applied = append(res.Applied, "终端服务运行中")
+		if out, err := runHidden("sc", "start", "TermService"); err != nil &&
+			!strings.Contains(out, "1056") && !strings.Contains(out, "已经") &&
+			!strings.Contains(strings.ToLower(out), "already") {
+			res.Errors = append(res.Errors, "启动终端服务："+firstLine(out, err))
+		} else {
+			res.Applied = append(res.Applied, "终端服务运行中")
+		}
 	}
 
-	// 注册表改动对已启动的服务不生效：端口未监听时重启一次终端服务。
+	// 注册表改动对已启动的服务不生效：端口未监听且勾选了服务项时重启一次终端服务。
 	res.PortOpen = tcpPortOpen(3389)
-	if !res.PortOpen {
+	if !res.PortOpen && fix&proto.RDPFixService != 0 {
 		runHidden("net", "stop", "TermService", "/y")
 		time.Sleep(1200 * time.Millisecond)
 		runHidden("net", "start", "TermService")
@@ -119,11 +137,15 @@ func applyRDPPrep() proto.RDPPrepResult {
 	}
 	res.OK = res.PortOpen
 	if !res.PortOpen {
-		res.Errors = append(res.Errors, "3389 端口未监听（可能需要重启目标机）")
+		if fix&proto.RDPFixService == 0 {
+			res.Errors = append(res.Errors, "3389 端口未监听（未勾选“启动/重启终端服务”）")
+		} else {
+			res.Errors = append(res.Errors, "3389 端口未监听（可能需要重启目标机）")
+		}
 	}
 
-	log.Printf("远程桌面配置修正：版本=%s 成功=%d 失败=%d 端口=%v",
-		res.Edition, len(res.Applied), len(res.Errors), res.PortOpen)
+	log.Printf("远程桌面配置修正：版本=%s 勾选=%02x 成功=%d 失败=%d 跳过=%d 端口=%v",
+		res.Edition, fix, len(res.Applied), len(res.Errors), len(res.Skipped), res.PortOpen)
 	return res
 }
 

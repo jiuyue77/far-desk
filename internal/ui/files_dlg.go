@@ -104,6 +104,9 @@ type fileDialog struct {
 	progress       *walk.ProgressBar
 	closeBtn       *flatButton
 	retryBtn       *flatButton
+	queueBtn       *flatButton
+	queuePanel     *walk.Composite
+	queueText      *walk.TextEdit
 	buttons        []*flatButton
 
 	// 传输队列：串行执行，失败项保留供重试。
@@ -242,6 +245,20 @@ func (d *fileDialog) build(owner walk.Form, title string) error {
 	_ = vb.SetStretchFactor(remoteGroup, 500)
 	_ = vb.SetStretchFactor(localGroup, 500)
 
+	queuePanel, _ := walk.NewComposite(dlg)
+	queuePanel.SetName("card")
+	queueLayout := walk.NewVBoxLayout()
+	queueLayout.SetMargins(walk.Margins{HNear: 8, VNear: 8, HFar: 8, VFar: 8})
+	queueLayout.SetSpacing(6)
+	queuePanel.SetLayout(queueLayout)
+	d.queuePanel = queuePanel
+	d.queueText, _ = walk.NewTextEdit(queuePanel)
+	if d.queueText != nil {
+		d.queueText.SetReadOnly(true)
+		_ = d.queueText.SetMinMaxSize(walk.Size{Height: 84}, walk.Size{Height: 84})
+	}
+	queuePanel.SetVisible(false)
+
 	// 底部状态 + 进度条 + 关闭
 	bottom, _ := walk.NewComposite(dlg)
 	hb := walk.NewHBoxLayout()
@@ -264,6 +281,12 @@ func (d *fileDialog) build(owner walk.Form, title string) error {
 		retryBtn.SetVisible(false)
 	}
 	d.buttons = append(d.buttons, retryBtn)
+	d.queueBtn, _ = newFlatButtonSized(bottom, i18n.T("files.queue"), false, 96, 30, func() {
+		if d.queuePanel != nil {
+			d.queuePanel.SetVisible(!d.queuePanel.Visible())
+			d.updateQueueView()
+		}
+	})
 	_, _ = walk.NewHSpacer(bottom)
 	closeBtn, _ := newFlatButtonSized(bottom, i18n.T("common.close"), false, 96, 36, func() { dlg.Cancel() })
 	d.closeBtn = closeBtn
@@ -276,6 +299,7 @@ func (d *fileDialog) build(owner walk.Form, title string) error {
 	})
 
 	themeAll(dlg, activePalette)
+	d.updateQueueView()
 	d.reloadRemote("")
 	d.reloadLocal(d.localDir)
 	return nil
@@ -339,23 +363,33 @@ type menuItem struct {
 }
 
 // buildTableMenu 构建表格右键菜单，右键时先选中悬停行。
-func buildTableMenu(tv *walk.TableView, items []menuItem) {
-	menu, err := walk.NewMenu()
-	if err != nil {
-		return
-	}
+func buildTableMenu(owner walk.Form, tv *walk.TableView, items []menuItem) {
+	entries := make([]menuEntry, 0, len(items))
 	for _, it := range items {
+		entry := menuEntry{id: uint32(len(entries) + 1), enabled: true}
 		if it.sep {
-			_ = menu.Actions().Add(walk.NewSeparatorAction())
+			entry.separator = true
+			entries = append(entries, entry)
 			continue
 		}
-		act := walk.NewAction()
-		_ = act.SetText(i18n.T(it.key))
-		fn := it.fn
-		act.Triggered().Attach(func() { fn() })
-		_ = menu.Actions().Add(act)
+		entry.text = i18n.T(it.key)
+		entry.run = it.fn
+		switch {
+		case strings.Contains(it.key, "delete"):
+			entry.icon, entry.danger = "trash", true
+		case strings.Contains(it.key, "rename"):
+			entry.icon = "edit"
+		case strings.Contains(it.key, "download"):
+			entry.icon = "download"
+		case strings.Contains(it.key, "upload"):
+			entry.icon = "upload"
+		case strings.Contains(it.key, "refresh"):
+			entry.icon = "refresh"
+		default:
+			entry.icon = "folder"
+		}
+		entries = append(entries, entry)
 	}
-	tv.SetContextMenu(menu)
 	tv.MouseDown().Attach(func(x, y int, button walk.MouseButton) {
 		if button != walk.RightButton {
 			return
@@ -364,11 +398,19 @@ func buildTableMenu(tv *walk.TableView, items []menuItem) {
 			_ = tv.SetCurrentIndex(i)
 			_ = tv.SetSelectedIndexes([]int{i})
 		}
+		if id := popupMenuAt(owner, entries, nil); id != 0 {
+			for _, entry := range entries {
+				if entry.id == id && entry.run != nil {
+					entry.run()
+					break
+				}
+			}
+		}
 	})
 }
 
 func (d *fileDialog) buildRemoteMenu() {
-	buildTableMenu(d.remoteTV, []menuItem{
+	buildTableMenu(d.dlg, d.remoteTV, []menuItem{
 		{key: "files.open", fn: d.openRemote},
 		{key: "files.download", fn: d.download},
 		{sep: true},
@@ -381,7 +423,7 @@ func (d *fileDialog) buildRemoteMenu() {
 }
 
 func (d *fileDialog) buildLocalMenu() {
-	buildTableMenu(d.localTV, []menuItem{
+	buildTableMenu(d.dlg, d.localTV, []menuItem{
 		{key: "files.open", fn: d.openLocal},
 		{key: "files.upload", fn: d.upload},
 		{sep: true},
@@ -419,6 +461,33 @@ func (d *fileDialog) setStatus(text string) {
 	if d.status != nil {
 		_ = d.status.SetText(text)
 	}
+}
+
+func (d *fileDialog) updateQueueView() {
+	if d.queueText == nil || d.queueBtn == nil {
+		return
+	}
+	d.queueMu.Lock()
+	pending := append([]*xferTask(nil), d.queue...)
+	failed := append([]*xferTask(nil), d.failed...)
+	running := d.running
+	d.queueMu.Unlock()
+
+	lines := make([]string, 0, len(pending)+len(failed)+1)
+	if running {
+		lines = append(lines, i18n.T("files.queue.running"))
+	}
+	for _, task := range pending {
+		lines = append(lines, i18n.T("files.queue.pending", "label", task.label))
+	}
+	for _, task := range failed {
+		lines = append(lines, i18n.T("files.queue.failed", "label", task.label))
+	}
+	if len(lines) == 0 {
+		lines = append(lines, i18n.T("files.queue.empty"))
+	}
+	_ = d.queueText.SetText(strings.Join(lines, "\r\n"))
+	d.queueBtn.SetText(fmt.Sprintf("%s (%d)", i18n.T("files.queue"), len(pending)+len(failed)))
 }
 
 // setBusy 统一启停操作按钮，避免并发操作同一传输通道。
@@ -782,11 +851,13 @@ func (d *fileDialog) enqueue(tasks []*xferTask) {
 	left := d.qTotal - d.qDone
 	if d.running || d.busy.Load() {
 		d.queueMu.Unlock()
+		d.updateQueueView()
 		d.setStatus(i18n.T("files.queued", "n", strconv.Itoa(left)))
 		return
 	}
 	d.running = true
 	d.queueMu.Unlock()
+	d.updateQueueView()
 	d.kick()
 }
 
@@ -825,6 +896,7 @@ func (d *fileDialog) runQueue() {
 		d.queue = d.queue[1:]
 		d.qDone++
 		d.queueMu.Unlock()
+		d.ui(d.updateQueueView)
 		tasks <- task
 	}
 	close(tasks)
@@ -867,6 +939,7 @@ func (d *fileDialog) runTask(c *filectl.Client, task *xferTask) {
 		d.failed = append(d.failed, task)
 	}
 	d.queueMu.Unlock()
+	d.ui(d.updateQueueView)
 
 	d.dlg.Synchronize(func() {
 		if err != nil {
@@ -904,6 +977,7 @@ func (d *fileDialog) finishQueue() {
 			d.qTotal, d.qDone = 0, 0
 		}
 		d.queueMu.Unlock()
+		d.updateQueueView()
 		if pending > 0 {
 			// 收尾期间新加入的任务进入下一轮，避免被 busy 状态丢弃。
 			d.queueMu.Lock()

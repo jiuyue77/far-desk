@@ -300,7 +300,15 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 	}
 	codeEdit.SetText(codeText)
 	_ = codeEdit.SetReadOnly(true)
-	_ = codeEdit.SetToolTipText(i18n.T("device.code.tip"))
+	codeTip := i18n.T("device.code.tip")
+	// 最近一次连接前自检的结论与建议放进悬停提示，避免撑宽/撑高设备对话框。
+	if summary := strings.TrimSpace(dev.LastCheckSummary); summary != "" {
+		codeTip += "\n" + i18n.T("device.lastCheck", "summary", summary)
+		if advice := strings.TrimSpace(dev.LastCheckAdvice); advice != "" {
+			codeTip += "\n" + advice
+		}
+	}
+	_ = codeEdit.SetToolTipText(codeTip)
 
 	saveChk, _ := newFlatCheck(card, i18n.T("device.field.saveCredential"), dev.SaveCredential, 300, nil)
 	showChk, _ := newFlatCheck(card, i18n.T("device.field.showPassword"), false, 300, func(on bool) {
