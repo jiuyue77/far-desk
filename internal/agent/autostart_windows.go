@@ -13,7 +13,7 @@ import (
 
 // installAutostart 把受控端复制到安装目录，并在“启动”文件夹写入隐藏启动脚本。
 // 只写入当前用户（HKCU/启动目录），不需要管理员权限；下次登录由 wscript 静默拉起。
-// dir 为空时默认 D:\app，D 盘不存在或无写权限时回退到用户缓存目录。
+// dir 为空时默认 D:\app\FarDesk，D 盘不存在或无写权限时回退到用户缓存目录。
 func installAutostart(server, pass, mode string, fps, quality int, dir string) (string, error) {
 	if mode != "udp" && mode != "quic" && mode != "auto" {
 		mode = "tcp"
@@ -54,7 +54,7 @@ func installAutostart(server, pass, mode string, fps, quality int, dir string) (
 	return vbs, nil
 }
 
-// installDir 解析受控端安装目录：优先用户指定，其次 D:\app，最后回退用户缓存。
+// installDir 解析受控端安装目录：优先用户指定，其次 D:\app\FarDesk，最后回退用户缓存。
 func installDir(dir string) (string, error) {
 	if dir = strings.TrimSpace(dir); dir != "" {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -62,7 +62,7 @@ func installDir(dir string) (string, error) {
 		}
 		return dir, nil
 	}
-	candidates := []string{`D:\app`}
+	candidates := []string{`D:\app\FarDesk`}
 	if cache, err := os.UserCacheDir(); err == nil {
 		candidates = append(candidates, filepath.Join(cache, "FarDesk"))
 	}

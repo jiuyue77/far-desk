@@ -234,7 +234,7 @@ func run() {
 		keyFile   = flag.String("key", "", "连接密码文件（由主控端下发，读取后立即删除）")
 		install   = flag.Bool("install", false, "安装为登录自启动（复制到安装目录并写入启动项）")
 		uninstall = flag.Bool("uninstall", false, "移除登录自启动")
-		installD  = flag.String("dir", "", "安装目录（默认 D:\\app，不可用时回退用户目录）")
+		installD  = flag.String("dir", "", "安装目录（默认 D:\\app\\FarDesk，不可用时回退用户目录）")
 		ui        = flag.Bool("ui", false, "显示受控端界面")
 		headless  = flag.Bool("headless", false, "无界面运行（由界面或主控端拉起）")
 		resident  = flag.Bool("resident", false, "常驻模式：使用固定配对密码校验（登录自启动安装时写入）")

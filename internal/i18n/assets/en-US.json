@@ -317,7 +317,7 @@
   "settings.maxSessions": "Concurrent Sessions (1-8)",
   "settings.approval": "Ask the remote user before connecting",
   "settings.installDir": "Remote install directory",
-  "settings.installDir.tip": "Where the controlled side is placed on the target, default D:\\app; falls back to C:\\ProgramData\\FarDesk when that drive is unavailable",
+  "settings.installDir.tip": "Where the controlled side is placed on the target, default D:\\app\\FarDesk; falls back to C:\\ProgramData\\FarDesk when that drive is unavailable",
   "settings.rateLimit": "Transfer limit (KB/s, 0 = unlimited)",
   "settings.rateLimit.tip": "Per-session limit for uploads and downloads; 0 means unlimited",
   "settings.conflict": "Existing file handling",

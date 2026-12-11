@@ -317,7 +317,7 @@
   "settings.maxSessions": "并发会话上限（1-8）",
   "settings.approval": "连接前需目标机确认",
   "settings.installDir": "受控端安装目录",
-  "settings.installDir.tip": "受控端在目标机的落地目录，默认 D:\\app；该盘不可用时自动回退 C:\\ProgramData\\FarDesk",
+  "settings.installDir.tip": "受控端在目标机的落地目录，默认 D:\\app\\FarDesk；该盘不可用时自动回退 C:\\ProgramData\\FarDesk",
   "settings.rateLimit": "传输限速（KB/s，0=不限）",
   "settings.rateLimit.tip": "每个会话的上传与下载合计限速，0 表示不限速",
   "settings.conflict": "同名文件处理",

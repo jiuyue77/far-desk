@@ -103,7 +103,7 @@ type Settings struct {
 	RateKBps int `json:"rateKBps"`
 	// Conflict 同名冲突策略：rename（默认）/ overwrite / skip
 	Conflict string `json:"conflict"`
-	// InstallDir 受控端在目标机的安装/落地目录，默认 D:\app
+	// InstallDir 受控端在目标机的安装/落地目录，默认 D:\app\FarDesk
 	InstallDir string `json:"installDir"`
 	// EncoderMode 视频编码方式：auto（默认，H.264/H.265 硬件优先，失败回退）/ jpeg（强制 JPEG）
 	EncoderMode string `json:"encoderMode"`
@@ -133,7 +133,7 @@ func DefaultSettings() Settings {
 		PermMask:         proto.PermAll,
 		ApprovalRequired: true,
 		Conflict:         "rename",
-		InstallDir:       `D:\app`,
+		InstallDir:       `D:\app\FarDesk`,
 		EncoderMode:      "auto",
 	}
 }
@@ -254,16 +254,16 @@ func LoadSettings() Settings {
 	return s
 }
 
-// NormalizeInstallDir 规范化受控端安装目录：只接受盘符绝对路径，非法值回退 D:\app。
+// NormalizeInstallDir 规范化受控端安装目录：只接受盘符绝对路径，非法值回退 D:\app\FarDesk。
 func NormalizeInstallDir(dir string) string {
 	dir = strings.Trim(strings.TrimSpace(dir), `"`)
 	dir = strings.TrimRight(dir, `\/`)
 	if len(dir) < 2 || dir[1] != ':' {
-		return `D:\app`
+		return `D:\app\FarDesk`
 	}
 	c := dir[0]
 	if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z') {
-		return `D:\app`
+		return `D:\app\FarDesk`
 	}
 	return dir
 }

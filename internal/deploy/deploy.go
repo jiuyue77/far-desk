@@ -4,7 +4,7 @@
 //
 // 流程：
 //  1. WNetAddConnection2 以管理员凭据连接 \\<ip>\C$（安装目录在其他盘时再连该盘符共享）；
-//  2. 把当前 FarDesk.exe（架构不同时用内嵌的另一架构版本）拷贝到目标安装目录（默认 D:\app）；
+//  2. 把当前 FarDesk.exe（架构不同时用内嵌的另一架构版本）拷贝到目标安装目录（默认 D:\app\FarDesk）；
 //  3. 以该 exe 自身作为临时服务映像启动（SYSTEM / Session 0），
 //     受控端再把自己提升到登录用户的交互式会话；
 //  4. 删除服务定义、断开 SMB 连接；会话结束后由 Cleanup 删除远端文件。
@@ -60,7 +60,7 @@ type Options struct {
 	FPS      int
 	Quality  int
 	Mode     string // 传输协议：tcp / udp / quic / auto
-	// RemoteDir 目标机落地目录，默认 D:\app；盘符不可用时回退 C:\ProgramData\FarDesk
+	// RemoteDir 目标机落地目录，默认 D:\app\FarDesk；盘符不可用时回退 C:\ProgramData\FarDesk
 	RemoteDir string
 	// Approval 连接审批策略：ask / always / deny，空表示 ask
 	Approval string
@@ -158,7 +158,7 @@ func Push(t Target, opt Options) (Result, error) {
 	}
 	log.Printf("推送 %s：目标架构 %s，程序 %s（%d 字节）", ip, targetArch(ip), src, fileSize(src))
 
-	// 安装目录可由用户配置（默认 D:\app），盘符共享不可写时回退到系统盘。
+	// 安装目录可由用户配置（默认 D:\app\FarDesk），盘符共享不可写时回退到系统盘。
 	remoteAbs, remoteDir, dirNote, derr := prepareRemoteDir(ip, t, opt.RemoteDir)
 	if derr != nil {
 		return Result{}, derr
@@ -248,7 +248,7 @@ func quoteArg(s string) string {
 	return s
 }
 
-// prepareRemoteDir 解析并准备目标机落地目录：默认 D:\app，盘符共享不可用时回退系统盘。
+// prepareRemoteDir 解析并准备目标机落地目录：默认 D:\app\FarDesk，盘符共享不可用时回退系统盘。
 // 返回的 abs 是目标机本地绝对路径（用于启动命令），unc 是本机访问路径。
 func prepareRemoteDir(ip string, t Target, want string) (abs, unc, note string, err error) {
 	want = normalizeRemoteDir(want)
@@ -274,21 +274,21 @@ func prepareRemoteDir(ip string, t Target, want string) (abs, unc, note string, 
 	return remoteRootDefault, unc, note, nil
 }
 
-// normalizeRemoteDir 规范化目标机安装目录，非法值回退默认 D:\app。
+// normalizeRemoteDir 规范化目标机安装目录，非法值回退默认 D:\app\FarDesk。
 func normalizeRemoteDir(dir string) string {
 	dir = strings.Trim(strings.TrimSpace(dir), `"`)
 	dir = strings.TrimRight(dir, `\/`)
 	if len(dir) < 2 || dir[1] != ':' {
-		return `D:\app`
+		return `D:\app\FarDesk`
 	}
 	c := dir[0]
 	if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z') {
-		return `D:\app`
+		return `D:\app\FarDesk`
 	}
 	return dir
 }
 
-// driveShare 把 D:\app 拆成盘符共享 D$ 与相对路径 app。
+// driveShare 把 D:\app\FarDesk 拆成盘符共享 D$ 与相对路径 app\FarDesk。
 func driveShare(abs string) (share, rel string, ok bool) {
 	if len(abs) < 2 || abs[1] != ':' {
 		return "", "", false
