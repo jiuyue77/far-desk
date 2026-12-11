@@ -83,6 +83,8 @@ type Viewer struct {
 	OnToolResult func(proto.ToolResponse)
 	// OnEncoderInfo 收到受控端编码方式切换结果（含回退到 JPEG 的原因）
 	OnEncoderInfo func(proto.EncoderInfo)
+	// OnRDPPrep 收到受控端修正远程桌面配置的结果
+	OnRDPPrep func(proto.RDPPrepResult)
 
 	// Inbox 待发送的输入/剪贴板帧；由调用方初始化。无会话时写入会被丢弃。
 	Inbox chan *proto.Frame
@@ -253,6 +255,11 @@ func (v *Viewer) readLoop(c proto.FrameConn, st *connStats) error {
 					if v.OnEncoderInfo != nil {
 						v.OnEncoderInfo(info)
 					}
+				}
+			case proto.CtrlRDPPrepResult:
+				var r proto.RDPPrepResult
+				if json.Unmarshal(f.Payload, &r) == nil && v.OnRDPPrep != nil {
+					v.OnRDPPrep(r)
 				}
 			}
 		case proto.ChanVideo:
@@ -504,6 +511,15 @@ func (v *Viewer) RequestSysPrep() {
 		return
 	}
 	v.sendCtrl(proto.CtrlSysPrep, nil)
+}
+
+// RequestRDPPrep 请求受控端修正 Windows 远程桌面配置（开启 RDP、3389 防火墙、
+// NLA 与 Remote Desktop Users）。受控端完成后回 CtrlRDPPrepResult。
+func (v *Viewer) RequestRDPPrep() {
+	if !v.active.Load() {
+		return
+	}
+	v.sendCtrl(proto.CtrlRDPPrep, nil)
 }
 
 // SetRemoteDisplay 请求受控端切换采集显示器（多显示器目标机）。

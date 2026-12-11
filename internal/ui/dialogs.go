@@ -225,7 +225,7 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 	if !isNew {
 		titleKey = "device.edit.title"
 	}
-	dlg, _ := newDialogScaffold(owner, i18n.T(titleKey), 460, 470)
+	dlg, _ := newDialogScaffold(owner, i18n.T(titleKey), 460, 550)
 	if dlg == nil {
 		return res
 	}
@@ -275,6 +275,23 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 	}
 	portEdit.SetText(strconv.Itoa(port))
 
+	// 连接方式：自研（配对码/自动安装）或 Windows 远程桌面（外部 mstsc）。
+	modeCombo, _ := newFlatSelect(fieldStack(card, i18n.T("device.field.connMode")), nil, 0, nil)
+	modeCombo.SetItems([]string{i18n.T("device.connMode.self"), i18n.T("device.connMode.rdp")})
+	modeIdx := 0
+	if dev.ConnMode == devmgr.ModeRDP {
+		modeIdx = 1
+	}
+	modeCombo.SetCurrentIndex(modeIdx)
+	homeEdition := devmgr.IsHomeEdition(dev.Edition)
+	modeNote, _ := walk.NewLabel(card)
+	modeNote.SetName("dim")
+	if homeEdition {
+		modeNote.SetText(i18n.T("device.edition.home", "edition", dev.Edition))
+	} else {
+		modeNote.SetText(i18n.T("device.connMode.tip"))
+	}
+
 	codeEdit, _ := newFieldEdit(fieldStack(card, i18n.T("device.field.code")))
 	codeUnset := dev.DeviceCode == ""
 	codeText := dev.DeviceCode
@@ -316,6 +333,17 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 		result.CtrlPort, _ = strconv.Atoi(strings.TrimSpace(portEdit.Text()))
 		if result.CtrlPort <= 0 || result.CtrlPort > 65535 {
 			result.CtrlPort = proto.DefaultControlPort
+		}
+		if modeCombo.CurrentIndex() == 1 {
+			// 家庭版没有远程桌面服务端：直接拒绝并提示改用自研方式。
+			if homeEdition {
+				walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("device.err.homeRDP"),
+					walk.MsgBoxIconWarning|walk.MsgBoxOK)
+				return
+			}
+			result.ConnMode = devmgr.ModeRDP
+		} else {
+			result.ConnMode = devmgr.ModeDirect
 		}
 		password = passEdit.Text()
 		passwordChanged = password != ""

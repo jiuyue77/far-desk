@@ -70,6 +70,13 @@ type sessionView struct {
 	// promptShown 本次连接是否已弹过下载提示；只在 UI 线程读写
 	promptShown bool
 
+	// rdp 外部会话状态；非 nil 表示该标签对应 mstsc 窗口而非自研画面
+	rdp *rdpState
+	// rdpFixPending 本次连接是为修正目标机 RDP 配置而建立，连上后自动下发修复清单
+	rdpFixPending bool
+	// rdpAutoOpen 修复成功后自动打开 RDP 外部窗口（仅一次）
+	rdpAutoOpen bool
+
 	detailsMu sync.Mutex
 	details   session.Details
 
@@ -204,6 +211,9 @@ func newSessionView(app *App, dev devmgr.Device) *sessionView {
 		},
 		OnSysPrep: func(r proto.SysPrepResult) {
 			s.onSysPrep(r)
+		},
+		OnRDPPrep: func(r proto.RDPPrepResult) {
+			s.onRDPPrep(r)
 		},
 		OnDisplays: func(d proto.Displays) {
 			s.displaysMu.Lock()
@@ -396,6 +406,9 @@ func (s *sessionView) detailsSnapshot() session.Details {
 // tabLabel 标签页文字：设备名 + 当前延迟或连接状态。
 func (s *sessionView) tabLabel() string {
 	name := s.name()
+	if s.rdp != nil {
+		return name + " · " + i18n.T("session.tab.rdp")
+	}
 	s.connMu.Lock()
 	connecting := s.connecting
 	s.connMu.Unlock()
@@ -769,6 +782,8 @@ func (s *sessionView) markConnected() {
 	// 每次连上都让受控端确认一次远程登录策略（幂等）：
 	// 空密码网络登录、远程 UAC 令牌过滤、管理共享与文件共享防火墙。
 	s.viewer.RequestSysPrep()
+	// RDP 设备首次连接（3389 未开放）时，连上后自动下发远程桌面配置修正。
+	s.maybeRequestRDPPrep(d.Agent)
 }
 
 // syncControls 会话建立后下发一次画质、声音、帧率与分辨率设置（仅执行一次）。
@@ -1015,10 +1030,15 @@ func (s *sessionView) close() {
 		s.manualDlg = nil
 	}
 	s.connMu.Lock()
-	connecting := s.connecting
 	s.connecting = false
+	rdp := s.rdp
 	s.connMu.Unlock()
-	if connecting && !s.viewer.IsActive() {
+	if rdp != nil {
+		s.stopRDP()
+		s.app.removeSession(s)
+		return
+	}
+	if !s.viewer.IsActive() {
 		s.app.removeSession(s)
 		return
 	}

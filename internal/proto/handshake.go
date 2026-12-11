@@ -44,6 +44,11 @@ func SupportHardwareCodec(agentVersion string) bool {
 	return versionAtLeast(agentVersion, 1, 1, 0)
 }
 
+// SupportRDPPrep 判断 agent 版本是否支持经既有会话修正远程桌面配置。
+func SupportRDPPrep(agentVersion string) bool {
+	return versionAtLeast(agentVersion, 1, 1, 0)
+}
+
 // versionAtLeast 判断 agent 版本是否不低于指定版本，缺失的段按 0 处理。
 func versionAtLeast(agentVersion string, major, minor, patch int) bool {
 	parts := strings.SplitN(strings.TrimSpace(agentVersion), ".", 3)

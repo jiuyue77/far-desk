@@ -406,6 +406,33 @@ func (m *Manager) SetDeviceCode(id, code string) error {
 	return fmt.Errorf("设备不存在")
 }
 
+// IsHomeEdition 判断 Windows 版本标识是否为家庭版（不支持作为远程桌面被控端）。
+func IsHomeEdition(edition string) bool {
+	e := strings.ToLower(strings.TrimSpace(edition))
+	switch e {
+	case "core", "corecountryspecific", "coren", "coresinglelanguage":
+		return true
+	}
+	return strings.Contains(e, "home")
+}
+
+// SetEdition 记录目标机 Windows 版本标识（如 Core / Professional）。
+func (m *Manager) SetEdition(id, edition string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.lib.Devices {
+		if m.lib.Devices[i].ID != id {
+			continue
+		}
+		if m.lib.Devices[i].Edition == edition {
+			return nil
+		}
+		m.lib.Devices[i].Edition = edition
+		return m.save()
+	}
+	return fmt.Errorf("设备不存在")
+}
+
 // SetDisplayIndex 记录该设备上次使用的显示器序号。
 func (m *Manager) SetDisplayIndex(id string, index int) error {
 	m.mu.Lock()

@@ -97,6 +97,7 @@ type App struct {
 	actSettings    *walk.Action
 	actLocal       *walk.Action
 	actProbe       *walk.Action
+	actFixRDP      *walk.Action
 
 	tbButtons []tbButton
 	texts     []textBinding
@@ -134,12 +135,15 @@ type App struct {
 	btnRecord            *flatButton
 	btnCancelXfer        *flatButton
 	btnSessionDisconnect *flatButton
-	btnBarHide           *flatButton
-	btnToolbarShow       *flatButton
-	qualityIdx           int
-	barX, barY           int  // 悬浮工具条在视频容器内的像素坐标
-	barPlaced            bool // 用户是否手动拖动过工具条
-	barHidden            bool // 本次会话是否隐藏了工具条
+	// RDP 外部会话专用按钮：打开 .rdp 与重开窗口（自研会话时隐藏）
+	btnRDPOpen     *flatButton
+	btnRDPReopen   *flatButton
+	btnBarHide     *flatButton
+	btnToolbarShow *flatButton
+	qualityIdx     int
+	barX, barY     int  // 悬浮工具条在视频容器内的像素坐标
+	barPlaced      bool // 用户是否手动拖动过工具条
+	barHidden      bool // 本次会话是否隐藏了工具条
 
 	// 全屏：切换前保存窗口样式与位置，退出时原样还原
 	fullscreen     bool
@@ -663,6 +667,16 @@ func (a *App) buildSessionWindow() error {
 		68, 32, a.disconnect); err != nil {
 		return err
 	}
+	if a.btnRDPOpen, err = newOverlayButtonSized(sessBar, i18n.T("session.rdp.openFile"),
+		92, 32, a.openRDPFile); err != nil {
+		return err
+	}
+	a.btnRDPOpen.SetVisible(false)
+	if a.btnRDPReopen, err = newOverlayButtonSized(sessBar, i18n.T("session.rdp.reopen"),
+		68, 32, a.reopenRDP); err != nil {
+		return err
+	}
+	a.btnRDPReopen.SetVisible(false)
 	if a.btnBarHide, err = newOverlayButtonSized(sessBar, "▾", 30, 32, func() {
 		a.setSessionBarVisible(false)
 	}); err != nil {
@@ -914,6 +928,12 @@ func (a *App) updateSessionInfo() {
 	s := a.activeSession()
 	if s == nil {
 		a.setSessionInfo("")
+		a.setSessionQuality("")
+		return
+	}
+	// RDP 外部会话没有 FarDesk 的码率/帧率指标，只显示目标与端口。
+	if s.rdp != nil {
+		a.setSessionInfo(i18n.T("session.hud.rdp", "ip", s.dev.IP))
 		a.setSessionQuality("")
 		return
 	}
@@ -1422,6 +1442,10 @@ func (a *App) buildMenu() {
 	add(devMenu, walk.NewSeparatorAction())
 	a.actProbe = newAction("menu.device.probe", func() { go a.probeNow() })
 	add(devMenu, a.actProbe)
+	add(devMenu, walk.NewSeparatorAction())
+	// 首次用 RDP 连接前，可经自研会话让受控端一次性修正远程桌面配置。
+	a.actFixRDP = newAction("menu.device.fixRDP", a.fixRDP)
+	add(devMenu, a.actFixRDP)
 
 	viewMenu := sub(menu, "menu.view")
 	actSearch := newAction("menu.view.search", a.focusSearch)
@@ -1518,6 +1542,12 @@ func (a *App) retranslate() {
 	}
 	if a.btnSessionDisconnect != nil {
 		a.btnSessionDisconnect.SetText(i18n.T("session.disconnect"))
+	}
+	if a.btnRDPOpen != nil {
+		a.btnRDPOpen.SetText(i18n.T("session.rdp.openFile"))
+	}
+	if a.btnRDPReopen != nil {
+		a.btnRDPReopen.SetText(i18n.T("session.rdp.reopen"))
 	}
 	if a.btnBarHide != nil {
 		_ = a.btnBarHide.SetToolTipText(i18n.T("session.toolbar.hide"))
@@ -2271,7 +2301,7 @@ func (a *App) refreshSessionBar() {
 		return
 	}
 	s := a.activeSession()
-	active := s != nil && s.viewer.IsActive()
+	active := s != nil && (s.viewer.IsActive() || s.rdp != nil)
 	a.btnQualityDown.SetActive(active)
 	a.btnQualityUp.SetActive(active)
 	if s != nil && s.audioOn.Load() {
@@ -2316,6 +2346,88 @@ func (a *App) refreshSessionBar() {
 		a.btnCancelXfer.SetActive(active)
 		a.btnCancelXfer.SetVisible(active && s.xferBusy.Load())
 	}
+	// 最后统一切换工具条形态：RDP 会话只保留外部窗口相关按钮。
+	a.applyRDPBar(s != nil && s.rdp != nil)
+}
+
+// applyRDPBar 切换悬浮工具条形态：RDP 外部会话只保留
+// 打开 .rdp / 重开 / 断开 / 隐藏，自研会话按钮全部隐藏。
+func (a *App) applyRDPBar(on bool) {
+	if a.sessBar == nil {
+		return
+	}
+	keep := make(map[walk.Widget]bool, 5)
+	if a.sessGrip != nil {
+		keep[a.sessGrip] = true
+	}
+	for _, btn := range []*flatButton{a.btnRDPOpen, a.btnRDPReopen, a.btnSessionDisconnect, a.btnBarHide} {
+		if btn != nil {
+			keep[btn] = true
+		}
+	}
+	children := a.sessBar.Children()
+	for i := 0; i < children.Len(); i++ {
+		w := children.At(i)
+		if w == nil {
+			continue
+		}
+		if on {
+			w.SetVisible(keep[w])
+			continue
+		}
+		// 恢复自研会话形态；显示器下拉与「取消传输」由各自的刷新逻辑控制。
+		if w == a.displaySel || w == a.btnCancelXfer {
+			continue
+		}
+		w.SetVisible(w != a.btnRDPOpen && w != a.btnRDPReopen)
+	}
+	a.layoutSessionVideo()
+}
+
+// openRDPFile 打开当前 RDP 会话的 .rdp 文件。
+func (a *App) openRDPFile() {
+	if s := a.activeSession(); s != nil && s.rdp != nil {
+		s.openRDPFile()
+	}
+}
+
+// reopenRDP 重新打开当前 RDP 会话的外部窗口。
+func (a *App) reopenRDP() {
+	if s := a.activeSession(); s != nil && s.rdp != nil {
+		s.reopenRDP()
+	}
+}
+
+// fixRDP 经当前自研会话让受控端修正 Windows 远程桌面配置。
+func (a *App) fixRDP() {
+	s := a.activeSession()
+	if s == nil || !s.viewer.IsActive() {
+		walk.MsgBox(a.mw, i18n.T("rdp.fixTitle"), i18n.T("rdp.needSession"),
+			walk.MsgBoxIconInformation|walk.MsgBoxOK)
+		return
+	}
+	if !proto.SupportRDPPrep(s.detailsSnapshot().Agent) {
+		walk.MsgBox(a.mw, i18n.T("rdp.fixTitle"), i18n.T("rdp.agentOld"),
+			walk.MsgBoxIconWarning|walk.MsgBoxOK)
+		return
+	}
+	s.viewer.RequestRDPPrep()
+	a.setStatus(i18n.T("rdp.fixing"))
+}
+
+// openRDPExternal 直接新建一个 RDP 外部会话标签（自动修复成功后调用）。
+func (a *App) openRDPExternal(dev devmgr.Device) {
+	if n := len(a.sessionList()); n >= a.settings.MaxSessions {
+		walk.MsgBox(a.mw, i18n.T("common.info"),
+			i18n.T("connect.sessionLimit", "n", fmt.Sprint(a.settings.MaxSessions)),
+			walk.MsgBoxIconInformation|walk.MsgBoxOK)
+		return
+	}
+	dev.ConnMode = devmgr.ModeRDP
+	sv := a.addSession(dev)
+	user := dev.AdminUser
+	pass, _ := a.devices.Credential(dev)
+	sv.startRDP(user, pass)
 }
 
 // cancelTransfer 中止当前拖拽上传/剪贴板同步。
@@ -2381,7 +2493,7 @@ func (a *App) refreshDisplaySelect(s *sessionView) {
 
 func (a *App) updateActions() {
 	s := a.activeSession()
-	active := s != nil && s.viewer.IsActive()
+	active := s != nil && (s.viewer.IsActive() || s.rdp != nil)
 	dev := a.currentDevice()
 	group := a.currentGroup()
 
@@ -2414,6 +2526,9 @@ func (a *App) updateActions() {
 	}
 	if a.actDetails != nil {
 		a.actDetails.SetEnabled(active)
+	}
+	if a.actFixRDP != nil {
+		a.actFixRDP.SetEnabled(s != nil && s.viewer.IsActive())
 	}
 	for _, b := range a.tbButtons {
 		if b.act != nil {
@@ -2451,6 +2566,14 @@ func (a *App) connectDevice(target devmgr.Device) {
 		return
 	}
 	if a.sessWin == nil {
+		return
+	}
+	// RDP 设备：打开外部 mstsc 会话；凭据可选，缺失时由 mstsc 自己询问。
+	if target.ConnMode == devmgr.ModeRDP {
+		sv := a.addSession(target)
+		user := target.AdminUser
+		pass, _ := a.devices.Credential(target)
+		sv.startRDP(user, pass)
 		return
 	}
 	// 无人值守直连不依赖管理员凭据：只有回退推送时才需要，缺失时由 startConnect 里补问。
