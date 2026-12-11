@@ -133,6 +133,9 @@ func dimParagraph(parent walk.Container, text string, width int) *walk.Composite
 	vb.SetMargins(walk.Margins{})
 	vb.SetSpacing(0)
 	box.SetLayout(vb)
+	// 固定整段宽度：VBox 默认把不伸展的子项水平居中，
+	// 各行文字长度不同时左边界会参差不齐。
+	_ = box.SetMinMaxSize(walk.Size{Width: width}, walk.Size{Width: width})
 	size := fontBody * parent.DPI() / 96
 	for _, line := range wrapLines(text, width, size) {
 		lbl, lerr := walk.NewLabel(box)
@@ -141,8 +144,8 @@ func dimParagraph(parent walk.Container, text string, width int) *walk.Composite
 		}
 		lbl.SetName("dim")
 		lbl.SetText(line)
-		// 每行都是单行标签，宽度交给布局处理，避免长行继续撑宽对话框。
-		_ = lbl.SetMinMaxSize(walk.Size{Width: 1}, walk.Size{})
+		// 行宽固定为整段宽度，避免 VBox 把较短的行水平居中导致左边界参差。
+		_ = lbl.SetMinMaxSize(walk.Size{Width: width}, walk.Size{Width: width})
 	}
 	return box
 }
@@ -576,32 +579,62 @@ func showPairDialog(owner walk.Form, defaultPort int) pairDialogResult {
 // showLocalDialog 本机无人值守设置：设备码、配对密码、控制端口与开机自启开关。
 func showLocalDialog(owner walk.Form, st agent.UnattendedStatus) (enabled bool, pairKey string, port int, ok bool) {
 	enabled, pairKey, port = st.Enabled, st.PairKey, st.Port
-	dlg, _ := newDialogScaffold(owner, i18n.T("local.title"), 540, 452)
+	dlg, _ := newDialogScaffold(owner, i18n.T("local.title"), 560, 420)
 	if dlg == nil {
 		return enabled, pairKey, port, false
 	}
 	card := sectionCard(dlg, "")
+	// 三行统一为「标题在上、字段吃满、右侧固定宽度操作位」。
+	// 上一版设备码用行内标签、其余用上方标题，且控制端口没有操作位，
+	// 造成三行左右边界参差、随机生成下拉被挤窄。
+	const actionWidth = 96
+	fieldRow := func(cell walk.Container) (*walk.Composite, *walk.BoxLayout) {
+		row, _ := walk.NewComposite(cell)
+		hb := walk.NewHBoxLayout()
+		hb.SetMargins(walk.Margins{})
+		hb.SetSpacing(8)
+		row.SetLayout(hb)
+		return row, hb
+	}
+	stretchField := func(box *walk.BoxLayout, edit *walk.LineEdit) {
+		if frame, ok := edit.Parent().(walk.Widget); ok {
+			// 大伸展因子让字段吃掉整行剩余宽度；否则 HBox 会把剩余空间
+			// 平均分给固定宽度的操作按钮，按钮封顶后剩余空间被居中留白。
+			_ = box.SetStretchFactor(frame, 1000)
+		}
+	}
 
-	copyRow(card, i18n.T("local.code"), agent.DeviceCode())
-
-	keyCell := fieldStack(card, i18n.T("local.pairKey"))
-	keyRow, _ := walk.NewComposite(keyCell)
-	keyBox := walk.NewHBoxLayout()
-	keyBox.SetMargins(walk.Margins{})
-	keyBox.SetSpacing(8)
-	keyRow.SetLayout(keyBox)
+	// 设备码：只读 + 复制。
+	codeRow, codeBox := fieldRow(fieldStack(card, i18n.T("local.code")))
+	code := agent.DeviceCode()
+	codeEdit, _ := newFieldEdit(codeRow)
+	codeEdit.SetText(code)
+	codeEdit.SetReadOnly(true)
+	stretchField(codeBox, codeEdit)
+	var copyBtn *flatButton
+	copyBtn, _ = newFlatButtonSized(codeRow, i18n.T("connect.manual.copy"), false, actionWidth, 26, func() {
+		if clipboard.WriteText(code) != nil {
+			return
+		}
+		copyBtn.SetText(i18n.T("connect.manual.copied"))
+		time.AfterFunc(1500*time.Millisecond, func() {
+			if copyBtn.IsDisposed() {
+				return
+			}
+			copyBtn.Synchronize(func() { copyBtn.SetText(i18n.T("connect.manual.copy")) })
+		})
+	})
 
 	// 配对密码改用「随机生成 / 自定义」下拉：随机模式输入框只读并自动生成，
 	// 自定义模式才允许手工输入，避免误改输入框导致已配对的主控端连不上。
+	keyRow, keyBox := fieldRow(fieldStack(card, i18n.T("local.pairKey")))
 	modeSel, _ := newFlatSelect(keyRow,
 		[]string{i18n.T("local.pairKey.random"), i18n.T("local.pairKey.custom")}, 0, nil)
-	_ = modeSel.SetMinMaxSize(walk.Size{Width: 128, Height: 26}, walk.Size{Width: 128, Height: 26})
+	_ = modeSel.SetMinMaxSize(walk.Size{Width: 120, Height: 26}, walk.Size{Width: 120, Height: 26})
 	keyEdit, _ := newFieldEdit(keyRow)
-	if frame, ok := keyEdit.Parent().(walk.Widget); ok {
-		_ = keyBox.SetStretchFactor(frame, 1)
-	}
+	stretchField(keyBox, keyEdit)
 	_ = keyEdit.SetToolTipText(i18n.T("local.pairKey.tip"))
-	regenBtn, _ := newFlatButtonSized(keyRow, i18n.T("local.pairKey.regen"), false, 34, 26, func() {
+	regenBtn, _ := newFlatButtonSized(keyRow, i18n.T("local.pairKey.regen"), false, actionWidth, 26, func() {
 		keyEdit.SetText(agent.NewPairKey())
 	})
 	modeIdx := 1
@@ -627,14 +660,20 @@ func showLocalDialog(owner walk.Form, st agent.UnattendedStatus) (enabled bool, 
 	modeSel.SetOnChange(func(int) { applyKeyMode(true) })
 	applyKeyMode(false)
 
-	portEdit, _ := newFieldEdit(fieldStack(card, i18n.T("local.port")))
+	// 控制端口：右侧用等宽占位，字段宽度与上方两行严格一致。
+	portRow, portBox := fieldRow(fieldStack(card, i18n.T("local.port")))
+	portEdit, _ := newFieldEdit(portRow)
+	stretchField(portBox, portEdit)
+	if sp, err := walk.NewHSpacer(portRow); err == nil {
+		_ = sp.SetMinMaxSize(walk.Size{Width: actionWidth}, walk.Size{Width: actionWidth})
+	}
 	p := st.Port
 	if p <= 0 || p > 65535 {
 		p = proto.DefaultControlPort
 	}
 	portEdit.SetText(strconv.Itoa(p))
 
-	enableChk, _ := newFlatCheck(card, i18n.T("local.enable"), st.Enabled, 460, nil)
+	enableChk, _ := newFlatCheck(card, i18n.T("local.enable"), st.Enabled, 380, nil)
 
 	statusText := i18n.T("local.status.off")
 	switch {
@@ -647,11 +686,9 @@ func showLocalDialog(owner walk.Form, st agent.UnattendedStatus) (enabled bool, 
 		lbl.SetName("dim")
 		lbl.SetText(statusText)
 	}
+	// 长提示按对话框宽度预折行，避免单行把窗口撑宽。
 	for _, key := range []string{"local.hint1", "local.hint2"} {
-		if hint, err := walk.NewLabel(dlg); err == nil {
-			hint.SetName("dim")
-			hint.SetText(i18n.T(key))
-		}
+		dimParagraph(dlg, i18n.T(key), 500)
 	}
 
 	dialogButtons(dlg, i18n.T("common.ok"), i18n.T("common.cancel"), func() {
@@ -760,24 +797,65 @@ func showCredentials(owner walk.Form, ip, user string) (string, string, bool) {
 
 // showSettings 设置对话框。
 func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
-	dlg, vb := newDialogScaffold(owner, i18n.T("settings.title"), 500, 860)
+	dlg, vb := newDialogScaffoldResizable(owner, i18n.T("settings.title"), 600, 560)
 	if dlg == nil {
 		return in, false
 	}
-	// 内容放进滚动视图：小屏或高缩放下对话框被压缩时仍可滚动，不会截断底部按钮。
-	var content walk.Container = dlg
-	if sv, err := walk.NewScrollView(dlg); err == nil {
-		sv.SetScrollbars(false, true)
-		inner := walk.NewVBoxLayout()
-		inner.SetMargins(walk.Margins{})
-		inner.SetSpacing(10)
-		_ = sv.SetLayout(inner)
-		_ = vb.SetStretchFactor(sv, 1)
-		content = sv
+	// 分区放进标签页：上一版把所有分区堆在一条长滚动列里，对话框又窄又高，
+	// 右侧滚动条挤压字段，底部「剪贴板」需要长距离滚动才能看到。
+	tabNames := []string{
+		i18n.T("settings.general"),
+		i18n.T("settings.connection"),
+		i18n.T("settings.display"),
+		i18n.T("settings.clipboard"),
+	}
+	tabRow, err := walk.NewComposite(dlg)
+	if err != nil {
+		return in, false
+	}
+	tabBox := walk.NewHBoxLayout()
+	tabBox.SetMargins(walk.Margins{})
+	tabBox.SetSpacing(6)
+	tabRow.SetLayout(tabBox)
+	_ = tabRow.SetMinMaxSize(walk.Size{Height: 32}, walk.Size{Height: 32})
+
+	// 四个分区卡片直接作为表单行，切换标签时只显示当前卡片。
+	// 不额外套 GridLayout 页面容器：容器在隐藏页时最小高度会算成 0，
+	// 导致页面拿到 0×0 尺寸、内容完全不显示。
+	general := sectionCard(dlg, i18n.T("settings.general"))
+	conn := sectionCard(dlg, i18n.T("settings.connection"))
+	disp := sectionCard(dlg, i18n.T("settings.display"))
+	clip := sectionCard(dlg, i18n.T("settings.clipboard"))
+
+	var tabButtons []*flatButton
+	showPage := func(index int) {
+		for i, card := range []*walk.Composite{general, conn, disp, clip} {
+			card.SetVisible(i == index)
+			if i < len(tabButtons) {
+				tabButtons[i].SetPrimary(i == index)
+			}
+		}
+		dlg.RequestLayout()
+	}
+	for i, name := range tabNames {
+		index := i
+		btn, berr := newFlatButtonSized(tabRow, name, i == 0, 108, 32, func() { showPage(index) })
+		if berr != nil {
+			continue
+		}
+		tabButtons = append(tabButtons, btn)
+	}
+	// 标签后放弹性空白，避免标签被均分到整行。
+	if sp, serr := walk.NewHSpacer(tabRow); serr == nil {
+		_ = tabBox.SetStretchFactor(sp, 1)
+	}
+	showPage(0)
+	// 卡片下方吸收多余高度，让按钮行始终贴在对话框底部。
+	if sp, serr := walk.NewVSpacer(dlg); serr == nil {
+		_ = vb.SetStretchFactor(sp, 1000)
 	}
 
 	// 通用
-	general := sectionCard(content, i18n.T("settings.general"))
 	langCell, themeCell := fieldPair(general, i18n.T("settings.language"), i18n.T("settings.theme"))
 	langCombo, _ := newFlatSelect(langCell, nil, 0, nil)
 	langs := i18n.Languages()
@@ -800,7 +878,6 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	cleanChk, _ := newFlatCheck(general, i18n.T("settings.autoCleanup"), in.AutoCleanup, 380, nil)
 
 	// 连接
-	conn := sectionCard(content, i18n.T("settings.connection"))
 	listenCell, dataCell := fieldPair(conn, i18n.T("settings.listenPort"), i18n.T("settings.dataPort"))
 	listenEdit, _ := newFieldEdit(listenCell)
 	listenEdit.SetText(strconv.Itoa(in.ListenPort))
@@ -861,7 +938,6 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	conflictCombo.SetCurrentIndex(conflictIdx)
 
 	// 显示
-	disp := sectionCard(content, i18n.T("settings.display"))
 	fpsCell, modeCell := fieldPair(disp, i18n.T("settings.fps"), i18n.T("settings.qualityMode"))
 	fpsCombo, _ := newFlatSelect(fpsCell, nil, 0, nil)
 	fpsCombo.SetItems([]string{"30", "60"})
@@ -908,7 +984,7 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 
 	audioChk, _ := newFlatCheck(disp, i18n.T("settings.audio"), in.AudioEnabled, 380, nil)
 
-	clip := sectionCard(content, i18n.T("settings.clipboard"))
+	// 剪贴板
 	clipTextChk, _ := newFlatCheck(clip, i18n.T("settings.clipboard.text"), in.ClipTextEnabled, 380, nil)
 	clipFilesChk, _ := newFlatCheck(clip, i18n.T("settings.clipboard.files"), in.ClipFilesEnabled, 380, nil)
 	clipImageChk, _ := newFlatCheck(clip, i18n.T("settings.clipboard.image"), in.ClipImageEnabled, 380, nil)

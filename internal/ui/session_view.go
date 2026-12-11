@@ -456,8 +456,10 @@ func (s *sessionView) setPlaceholder(text string) {
 	}
 }
 
-// connectPromptDelay 点击连接后多久仍未回连就弹出下载提示。
-const connectPromptDelay = 5 * time.Second
+// connectPromptDelay 进入「等待回连」阶段后多久仍未回连就弹出下载提示。
+// 注意：不计入受控端下发耗时（SMB 拷贝 + 服务创建可能超过 20 秒），
+// 否则会在仍在部署时误报连接失败，诱导用户取消后产生陈旧 agent 反复回连。
+const connectPromptDelay = 25 * time.Second
 
 // startConnect 发起会话：登记连接参数、下发部署并等待 agent 回连。
 func (s *sessionView) startConnect(user, pass string) {
@@ -660,31 +662,41 @@ func (s *sessionView) startConnect(user, pass string) {
 
 		s.waitConnectedFor(app)
 	}()
-
-	// 20 秒仍未回连就弹出下载兜底提示；关闭后主控端继续等待，不影响迟到的 agent。
-	go func() {
-		timer := time.NewTimer(connectPromptDelay)
-		defer timer.Stop()
-		<-timer.C
-		if app.closing.Load() {
-			return
-		}
-		app.ui(func() {
-			s.showDownloadPrompt(i18n.T("connect.manual.timeoutTitle"),
-				i18n.T("connect.manual.timeoutText"))
-		})
-	}()
 }
 
 // waitConnectedFor 等待目标机回连或用户取消。
 // 期间不能把 connecting 置 false，否则迟到的 agent 会被 matchSession 当成「未知来源」拒绝。
+// 兜底提示从进入本阶段开始计时：此前的下发耗时不应算作等待超时。
 func (s *sessionView) waitConnectedFor(app *App) {
+	deadline := time.Now().Add(connectPromptDelay)
+	prompted := false
+	lastSec := -1
 	for !s.viewer.IsActive() && !app.closing.Load() {
 		s.connMu.Lock()
 		still := s.connecting
 		s.connMu.Unlock()
 		if !still {
 			return
+		}
+		remaining := int(time.Until(deadline).Seconds() + 0.999)
+		if remaining < 0 {
+			remaining = 0
+		}
+		if !prompted && remaining != lastSec {
+			lastSec = remaining
+			sec := fmt.Sprint(remaining)
+			app.ui(func() {
+				if s.isActive() {
+					app.setStatus(i18n.T("status.waitingAgent", "ip", s.dev.IP, "sec", sec))
+				}
+			})
+		}
+		if !prompted && remaining == 0 {
+			prompted = true
+			app.ui(func() {
+				s.showDownloadPrompt(i18n.T("connect.manual.timeoutTitle"),
+					i18n.T("connect.manual.timeoutText"))
+			})
 		}
 		time.Sleep(300 * time.Millisecond)
 	}

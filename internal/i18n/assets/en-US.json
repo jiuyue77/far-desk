@@ -264,7 +264,7 @@
   "local.random": "Random",
   "local.pairKey.random": "Random",
   "local.pairKey.custom": "Custom",
-  "local.pairKey.regen": "↻",
+  "local.pairKey.regen": "Regenerate",
   "local.port": "Control Port",
   "local.enable": "Start at boot and allow connections anytime (unattended)",
   "local.status.on": "Status: listening (port {port})",

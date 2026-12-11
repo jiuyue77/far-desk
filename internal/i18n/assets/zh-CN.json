@@ -264,7 +264,7 @@
   "local.random": "随机生成",
   "local.pairKey.random": "随机生成",
   "local.pairKey.custom": "自定义",
-  "local.pairKey.regen": "↻",
+  "local.pairKey.regen": "重新生成",
   "local.port": "控制端口",
   "local.enable": "开机自启并允许随时被控（无人值守）",
   "local.status.on": "状态：监听中（端口 {port}）",

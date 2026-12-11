@@ -58,18 +58,19 @@ type textBinding struct {
 
 // App 应用状态
 type App struct {
-	mw        *walk.MainWindow
-	topbar    *walk.Composite
-	cmdbar    *walk.Composite
-	bar       *walk.Composite
-	icon      *walk.Icon
-	brand     *brandWidget
-	pill      *statusPill
-	search    *walk.LineEdit
-	emptyView *emptyStateView
-	card      *walk.Composite
-	cardGrid  *walk.GridLayout
-	filter    string
+	mw          *walk.MainWindow
+	topbar      *walk.Composite
+	cmdbar      *walk.Composite
+	bar         *walk.Composite
+	icon        *walk.Icon
+	brand       *brandWidget
+	pill        *statusPill
+	search      *walk.LineEdit
+	searchFrame *walk.Composite
+	emptyView   *emptyStateView
+	card        *walk.Composite
+	cardGrid    *walk.GridLayout
+	filter      string
 
 	settings    store.Settings
 	devices     *devmgr.Manager
@@ -355,8 +356,8 @@ func (a *App) buildWindow() error {
 	}
 	top.SetName("topbar")
 	topHBox := walk.NewHBoxLayout()
-	topHBox.SetMargins(walk.Margins{HNear: 16, VNear: 10, HFar: 12, VFar: 10})
-	topHBox.SetSpacing(10)
+	topHBox.SetMargins(walk.Margins{HNear: 12, VNear: 10, HFar: 10, VFar: 10})
+	topHBox.SetSpacing(8)
 	top.SetLayout(topHBox)
 	if err := top.SetMinMaxSize(walk.Size{Height: 52}, walk.Size{Height: 52}); err != nil {
 		return err
@@ -366,12 +367,12 @@ func (a *App) buildWindow() error {
 	if a.brand, err = newBrandWidget(top); err != nil {
 		return err
 	}
-	_ = a.brand.SetMinMaxSize(walk.Size{Width: 140, Height: 32}, walk.Size{Width: 140, Height: 32})
+	_ = a.brand.SetMinMaxSize(walk.Size{Width: 120, Height: 32}, walk.Size{Width: 120, Height: 32})
 
 	if a.pill, err = newStatusPill(top); err != nil {
 		return err
 	}
-	_ = a.pill.SetMinMaxSize(walk.Size{Width: 128, Height: 32}, walk.Size{Width: 128, Height: 32})
+	_ = a.pill.SetMinMaxSize(walk.Size{Width: 104, Height: 32}, walk.Size{Width: 104, Height: 32})
 	_ = a.pill.SetToolTipText(i18n.T("app.listening", "port", fmt.Sprint(a.settings.ListenPort), "dataPort", fmt.Sprint(a.settings.DataPort)))
 
 	if _, err = walk.NewHSpacer(top); err != nil {
@@ -388,9 +389,10 @@ func (a *App) buildWindow() error {
 	searchBox.SetMargins(walk.Margins{HNear: 1, VNear: 1, HFar: 1, VFar: 1})
 	searchBox.SetSpacing(0)
 	searchFrame.SetLayout(searchBox)
-	if err := searchFrame.SetMinMaxSize(walk.Size{Width: 240, Height: 32}, walk.Size{Width: 240, Height: 32}); err != nil {
+	if err := searchFrame.SetMinMaxSize(walk.Size{Width: 156, Height: 32}, walk.Size{Width: 224, Height: 32}); err != nil {
 		return err
 	}
+	a.searchFrame = searchFrame
 	if _, err = newSearchIconWidget(searchFrame); err != nil {
 		return err
 	}
@@ -399,7 +401,7 @@ func (a *App) buildWindow() error {
 		return err
 	}
 	removeEditEdges(edit.Handle())
-	_ = edit.SetMinMaxSize(walk.Size{Width: 206, Height: 22}, walk.Size{Width: 206, Height: 22})
+	_ = edit.SetMinMaxSize(walk.Size{Width: 122, Height: 22}, walk.Size{Width: 186, Height: 22})
 	setCueBanner(edit, i18n.T("home.search"))
 	edit.TextChanged().Attach(func() { a.setFilter(edit.Text()) })
 	edit.KeyDown().Attach(func(key walk.Key) {
@@ -416,7 +418,7 @@ func (a *App) buildWindow() error {
 	}
 	actionBox := walk.NewHBoxLayout()
 	actionBox.SetMargins(walk.Margins{})
-	actionBox.SetSpacing(8)
+	actionBox.SetSpacing(6)
 	actions.SetLayout(actionBox)
 	if err := actions.SetMinMaxSize(walk.Size{Height: 32}, walk.Size{Height: 32}); err != nil {
 		return err
@@ -537,6 +539,10 @@ func (a *App) buildWindow() error {
 	}
 
 	a.buildTreeMenu()
+
+	// 允许窗口缩到比顶部工作台自然宽度更窄：窄宽度下由 adaptTopbar 隐藏次要元素。
+	mw.SizeChanged().Attach(func() { a.adaptTopbar() })
+	_ = mw.SetMinMaxSize(walk.Size{Width: 680, Height: 500}, walk.Size{})
 
 	mw.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
 		a.closing.Store(true)
@@ -1756,6 +1762,7 @@ func (a *App) sessionList() []*sessionView {
 func (a *App) buildChrome() {
 	a.mw.ToolBar().SetVisible(false)
 	a.buildButtonBar()
+	a.adaptTopbar()
 }
 
 // buildButtonBar 顶部工作台操作区：添加分组、添加设备与设置。
@@ -1773,17 +1780,42 @@ func (a *App) buildButtonBar() {
 		{"tb.addPair", "link", false, a.addPairDevice, a.actAddPair},
 	}
 	for _, op := range ops {
-		btn, err := newFlatButtonIconSized(a.bar, i18n.T(op.key), op.icon, op.primary, 108, 32, op.fn)
+		btn, err := newFlatButtonIconSized(a.bar, i18n.T(op.key), op.icon, op.primary, 96, 32, op.fn)
 		if err != nil {
 			continue
 		}
 		a.tbButtons = append(a.tbButtons, tbButton{btn: btn, act: op.act, key: op.key})
 	}
-	if btn, err := newFlatIconButton(a.bar, "monitor", 32, 32, i18n.T("tb.local"), a.openLocal); err == nil {
+	if btn, err := newFlatIconButton(a.bar, "monitor", 30, 32, i18n.T("tb.local"), a.openLocal); err == nil {
 		a.localBtn = btn
 	}
-	if btn, err := newFlatIconButton(a.bar, "settings", 32, 32, i18n.T("tb.settings"), a.openSettings); err == nil {
+	if btn, err := newFlatIconButton(a.bar, "settings", 30, 32, i18n.T("tb.settings"), a.openSettings); err == nil {
 		a.settingsBtn = btn
+	}
+}
+
+// adaptTopbar 按窗口宽度隐藏次要元素：窗口缩窄时先隐藏搜索框，再隐藏在线胶囊，
+// 保证品牌与操作按钮始终完整可见（否则布局最小宽度会把窗口撑住，用户无法继续缩窄）。
+func (a *App) adaptTopbar() {
+	if a.mw == nil || a.topbar == nil || a.pill == nil || a.searchFrame == nil {
+		return
+	}
+	width := walk.IntTo96DPI(int(a.mw.ClientBoundsPixels().Width), a.mw.DPI())
+	// 阈值高于当前布局最小宽度：先隐藏搜索框释放宽度，窗口才能继续缩窄；
+	// 最小宽度处再隐藏在线胶囊，保证剩下的品牌与操作按钮不被裁切。
+	showPill := width >= 700
+	showSearch := width >= 850
+	changed := false
+	if a.pill.Visible() != showPill {
+		a.pill.SetVisible(showPill)
+		changed = true
+	}
+	if a.searchFrame.Visible() != showSearch {
+		a.searchFrame.SetVisible(showSearch)
+		changed = true
+	}
+	if changed {
+		a.topbar.RequestLayout()
 	}
 }
 

@@ -142,9 +142,8 @@ func resolvePalette(mode string) themePalette {
 }
 
 const (
-	spiGetHighContrast        = 0x0042
-	spiGetClientAreaAnimation = 0x1042
-	highContrastOn            = 0x00000001
+	spiGetHighContrast = 0x0042
+	highContrastOn     = 0x00000001
 )
 
 type highContrastInfo struct {
@@ -194,17 +193,6 @@ func highContrastPalette() themePalette {
 		BarText:       text,
 		BarHover:      highlight,
 	}
-}
-
-func animationsEnabled() bool {
-	var enabled int32
-	ok, _, _ := procSystemParametersInfoW.Call(
-		spiGetClientAreaAnimation,
-		0,
-		uintptr(unsafe.Pointer(&enabled)),
-		0,
-	)
-	return ok != 0 && enabled != 0
 }
 
 // systemPrefersDark 读取系统「应用主题」设置，缺省按浅色处理。
@@ -677,9 +665,7 @@ type flatButton struct {
 	primary     bool
 	overlay     bool // 深色悬浮工具条上的浅色按钮
 	enabled     bool
-	hover       bool
 	hoverAmount float64
-	hoverGen    uint64
 	pressed     bool
 	onClick     func()
 }
@@ -744,7 +730,11 @@ func newFlatButtonStyle(parent walk.Container, text string, primary, overlay boo
 
 	cw.MouseMove().Attach(func(x, y int, button walk.MouseButton) {
 		b.setHovered(true)
-		b.trackHover()
+	})
+	installMouseLeaveHandler(cw.Handle(), func() {
+		if !cw.IsDisposed() {
+			b.setHovered(false)
+		}
 	})
 	cw.MouseDown().Attach(func(x, y int, button walk.MouseButton) {
 		if button != walk.LeftButton || !b.enabled {
@@ -1215,9 +1205,10 @@ func (e *emptyStateView) paint(canvas *walk.Canvas, bounds walk.Rectangle) error
 }
 
 var (
-	focusPrevMu       sync.Mutex
-	focusPrev         = map[win.HWND]uintptr{}
-	focusLostHandlers = map[win.HWND]func(){}
+	focusPrevMu        sync.Mutex
+	focusPrev          = map[win.HWND]uintptr{}
+	focusLostHandlers  = map[win.HWND]func(){}
+	mouseLeaveHandlers = map[win.HWND]func(){}
 )
 
 var focusWndProcPtr = syscall.NewCallback(focusWndProc)
@@ -1243,6 +1234,14 @@ func installFocusLostHandler(hwnd win.HWND, handler func()) {
 	focusPrevMu.Unlock()
 }
 
+// installMouseLeaveHandler 在鼠标离开自绘控件时回调（Walk 未暴露 MouseLeave 事件）。
+func installMouseLeaveHandler(hwnd win.HWND, handler func()) {
+	installFocusRedraw(hwnd)
+	focusPrevMu.Lock()
+	mouseLeaveHandlers[hwnd] = handler
+	focusPrevMu.Unlock()
+}
+
 func focusWndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
 	if msg == win.WM_SETFOCUS || msg == win.WM_KILLFOCUS {
 		win.InvalidateRect(hwnd, nil, false)
@@ -1250,11 +1249,25 @@ func focusWndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
 	focusPrevMu.Lock()
 	prev := focusPrev[hwnd]
 	onLostFocus := focusLostHandlers[hwnd]
+	onMouseLeave := mouseLeaveHandlers[hwnd]
 	if msg == win.WM_NCDESTROY {
 		delete(focusPrev, hwnd)
 		delete(focusLostHandlers, hwnd)
+		delete(mouseLeaveHandlers, hwnd)
 	}
 	focusPrevMu.Unlock()
+	// 只有登记过离开通知的窗口才需要跟踪，避免给普通控件增加额外消息开销。
+	if msg == win.WM_MOUSEMOVE && onMouseLeave != nil {
+		// 每次进入客户区后系统只发送一次 WM_MOUSELEAVE，需要重新登记。
+		win.TrackMouseEvent(&win.TRACKMOUSEEVENT{
+			CbSize:    uint32(unsafe.Sizeof(win.TRACKMOUSEEVENT{})),
+			DwFlags:   win.TME_LEAVE,
+			HwndTrack: hwnd,
+		})
+	}
+	if msg == win.WM_MOUSELEAVE && onMouseLeave != nil {
+		onMouseLeave()
+	}
 	if (msg == win.WM_KILLFOCUS || msg == win.WM_NCDESTROY) && onLostFocus != nil {
 		onLostFocus()
 	}
@@ -1288,96 +1301,16 @@ func drawFocusRing(hdc windows.Handle, hwnd win.HWND, x, y, w, h, radius int, ac
 	view.StrokeRoundRect(hdc, x, y, w, h, radius, 2, uint32(blendColor(accent, back, 0.4)))
 }
 
-// trackHoverAfterMove 光标离开控件后清除悬停态（Walk 未暴露 MouseLeave 事件）。
-func trackHoverAfterMove(cw *walk.CustomWidget, hover *bool) {
-	time.AfterFunc(300*time.Millisecond, func() {
-		if cw.IsDisposed() {
-			return
-		}
-		var pt win.POINT
-		if !win.GetCursorPos(&pt) {
-			return
-		}
-		var r win.RECT
-		if !win.GetWindowRect(cw.Handle(), &r) {
-			return
-		}
-		inside := int(pt.X) >= int(r.Left) && int(pt.X) < int(r.Right) &&
-			int(pt.Y) >= int(r.Top) && int(pt.Y) < int(r.Bottom)
-		cw.Synchronize(func() {
-			if cw.IsDisposed() || *hover == inside {
-				return
-			}
-			*hover = inside
-			cw.Invalidate()
-		})
-	})
-}
-
 func (b *flatButton) setHovered(hover bool) {
-	if b.hover == hover {
-		return
-	}
-	b.hover = hover
-	target := 0.0
+	amount := 0.0
 	if hover {
-		target = 1
+		amount = 1
 	}
-	if activePalette.HighContrast || !animationsEnabled() {
-		b.hoverAmount = target
-		b.Invalidate()
+	if b.hoverAmount == amount {
 		return
 	}
-	b.hoverGen++
-	generation := b.hoverGen
-	start := b.hoverAmount
-	started := time.Now()
-	var step func()
-	step = func() {
-		if b.CustomWidget.IsDisposed() || b.hoverGen != generation {
-			return
-		}
-		progress := float64(time.Since(started)) / float64(160*time.Millisecond)
-		if progress > 1 {
-			progress = 1
-		}
-		eased := 1 - (1-progress)*(1-progress)
-		b.hoverAmount = start + (target-start)*eased
-		b.Invalidate()
-		if progress < 1 {
-			time.AfterFunc(16*time.Millisecond, func() {
-				if b.CustomWidget.IsDisposed() {
-					return
-				}
-				b.Synchronize(step)
-			})
-		}
-	}
-	step()
-}
-
-func (b *flatButton) trackHover() {
-	time.AfterFunc(300*time.Millisecond, func() {
-		cw := b.CustomWidget
-		if cw.IsDisposed() {
-			return
-		}
-		var pt win.POINT
-		if !win.GetCursorPos(&pt) {
-			return
-		}
-		var r win.RECT
-		if !win.GetWindowRect(cw.Handle(), &r) {
-			return
-		}
-		inside := int(pt.X) >= int(r.Left) && int(pt.X) < int(r.Right) &&
-			int(pt.Y) >= int(r.Top) && int(pt.Y) < int(r.Bottom)
-		cw.Synchronize(func() {
-			if !cw.IsDisposed() {
-				b.setHovered(inside)
-			}
-		})
-	})
+	b.hoverAmount = amount
+	b.Invalidate()
 }
 
 func (b *flatButton) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
@@ -1502,7 +1435,12 @@ func newFlatCheck(parent walk.Container, text string, checked bool, width int, o
 			b.hover = true
 			cw.Invalidate()
 		}
-		b.trackHover()
+	})
+	installMouseLeaveHandler(cw.Handle(), func() {
+		if !cw.IsDisposed() && b.hover {
+			b.hover = false
+			cw.Invalidate()
+		}
 	})
 	cw.MouseUp().Attach(func(x, y int, button walk.MouseButton) {
 		if button != walk.LeftButton || !b.enabled {
@@ -1567,10 +1505,6 @@ func (b *flatCheck) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 	return nil
 }
 
-func (b *flatCheck) trackHover() {
-	trackHoverAfterMove(b.CustomWidget, &b.hover)
-}
-
 // Checked 返回当前勾选状态。
 func (b *flatCheck) Checked() bool { return b.checked }
 
@@ -1632,7 +1566,12 @@ func newFlatSelect(parent walk.Container, items []string, selected int, onChange
 			s.hover = true
 			cw.Invalidate()
 		}
-		s.trackHover()
+	})
+	installMouseLeaveHandler(cw.Handle(), func() {
+		if !cw.IsDisposed() && s.hover {
+			s.hover = false
+			cw.Invalidate()
+		}
 	})
 	cw.MouseUp().Attach(func(x, y int, button walk.MouseButton) {
 		if button != walk.LeftButton || !s.enabled {
@@ -1760,10 +1699,6 @@ func (s *flatSelect) step(delta int) {
 	if s.onChange != nil {
 		s.onChange(next)
 	}
-}
-
-func (s *flatSelect) trackHover() {
-	trackHoverAfterMove(s.CustomWidget, &s.hover)
 }
 
 // clampIndex 把当前索引夹取到合法范围（空列表归 0）。
