@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"fardesk/internal/dvc"
 	"fardesk/internal/mf"
 	"fardesk/internal/proto"
 	"fardesk/internal/xfer"
@@ -211,6 +212,10 @@ func (v *Viewer) Handle(c proto.FrameConn, hello *proto.Hello) error {
 	v.agentVer = hello.Agent
 	v.caps = hello.Caps
 	v.decMask = localDecoderMask()
+	// 动态通道按能力交集门控；未置位时对端打开请求一律拒绝。
+	dyn := dvc.New(func(f *proto.Frame) error { return c.WriteFrame(f) },
+		v.caps.Has(proto.CapsDynamicChannel), dvc.SideViewer)
+	defer dyn.Close()
 
 	v.drainInbox()
 	v.inputs.clear()
@@ -242,7 +247,7 @@ func (v *Viewer) Handle(c proto.FrameConn, hello *proto.Hello) error {
 		}()
 	}
 
-	err := v.readLoop(c, st)
+	err := v.readLoop(c, st, dyn)
 	// 先停掉媒体读取协程再释放解码器，避免它们仍在解帧时访问已关闭的解码器。
 	close(done)
 	wg.Wait()
@@ -264,7 +269,7 @@ func (v *Viewer) Handle(c proto.FrameConn, hello *proto.Hello) error {
 	return err
 }
 
-func (v *Viewer) readLoop(c proto.FrameConn, st *connStats) error {
+func (v *Viewer) readLoop(c proto.FrameConn, st *connStats, dyn *dvc.Hub) error {
 	vs := &videoState{}
 	for {
 		f, err := c.ReadFrame()
@@ -318,6 +323,8 @@ func (v *Viewer) readLoop(c proto.FrameConn, st *connStats) error {
 						v.OnEncoderInfo(info)
 					}
 				}
+			case proto.CtrlDynOpen, proto.CtrlDynAccept, proto.CtrlDynReject, proto.CtrlDynClose:
+				dyn.HandleControl(f.Type, f.Payload)
 			}
 		case proto.ChanVideo:
 			v.handleVideoFrame(f, st, vs)
@@ -355,6 +362,8 @@ func (v *Viewer) readLoop(c proto.FrameConn, st *connStats) error {
 			}
 		case proto.ChanAudio:
 			v.handleAudioFrame(f)
+		case proto.ChanDyn:
+			dyn.HandleData(f.Payload)
 		}
 	}
 }

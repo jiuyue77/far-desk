@@ -28,6 +28,7 @@ import (
 	"fardesk/internal/audio"
 	"fardesk/internal/capture"
 	"fardesk/internal/clipboard"
+	"fardesk/internal/dvc"
 	"fardesk/internal/encode"
 	"fardesk/internal/input"
 	"fardesk/internal/mf"
@@ -423,6 +424,9 @@ func run() {
 	sessionRate.Store(int64(info.RateKBps))
 	sessionLimiter.SetRate(info.RateKBps)
 	log.Printf("会话权限: 0x%x，传输限速: %d KB/s", sessionPerms.Load(), sessionRate.Load())
+	// 动态通道框架：双方能力位图都置位时才允许打开，具体通道类型后续接入。
+	dyn := dvc.New(conn.WriteFrame, info.Caps.Has(proto.CapsDynamicChannel), dvc.SideAgent)
+	defer dyn.Close()
 	// 密码校验通过后再由目标机确认本次连接，避免未认证连接触发弹窗。
 	if !approveConnection(*approve, *server) {
 		log.Printf("本次连接未获目标机批准，已断开")
@@ -576,7 +580,7 @@ func run() {
 				}
 			}
 		}()
-		readCtrl(conn, done, clipW, dataAddr, fpsCh, qualityCh, audioCh, resizeCh, displayCh, encoderCh)
+		readCtrl(conn, done, clipW, dataAddr, dyn, fpsCh, qualityCh, audioCh, resizeCh, displayCh, encoderCh)
 	}()
 
 	// 光标位置独立上报：16ms（约 60Hz）采样、变化即发，不经过采集/编码主循环。
@@ -1025,7 +1029,7 @@ func run() {
 	}
 }
 
-func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher, dataAddr string,
+func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher, dataAddr string, dyn *dvc.Hub,
 	fpsCh, qualityCh chan<- int, audioCh chan<- bool, resizeCh chan<- [2]int, displayCh chan<- int,
 	encoderCh chan<- [2]byte) {
 	for {
@@ -1152,6 +1156,11 @@ func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher,
 			}()
 		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlTool:
 			handleToolRequest(conn, f.Payload)
+		case f.Chan == proto.ChanDyn:
+			dyn.HandleData(f.Payload)
+		case f.Chan == proto.ChanCtrl && (f.Type == proto.CtrlDynOpen || f.Type == proto.CtrlDynAccept ||
+			f.Type == proto.CtrlDynReject || f.Type == proto.CtrlDynClose):
+			dyn.HandleControl(f.Type, f.Payload)
 		case f.Chan == proto.ChanInput:
 			handleInput(f)
 		case f.Chan == proto.ChanClip && f.Type == proto.ClipText:

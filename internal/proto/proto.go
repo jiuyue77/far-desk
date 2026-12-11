@@ -31,6 +31,8 @@ const (
 	ChanClip   uint8 = 4
 	ChanCursor uint8 = 5
 	ChanAudio  uint8 = 6
+	// ChanDyn 动态通道承载，Payload 子头为 ChannelID(2) + Type(1) + 数据。
+	ChanDyn uint8 = 7
 )
 
 // ctrl 通道消息类型
@@ -61,6 +63,11 @@ const (
 	CtrlToolResult    uint8 = 24 // agent → viewer，JSON ToolResponse：工具箱执行结果
 	CtrlSetEncoder    uint8 = 25 // viewer → agent，mode(1) decoders(1)：0=JPEG 1=自动，decoders 为解码能力掩码
 	CtrlEncoderInfo   uint8 = 26 // agent → viewer，JSON EncoderInfo：最终采用的编码方式
+	// 27/28 为已废弃的 RDP 前置消息，29 预留给 CtrlCapabilities。
+	CtrlDynOpen   uint8 = 30 // 发起方 → 对端，JSON DynOpen：申请打开动态通道
+	CtrlDynAccept uint8 = 31 // 对端 → 发起方，JSON DynReply：接受
+	CtrlDynReject uint8 = 32 // 对端 → 发起方，JSON DynReply：拒绝并附原因
+	CtrlDynClose  uint8 = 33 // 双向，JSON DynReply：关闭通道
 )
 
 // DefaultControlPort 无人值守受控端默认控制端口（直连入口，与主控端监听端口区分）。
@@ -87,6 +94,40 @@ type EncoderInfo struct {
 	Height   int    `json:"height,omitempty"`
 	Bitrate  int    `json:"bitrate,omitempty"`
 	Reason   string `json:"reason,omitempty"`
+}
+
+// DynOpen 动态通道打开请求：ChannelID 由发起方分配（主控端奇数、受控端偶数），
+// Name 是通道的唯一语义标识，Attrs 由具体通道类型解释。
+type DynOpen struct {
+	ID    uint16            `json:"id"`
+	Name  string            `json:"name"`
+	Attrs map[string]string `json:"attrs,omitempty"`
+}
+
+// DynReply 动态通道接受/拒绝/关闭响应，Reason 仅在拒绝时携带。
+type DynReply struct {
+	ID     uint16 `json:"id"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// DynHeaderSize 动态通道数据子头：ChannelID(2) + Type(1)。
+const DynHeaderSize = 3
+
+// EncodeDyn 组装动态通道数据负载。
+func EncodeDyn(id uint16, typ uint8, data []byte) []byte {
+	p := make([]byte, DynHeaderSize+len(data))
+	binary.BigEndian.PutUint16(p[0:2], id)
+	p[2] = typ
+	copy(p[DynHeaderSize:], data)
+	return p
+}
+
+// DecodeDyn 解析动态通道数据负载。
+func DecodeDyn(p []byte) (id uint16, typ uint8, data []byte, ok bool) {
+	if len(p) < DynHeaderSize {
+		return 0, 0, nil, false
+	}
+	return binary.BigEndian.Uint16(p[0:2]), p[2], p[DynHeaderSize:], true
 }
 
 // 媒体旁路连接握手标识：MAGIC(4) + 令牌(32)，与文件数据旁路共用数据端口。
