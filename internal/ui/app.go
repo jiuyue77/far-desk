@@ -75,7 +75,7 @@ type App struct {
 	devices     *devmgr.Manager
 	tree        *deviceTree
 	treeView    *walk.TreeView
-	status      *walk.Label
+	status      *statusText
 	info        *walk.LinkLabel
 	quality     *walk.Label
 	settingsBtn *flatButton
@@ -394,7 +394,8 @@ func (a *App) buildWindow() error {
 	}
 	card.SetName("card")
 	cardGrid := walk.NewGridLayout()
-	cardGrid.SetMargins(walk.Margins{})
+	// 设备树与空状态都留出内边距，行选中底色不再贴到卡片描边上。
+	cardGrid.SetMargins(walk.Margins{HNear: 6, VNear: 6, HFar: 6, VFar: 6})
 	cardGrid.SetSpacing(0)
 	card.SetLayout(cardGrid)
 	a.card = card
@@ -444,7 +445,8 @@ func (a *App) buildWindow() error {
 	if err := footer.SetMinMaxSize(walk.Size{Height: 30}, walk.Size{Height: 30}); err != nil {
 		return err
 	}
-	if a.status, err = walk.NewLabel(footer); err != nil {
+	// 状态文字用自绘控件：Walk 的左对齐 static 不会增长，长状态会被截断成省略号。
+	if a.status, err = newStatusText(footer); err != nil {
 		return err
 	}
 	if a.info, err = walk.NewLinkLabel(footer); err != nil {
@@ -453,9 +455,6 @@ func (a *App) buildWindow() error {
 	if a.quality, err = walk.NewLabel(footer); err != nil {
 		return err
 	}
-	// 状态文字可能很长（如策略修复结果），允许省略，否则会把窗口最小宽度
-	// 撑到文本宽度，导致窗口无法缩小。
-	_ = a.status.SetEllipsisMode(walk.EllipsisEnd)
 	// 中间段只展示关键指标，且整段做成链接：点击后弹出完整连接详情。
 	_ = a.info.SetToolTipText(i18n.T("status.infoTooltip"))
 	a.info.LinkActivated().Attach(func(*walk.LinkLabelLink) {
@@ -465,15 +464,6 @@ func (a *App) buildWindow() error {
 	})
 	if err := a.quality.SetTextAlignment(walk.AlignFar); err != nil {
 		return err
-	}
-	// 状态文字占主要宽度，指标与质量靠右。
-	for _, sf := range []struct {
-		w     walk.Widget
-		ratio int
-	}{{a.status, 3}, {a.info, 2}, {a.quality, 1}} {
-		if err := footHBox.SetStretchFactor(sf.w, sf.ratio); err != nil {
-			return err
-		}
 	}
 	a.setStatus(i18n.T("app.listening", "port", fmt.Sprint(a.settings.ListenPort), "dataPort", fmt.Sprint(a.settings.DataPort)))
 
@@ -2017,7 +2007,7 @@ func (a *App) ui(fn func()) {
 
 func (a *App) setStatus(s string) {
 	if a.status != nil {
-		_ = a.status.SetText(s)
+		a.status.SetText(s)
 	}
 }
 

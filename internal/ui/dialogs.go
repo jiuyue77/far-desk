@@ -55,7 +55,8 @@ func newDialogScaffoldForm(owner walk.Form, title string, width, height int, res
 }
 
 // sectionCard 创建现代化卡片分区：强调竖条 + 标题 + 分隔线 + 内容区。
-// 返回的容器可直接添加字段行。
+// 返回的容器可直接添加字段行；title 为空时不画标题与分隔线，
+// 供只有一张卡片的对话框使用，避免与标题栏文字重复。
 func sectionCard(parent walk.Container, title string) *walk.Composite {
 	card, err := walk.NewComposite(parent)
 	if err != nil {
@@ -66,7 +67,9 @@ func sectionCard(parent walk.Container, title string) *walk.Composite {
 	vb.SetMargins(walk.Margins{HNear: 14, VNear: 8, HFar: 14, VFar: 10})
 	vb.SetSpacing(6)
 	card.SetLayout(vb)
-
+	if title == "" {
+		return card
+	}
 	head, err := walk.NewComposite(card)
 	if err != nil {
 		return card
@@ -226,7 +229,7 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 	if dlg == nil {
 		return res
 	}
-	card := sectionCard(dlg, i18n.T(titleKey))
+	card := sectionCard(dlg, "")
 
 	nameCell, ipCell := fieldPair(card, i18n.T("device.field.name"), i18n.T("device.field.ip"))
 	nameEdit, _ := newFieldEdit(nameCell)
@@ -273,8 +276,9 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 	portEdit.SetText(strconv.Itoa(port))
 
 	codeEdit, _ := newFieldEdit(fieldStack(card, i18n.T("device.field.code")))
+	codeUnset := dev.DeviceCode == ""
 	codeText := dev.DeviceCode
-	if codeText == "" {
+	if codeUnset {
 		codeText = i18n.T("device.code.unset")
 	}
 	codeEdit.SetText(codeText)
@@ -323,6 +327,10 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 	})
 
 	themeAll(dlg, activePalette)
+	// 主题会统一重置输入框文字色：未获取到设备码时改回次要色，与真实设备码区分。
+	if codeUnset {
+		codeEdit.SetTextColor(activePalette.Dim)
+	}
 	dlg.Run()
 	res.Device = result
 	res.Password = password
@@ -340,7 +348,7 @@ func showLocalDialog(owner walk.Form, st agent.UnattendedStatus) (enabled bool, 
 	if dlg == nil {
 		return enabled, pairKey, port, false
 	}
-	card := sectionCard(dlg, i18n.T("local.title"))
+	card := sectionCard(dlg, "")
 
 	copyRow(card, i18n.T("local.code"), agent.DeviceCode())
 
@@ -355,13 +363,13 @@ func showLocalDialog(owner walk.Form, st agent.UnattendedStatus) (enabled bool, 
 	// 自定义模式才允许手工输入，避免误改输入框导致已配对的主控端连不上。
 	modeSel, _ := newFlatSelect(keyRow,
 		[]string{i18n.T("local.pairKey.random"), i18n.T("local.pairKey.custom")}, 0, nil)
-	_ = modeSel.SetMinMaxSize(walk.Size{Width: 128, Height: 30}, walk.Size{Width: 128, Height: 30})
+	_ = modeSel.SetMinMaxSize(walk.Size{Width: 128, Height: 26}, walk.Size{Width: 128, Height: 26})
 	keyEdit, _ := newFieldEdit(keyRow)
 	if frame, ok := keyEdit.Parent().(walk.Widget); ok {
 		_ = keyBox.SetStretchFactor(frame, 1)
 	}
 	_ = keyEdit.SetToolTipText(i18n.T("local.pairKey.tip"))
-	regenBtn, _ := newFlatButtonSized(keyRow, i18n.T("local.pairKey.regen"), false, 34, 30, func() {
+	regenBtn, _ := newFlatButtonSized(keyRow, i18n.T("local.pairKey.regen"), false, 34, 26, func() {
 		keyEdit.SetText(agent.NewPairKey())
 	})
 	modeIdx := 1
@@ -373,19 +381,15 @@ func showLocalDialog(owner walk.Form, st agent.UnattendedStatus) (enabled bool, 
 	modeSel.SetCurrentIndex(modeIdx)
 	keyEdit.SetText(keyText)
 	applyKeyMode := func(regenerate bool) {
-		if modeSel.CurrentIndex() == 0 {
-			if regenerate {
-				keyEdit.SetText(agent.NewPairKey())
-			}
-			_ = keyEdit.SetReadOnly(true)
-			if regenBtn != nil {
-				regenBtn.SetActive(true)
-			}
-			return
+		readOnly := modeSel.CurrentIndex() == 0
+		if readOnly && regenerate {
+			keyEdit.SetText(agent.NewPairKey())
 		}
-		_ = keyEdit.SetReadOnly(false)
+		_ = keyEdit.SetReadOnly(readOnly)
+		// 只读状态切换后同步底色，与可编辑状态保持可辨认的差异。
+		keyEdit.SetBackground(themeBrush(fieldBg(activePalette, readOnly)))
 		if regenBtn != nil {
-			regenBtn.SetActive(false)
+			regenBtn.SetActive(readOnly)
 		}
 	}
 	modeSel.SetOnChange(func(int) { applyKeyMode(true) })
@@ -446,7 +450,7 @@ func showGroupDialog(owner walk.Form, title, name string, lib devmgr.Library, pa
 	if dlg == nil {
 		return "", "", false
 	}
-	card := sectionCard(dlg, title)
+	card := sectionCard(dlg, "")
 
 	nameEdit, _ := newFieldEdit(fieldStack(card, i18n.T("group.field.name")))
 	nameEdit.SetText(name)
@@ -488,7 +492,7 @@ func showCredentials(owner walk.Form, ip, user string) (string, string, bool) {
 	if dlg == nil {
 		return "", "", false
 	}
-	card := sectionCard(dlg, i18n.T("connect.credentials.title"))
+	card := sectionCard(dlg, "")
 
 	if hint, err := walk.NewLabel(card); err == nil {
 		hint.SetName("dim")
@@ -524,7 +528,7 @@ func showCredentials(owner walk.Form, ip, user string) (string, string, bool) {
 
 // showSettings 设置对话框。
 func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
-	dlg, vb := newDialogScaffold(owner, i18n.T("settings.title"), 460, 730)
+	dlg, vb := newDialogScaffold(owner, i18n.T("settings.title"), 500, 860)
 	if dlg == nil {
 		return in, false
 	}
@@ -548,7 +552,7 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	display := make([]string, len(langs))
 	langIdx := 0
 	for i, l := range langs {
-		display[i] = l
+		display[i] = i18n.DisplayName(l)
 		if l == in.Language {
 			langIdx = i
 		}
@@ -571,10 +575,14 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	dataEdit, _ := newFieldEdit(dataCell)
 	dataEdit.SetText(strconv.Itoa(in.DataPort))
 
-	probeCell, transportCell := fieldPair(conn, i18n.T("settings.probeInterval"), i18n.T("settings.transport"))
+	probeCell, maxCell := fieldPair(conn, i18n.T("settings.probeInterval"), i18n.T("settings.maxSessions"))
 	probeEdit, _ := newFieldEdit(probeCell)
 	probeEdit.SetText(strconv.Itoa(in.ProbeIntervalSec))
-	transportCombo, _ := newFlatSelect(transportCell, nil, 0, nil)
+	maxEdit, _ := newFieldEdit(maxCell)
+	maxEdit.SetText(strconv.Itoa(in.MaxSessions))
+
+	// 传输协议选项文字较长（如「自动（QUIC → UDP → TCP）」），独占整行避免被省略号截断。
+	transportCombo, _ := newFlatSelect(fieldStack(conn, i18n.T("settings.transport")), nil, 0, nil)
 	transports := []string{"tcp", "udp", "quic", "auto"}
 	transportCombo.SetItems([]string{
 		i18n.T("settings.transport.tcp"),
@@ -660,9 +668,6 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	}
 	encoderCombo.SetCurrentIndex(encoderIdx)
 	encoderCombo.SetToolTipText(i18n.T("settings.encoder.tip"))
-
-	maxEdit, _ := newFieldEdit(fieldStack(conn, i18n.T("settings.maxSessions")))
-	maxEdit.SetText(strconv.Itoa(in.MaxSessions))
 
 	audioChk, _ := newFlatCheck(disp, i18n.T("settings.audio"), in.AudioEnabled, 380, nil)
 
@@ -900,7 +905,7 @@ func showDetails(owner walk.Form, get func() session.Details) {
 	if dlg == nil {
 		return
 	}
-	card := sectionCard(dlg, i18n.T("details.title"))
+	card := sectionCard(dlg, "")
 	text, _ := walk.NewTextEdit(card)
 	text.SetReadOnly(true)
 	text.SetText(formatDetails(get()))
@@ -953,7 +958,7 @@ func showManualDialog(s *sessionView, owner walk.Form, title, errText, url strin
 	tip, _ := walk.NewLabel(dlg)
 	tip.SetText(i18n.T("connect.manual.tip"))
 
-	card := sectionCard(dlg, title)
+	card := sectionCard(dlg, "")
 	reason, _ := walk.NewTextEdit(card)
 	reason.SetReadOnly(true)
 	reason.SetText(errText)

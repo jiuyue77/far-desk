@@ -432,6 +432,14 @@ func removeEditEdges(h win.HWND) {
 		win.SWP_NOMOVE|win.SWP_NOSIZE|win.SWP_NOZORDER|win.SWP_FRAMECHANGED)
 }
 
+// fieldBg 输入框底色：只读字段用一层更浅的底色区分，文字颜色保持不变。
+func fieldBg(p themePalette, readOnly bool) walk.Color {
+	if readOnly {
+		return p.Hover
+	}
+	return p.Field
+}
+
 // newFieldEdit 创建带 1px 主题描边的单行输入框：外层 Composite 填充边框色，
 // 内嵌 LineEdit 保留 1px 边距，形成细描边效果。
 func newFieldEdit(parent walk.Container) (*walk.LineEdit, error) {
@@ -474,7 +482,8 @@ func themeWidget(w walk.Window, p themePalette) {
 		c.SetBackground(themeBrush(p.Surface))
 		winui.ApplyTheme(uintptr(c.Handle()), p.Dark)
 	case *walk.LineEdit:
-		c.SetBackground(themeBrush(p.Field))
+		// 只读字段换一层底色，避免与可编辑输入框看起来一样。
+		c.SetBackground(themeBrush(fieldBg(p, c.ReadOnly())))
 		c.SetTextColor(p.Text)
 		removeEditEdges(c.Handle())
 		winui.ApplyTheme(uintptr(c.Handle()), p.Dark)
@@ -788,6 +797,45 @@ func (b *brandWidget) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 	titleH := h * 9 / 16
 	view.DrawTextLeftWeight(hdc, tx, -1, w-tx, titleH+1, fontHeading*dpi/96, "FarDesk", uint32(p.Text), 600)
 	view.DrawTextLeft(hdc, tx, titleH-2*dpi/96, w-tx, h-titleH+2*dpi/96, fontCaption*dpi/96, i18n.T("app.subtitle"), uint32(p.Dim))
+	return nil
+}
+
+// statusText 底部信息栏左侧的状态文字。
+// Walk 的左对齐 static 不会随容器增长，长状态只能截断；自绘控件可以吃满剩余宽度，
+// 需要时按省略号截断。
+type statusText struct {
+	*walk.CustomWidget
+	text string
+}
+
+func newStatusText(parent walk.Container) (*statusText, error) {
+	s := &statusText{}
+	cw, err := walk.NewCustomWidgetPixels(parent, 0, s.paint)
+	if err != nil {
+		return nil, err
+	}
+	s.CustomWidget = cw
+	cw.SetPaintMode(walk.PaintNoErase)
+	cw.SetInvalidatesOnResize(true)
+	return s, nil
+}
+
+// SetText 更新状态文字。
+func (s *statusText) SetText(text string) {
+	if s.text == text {
+		return
+	}
+	s.text = text
+	s.Invalidate()
+}
+
+func (s *statusText) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
+	p := activePalette
+	cb := s.ClientBoundsPixels()
+	w, h := int(cb.Width), int(cb.Height)
+	hdc := windows.Handle(canvas.HDC())
+	view.FillRect(hdc, 0, 0, w, h, uint32(effectiveBg(s.Parent(), p)))
+	view.DrawTextLeft(hdc, 0, 0, w, h, fontBody*canvas.DPI()/96, s.text, uint32(p.Text))
 	return nil
 }
 

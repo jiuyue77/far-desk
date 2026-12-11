@@ -63,6 +63,20 @@ func Languages() []string {
 	return out
 }
 
+// displayNames 语言代码对应的本地名称；未登记的语言直接显示代码。
+var displayNames = map[string]string{
+	"zh-CN": "简体中文",
+	"en-US": "English",
+}
+
+// DisplayName 返回语言的显示名称，供语言选择列表使用。
+func DisplayName(lang string) string {
+	if name, ok := displayNames[lang]; ok {
+		return name
+	}
+	return lang
+}
+
 // SetLang 切换当前语言；未知语言回退默认值。
 func SetLang(lang string) {
 	if lang == "" {
