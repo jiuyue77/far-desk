@@ -60,22 +60,30 @@ func (s *sessionView) startRDP(user, pass string) {
 	s.setPlaceholder(i18n.T("rdp.probing", "ip", s.dev.IP))
 	go func() {
 		if rdpPortOpen(s.dev.IP) {
-			app.ui(func() { s.launchRDP() })
+			app.ui(func() {
+				if app.hasSession(s) {
+					s.launchRDP()
+				}
+			})
 			return
 		}
 		var choice int
 		app.mw.Synchronize(func() { choice = showRDPUnavailableDialog(app.mw, s.dev) })
-		switch choice {
-		case rdpChoiceFix:
-			app.ui(func() {
+		app.ui(func() {
+			// 探测期间用户可能已关闭标签，避免为已移除的会话再开窗口。
+			if !app.hasSession(s) {
+				return
+			}
+			switch choice {
+			case rdpChoiceFix:
 				s.setRDPFix(true)
 				s.startConnect(user, pass)
-			})
-		case rdpChoiceOpen:
-			app.ui(func() { s.launchRDP() })
-		default:
-			app.ui(func() { app.removeSession(s) })
-		}
+			case rdpChoiceOpen:
+				s.launchRDP()
+			default:
+				app.removeSession(s)
+			}
+		})
 	}()
 }
 
