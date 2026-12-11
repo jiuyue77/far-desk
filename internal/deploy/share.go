@@ -28,15 +28,17 @@ type Share struct {
 	ln   net.Listener
 	port int
 	cfgs map[string]agentcfg.Config
-	// byIP 按目标机 IP 记住下载参数：目标机用短地址 /d 下载时靠来源 IP 匹配会话。
-	byIP    map[string]agentcfg.Config
-	last    agentcfg.Config
-	hasLast bool
-	amd64   []byte
-	i386    []byte
+	// byIP 按目标机 IP 记住下载参数：目标机用短地址 /d 下载时靠来源 IP 匹配会话；
+	// 匹配不到时下发引导版，不回退上一次会话配置。
+	byIP  map[string]agentcfg.Config
+	amd64 []byte
+	i386  []byte
 }
 
-// NewShare 创建下载服务（首次 Ensure 时才真正监听端口）。
+// DefaultSharePort 下载服务默认端口（设置里可改）。
+const DefaultSharePort = 8010
+
+// NewShare 创建下载服务（Start 时才真正监听端口）。
 func NewShare() *Share { return &Share{cfgs: make(map[string]agentcfg.Config)} }
 
 // SetSession 设置某个会话的下载参数。
@@ -57,13 +59,12 @@ func (s *Share) SetSession(targetIP, key, server, password, mode string, fps, qu
 	if targetIP != "" {
 		s.byIP[targetIP] = cfg
 	}
-	s.last = cfg
-	s.hasLast = true
 	s.mu.Unlock()
 }
 
-// Ensure 按需启动 HTTP 服务并返回端口。8010 被占用时顺延到 8019。
-func (s *Share) Ensure() (int, error) {
+// Start 启动下载服务并常驻监听。port 为设置中的下载端口；
+// 端口被占用时顺延最多 9 个，仍失败则返回错误。
+func (s *Share) Start(port int) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.srv != nil {
@@ -73,11 +74,14 @@ func (s *Share) Ensure() (int, error) {
 	if len(s.amd64) == 0 && len(s.i386) == 0 {
 		return 0, fmt.Errorf("主控端程序自身不可读，无法提供下载")
 	}
+	if port <= 0 || port > 65535 {
+		port = DefaultSharePort
+	}
 	var (
 		ln  net.Listener
 		err error
 	)
-	for p := 8010; p <= 8019; p++ {
+	for p := port; p <= port+9 && p <= 65535; p++ {
 		ln, err = net.Listen("tcp", fmt.Sprintf(":%d", p))
 		if err == nil {
 			s.port = p
@@ -85,15 +89,31 @@ func (s *Share) Ensure() (int, error) {
 		}
 	}
 	if ln == nil {
-		return 0, fmt.Errorf("下载端口 8010-8019 均被占用: %w", err)
+		return 0, fmt.Errorf("下载端口 %d 起连续 10 个端口均被占用: %w", port, err)
 	}
 	s.ln = ln
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.serve)
 	s.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = s.srv.Serve(ln) }()
-	allowFirewall(s.port)
 	return s.port, nil
+}
+
+// Started 下载服务是否已在监听。
+func (s *Share) Started() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.srv != nil
+}
+
+// Port 返回当前监听端口，未启动时返回 0。
+func (s *Share) Port() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.srv == nil {
+		return 0
+	}
+	return s.port
 }
 
 // URL 返回目标机可访问的短下载地址：/d 直接下发带本次会话参数的 64 位程序。
@@ -105,6 +125,42 @@ func (s *Share) URL(ip string) string {
 	return fmt.Sprintf("http://%s:%d/d", ip, port)
 }
 
+// URLs 返回本机所有局域网 IPv4 的下载地址，便于多网卡时逐个尝试。
+func (s *Share) URLs() []string {
+	s.mu.Lock()
+	port := s.port
+	s.mu.Unlock()
+	if port == 0 {
+		return nil
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipnet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip := ipnet.IP.To4()
+			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+				continue
+			}
+			out = append(out, fmt.Sprintf("http://%s:%d/d", ip.String(), port))
+		}
+	}
+	return out
+}
+
 // Close 停止下载服务。
 func (s *Share) Close() {
 	s.mu.Lock()
@@ -113,6 +169,7 @@ func (s *Share) Close() {
 		_ = s.srv.Close()
 		s.srv = nil
 		s.ln = nil
+		s.port = 0
 	}
 }
 
@@ -172,9 +229,6 @@ func (s *Share) serveAgent(w http.ResponseWriter, r *http.Request, is386 bool) {
 		host, _, _ := net.SplitHostPort(r.RemoteAddr)
 		cfg, ok = s.byIP[host]
 	}
-	if !ok {
-		cfg, ok = s.last, s.hasLast
-	}
 	s.mu.Unlock()
 	if len(data) == 0 {
 		http.Error(w, "该架构版本不可用", http.StatusNotFound)
@@ -182,6 +236,10 @@ func (s *Share) serveAgent(w http.ResponseWriter, r *http.Request, is386 bool) {
 	}
 	if ok {
 		data = agentcfg.Append(data, cfg)
+	} else {
+		// 没有匹配的会话参数时下发「引导版」：装完后在目标机设置配对密码，
+		// 主控端用配对码添加即可，不再回退上一次会话配置。
+		data = agentcfg.Append(data, agentcfg.Config{Bootstrap: true})
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
@@ -234,14 +292,36 @@ const sharePage = `<!doctype html>
 </html>
 `
 
-// allowFirewall 尽力为下载端口放行入站访问（需要管理员权限，失败静默忽略）。
-func allowFirewall(port int) {
-	cmd := exec.Command("netsh", "advfirewall", "firewall", "add", "rule",
-		fmt.Sprintf("name=FarDesk-Agent-Share-%d", port),
-		"dir=in", "action=allow", "protocol=TCP",
-		fmt.Sprintf("localport=%d", port), "profile=private,domain")
+// FirewallRuleName 下载服务防火墙规则名（按端口区分）。
+func FirewallRuleName(port int) string { return fmt.Sprintf("FarDesk-Share-%d", port) }
+
+// FirewallAllowed 判断下载端口的入站放行规则是否已存在。
+func FirewallAllowed(port int) bool {
+	cmd := exec.Command("netsh", "advfirewall", "firewall", "show", "rule",
+		"name="+FirewallRuleName(port))
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	_ = cmd.Run()
+	return cmd.Run() == nil
+}
+
+// AllowFirewall 为下载端口添加入站放行规则（域/专用/公用网络全部放行）。
+// 需要管理员权限，由界面通过 UAC 提权调用。
+func AllowFirewall(port int) error {
+	if port <= 0 || port > 65535 {
+		return fmt.Errorf("端口 %d 无效", port)
+	}
+	name := FirewallRuleName(port)
+	// 旧规则可能只放行了域/专用网络，先删除再按 any 重建。
+	del := exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", "name="+name)
+	del.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	_ = del.Run()
+	cmd := exec.Command("netsh", "advfirewall", "firewall", "add", "rule",
+		"name="+name, "dir=in", "action=allow", "protocol=TCP",
+		fmt.Sprintf("localport=%d", port), "profile=any")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("添加防火墙规则失败: %v（%s）", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // LocalIPv4 返回本机首个可用的局域网 IPv4 地址（目标网段探测失败时兜底）。

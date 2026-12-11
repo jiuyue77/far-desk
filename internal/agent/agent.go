@@ -181,8 +181,10 @@ func IsAgentMode(args []string) bool {
 		}
 	}
 	if len(args) == 0 {
-		_, ok := agentcfg.FromSelf()
-		return ok
+		// 引导版（仅带 bootstrap 标记、无会话参数）按主控端界面启动，
+		// 由界面在启动后自动打开「本机无人值守」，让目标机设置配对密码。
+		cfg, ok := agentcfg.FromSelf()
+		return ok && cfg.Server != ""
 	}
 	return false
 }

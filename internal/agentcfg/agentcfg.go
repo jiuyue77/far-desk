@@ -25,6 +25,9 @@ type Config struct {
 	Mode     string `json:"mode,omitempty"`    // 传输协议：tcp / udp / quic / auto
 	FPS      int    `json:"fps,omitempty"`     // 目标帧率
 	Quality  int    `json:"quality,omitempty"` // JPEG 质量
+	// Bootstrap 引导版标记：下载地址没有匹配的会话参数时下发，
+	// 启动后直接打开「本机无人值守」让目标机设置配对密码。
+	Bootstrap bool `json:"bootstrap,omitempty"`
 }
 
 // Append 在 exe 末尾追加配置块。序列化失败时原样返回。
@@ -52,7 +55,7 @@ func Parse(tail []byte) (Config, bool) {
 		line = line[:n]
 	}
 	var c Config
-	if err := json.Unmarshal(line, &c); err != nil || c.Server == "" {
+	if err := json.Unmarshal(line, &c); err != nil || (c.Server == "" && !c.Bootstrap) {
 		return Config{}, false
 	}
 	return c, true

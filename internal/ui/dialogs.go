@@ -575,6 +575,11 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	dataEdit, _ := newFieldEdit(dataCell)
 	dataEdit.SetText(strconv.Itoa(in.DataPort))
 
+	// 受控端下载服务端口：目标机用浏览器访问 http://IP:端口/d 获取程序。
+	shareEdit, _ := newFieldEdit(fieldStack(conn, i18n.T("settings.sharePort")))
+	shareEdit.SetText(strconv.Itoa(in.SharePort))
+	shareEdit.SetToolTipText(i18n.T("settings.sharePort.tip"))
+
 	probeCell, maxCell := fieldPair(conn, i18n.T("settings.probeInterval"), i18n.T("settings.maxSessions"))
 	probeEdit, _ := newFieldEdit(probeCell)
 	probeEdit.SetText(strconv.Itoa(in.ProbeIntervalSec))
@@ -681,6 +686,7 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	dialogButtons(dlg, i18n.T("common.ok"), i18n.T("common.cancel"), func() {
 		listenPort, e1 := strconv.Atoi(strings.TrimSpace(listenEdit.Text()))
 		dataPort, e2 := strconv.Atoi(strings.TrimSpace(dataEdit.Text()))
+		sharePort, e7 := strconv.Atoi(strings.TrimSpace(shareEdit.Text()))
 		probe, e3 := strconv.Atoi(strings.TrimSpace(probeEdit.Text()))
 		quality, e4 := strconv.Atoi(strings.TrimSpace(qualityEdit.Text()))
 		maxSessions, e5 := strconv.Atoi(strings.TrimSpace(maxEdit.Text()))
@@ -688,6 +694,12 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 		switch {
 		case e1 != nil || e2 != nil || listenPort < 1 || listenPort > 65535 || dataPort < 1 || dataPort > 65535:
 			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("settings.err.port"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+			return
+		case e7 != nil || sharePort < 1 || sharePort > 65535:
+			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("settings.err.sharePort"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+			return
+		case sharePort == listenPort || sharePort == dataPort:
+			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("settings.err.shareConflict"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
 			return
 		case e3 != nil || probe < 3 || probe > 600:
 			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("settings.err.interval"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
@@ -707,6 +719,7 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 		}
 		out.ListenPort = listenPort
 		out.DataPort = dataPort
+		out.SharePort = sharePort
 		out.ProbeIntervalSec = probe
 		if i := transportCombo.CurrentIndex(); i >= 0 && i < len(transports) {
 			out.Transport = transports[i]
@@ -950,7 +963,7 @@ func humanBytes(n int64) string { return filectl.HumanBytes(n) }
 // showManualDialog 自动推送失败或等待超时的兜底窗口：给出内网下载地址
 // （下载版已内置本次会话参数，目标机下载后双击即可连接）。
 func showManualDialog(s *sessionView, owner walk.Form, title, errText, url string) {
-	dlg, _ := newDialogScaffold(owner, title, 700, 480)
+	dlg, _ := newDialogScaffold(owner, title, 700, 540)
 	if dlg == nil {
 		return
 	}
@@ -966,6 +979,7 @@ func showManualDialog(s *sessionView, owner walk.Form, title, errText, url strin
 
 	if url != "" {
 		copyRow(dlg, i18n.T("connect.manual.url"), url)
+		copyRow(dlg, i18n.T("connect.manual.cmd"), downloadCommand(url))
 	}
 
 	hint, _ := walk.NewLabel(dlg)
@@ -984,7 +998,7 @@ func showManualDialog(s *sessionView, owner walk.Form, title, errText, url strin
 		})
 	})
 	// 内容较长时布局会把对话框压扁，显式锁定尺寸。
-	dlg.SetMinMaxSize(walk.Size{Width: 700, Height: 480}, walk.Size{Width: 700, Height: 480})
+	dlg.SetMinMaxSize(walk.Size{Width: 700, Height: 540}, walk.Size{Width: 700, Height: 540})
 
 	themeAll(dlg, activePalette)
 	s.manualDlg = dlg
@@ -998,6 +1012,42 @@ func (a *App) closeManualDialog(s *sessionView) {
 		s.manualDlg.Accept()
 		s.manualDlg = nil
 	}
+}
+
+// downloadCommand 生成目标机可直接粘贴执行的一行命令：下载引导版并运行。
+func downloadCommand(url string) string {
+	return `powershell -NoProfile -Command "iwr ` + url +
+		` -OutFile $env:TEMP\FarDesk.exe; Start-Process $env:TEMP\FarDesk.exe"`
+}
+
+// showDownloadDialog 显示受控端下载服务地址（多网卡时逐个列出）与快捷命令。
+func showDownloadDialog(owner walk.Form, urls []string, port int) {
+	dlg, _ := newDialogScaffold(owner, i18n.T("share.title"), 700, 420)
+	if dlg == nil {
+		return
+	}
+	tip, _ := walk.NewLabel(dlg)
+	tip.SetText(i18n.T("share.tip", "port", strconv.Itoa(port)))
+
+	card := sectionCard(dlg, "")
+	if len(urls) == 0 {
+		lbl, _ := walk.NewLabel(card)
+		lbl.SetName("dim")
+		lbl.SetText(i18n.T("share.noIP"))
+	} else {
+		for _, u := range urls {
+			copyRow(card, i18n.T("share.url"), u)
+		}
+		copyRow(dlg, i18n.T("share.cmd"), downloadCommand(urls[0]))
+	}
+
+	hint, _ := walk.NewLabel(dlg)
+	hint.SetName("dim")
+	hint.SetText(i18n.T("share.hint"))
+
+	dialogCloseRow(dlg, i18n.T("common.close"), func() { dlg.Accept() })
+	themeAll(dlg, activePalette)
+	dlg.Run()
 }
 
 // copyRow 创建「标签 + 只读文本 + 复制按钮」一行，返回文本输入框。

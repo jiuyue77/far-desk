@@ -10,11 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
+	"strings"
 
 	"github.com/lxn/walk"
 	"golang.org/x/sys/windows"
 
 	"fardesk/internal/agent"
+	"fardesk/internal/deploy"
 	"fardesk/internal/ui"
 )
 
@@ -51,6 +54,16 @@ func initLog() {
 }
 
 func main() {
+	// 提权子进程：为下载端口添加防火墙放行规则后立即退出（由界面通过 UAC 拉起）。
+	for _, arg := range os.Args[1:] {
+		if strings.HasPrefix(arg, "-firewall=") {
+			port, _ := strconv.Atoi(strings.TrimPrefix(arg, "-firewall="))
+			if err := deploy.AllowFirewall(port); err != nil {
+				os.Exit(1)
+			}
+			return
+		}
+	}
 	// 同一个 exe 承担两种角色：带受控端参数（推送/服务拉起），或下载版尾部
 	// 带会话配置时直接作为受控端运行；否则进入主控端界面。
 	if agent.IsAgentMode(os.Args[1:]) {

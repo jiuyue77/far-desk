@@ -27,6 +27,7 @@ import (
 	"github.com/lxn/win"
 
 	"fardesk/internal/agent"
+	"fardesk/internal/agentcfg"
 	"fardesk/internal/audit"
 	"fardesk/internal/clipboard"
 	"fardesk/internal/deploy"
@@ -151,6 +152,8 @@ type App struct {
 
 	stopProbe chan struct{}
 	closing   atomic.Bool
+	// bootstrap 引导版启动：自动打开本机无人值守，供目标机设置配对密码
+	bootstrap bool
 	// auth 按来源 IP 限制会话密码暴力破解
 	auth authLimiter
 
@@ -182,6 +185,11 @@ func Run() error {
 	xfer.CleanupStaging(24 * time.Hour)
 
 	app := &App{settings: settings}
+	// 引导版：下载地址 /d 未带会话参数时下发，启动后直接打开「本机无人值守」，
+	// 让目标机用户设置配对密码，主控端再用配对码添加该设备。
+	if cfg, ok := agentcfg.FromSelf(); ok && cfg.Bootstrap && cfg.Server == "" {
+		app.bootstrap = true
+	}
 	m, err := devmgr.Load()
 	if err != nil {
 		return err
@@ -211,6 +219,16 @@ func Run() error {
 	app.buildChrome()
 	app.applyTheme(settings.Theme)
 	app.updateActions()
+	app.startShare()
+	if app.bootstrap {
+		app.setStatus(i18n.T("share.bootstrap"))
+		time.AfterFunc(400*time.Millisecond, func() {
+			if app.closing.Load() {
+				return
+			}
+			app.mw.Synchronize(app.openLocal)
+		})
+	}
 
 	app.mw.Run()
 	app.shutdown()
@@ -1374,6 +1392,7 @@ func (a *App) buildMenu() {
 	add(fileMenu, a.actImport)
 	a.actExport = newAction("menu.file.export", a.exportDevices)
 	add(fileMenu, a.actExport)
+	add(fileMenu, newAction("menu.file.download", a.downloadAgent))
 	add(fileMenu, newAction("menu.file.playback", a.openPlayback))
 	add(fileMenu, walk.NewSeparatorAction())
 	a.actSettings = newAction("menu.file.settings", a.openSettings)
@@ -2687,11 +2706,22 @@ func (a *App) openSettings() {
 	langChanged := out.Language != a.settings.Language
 	themeChanged := out.Theme != a.settings.Theme
 	portChanged := out.ListenPort != a.settings.ListenPort || out.DataPort != a.settings.DataPort
+	shareChanged := out.SharePort != a.settings.SharePort
 	probeChanged := out.ProbeIntervalSec != a.settings.ProbeIntervalSec
 	audioChanged := out.AudioEnabled != a.settings.AudioEnabled
 	a.settings = out
 	if err := store.SaveSettings(out); err != nil {
 		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
+	}
+	// 下载端口变更后立即重启下载服务，并重新检查防火墙放行。
+	if shareChanged && a.share != nil {
+		a.share.Close()
+		if port, err := a.share.Start(out.SharePort); err != nil {
+			walk.MsgBox(a.mw, i18n.T("common.error"), i18n.T("share.startFail", "err", err.Error()),
+				walk.MsgBoxIconError|walk.MsgBoxOK)
+		} else {
+			go a.ensureShareFirewall(port)
+		}
 	}
 	i18n.SetLang(out.Language)
 	if langChanged {
@@ -2721,6 +2751,53 @@ func (a *App) openSettings() {
 			a.refreshSessionBar()
 		}
 	}
+}
+
+// startShare 启动内网下载服务：端口取设置里的「下载端口」，随程序启动常驻监听。
+func (a *App) startShare() {
+	if a.share == nil {
+		return
+	}
+	port, err := a.share.Start(a.settings.SharePort)
+	if err != nil {
+		log.Printf("下载服务启动失败（端口 %d）: %v", a.settings.SharePort, err)
+		a.setStatus(i18n.T("share.startFail", "err", err.Error()))
+		return
+	}
+	log.Printf("下载服务已启动：端口 %d", port)
+	go a.ensureShareFirewall(port)
+}
+
+// ensureShareFirewall 首次为下载端口放行入站访问（含公用网络）。
+// 规则缺失时弹一次 UAC，成功后不再提示；用户拒绝则本次运行不再重复打扰。
+func (a *App) ensureShareFirewall(port int) {
+	if port <= 0 || deploy.FirewallAllowed(port) {
+		return
+	}
+	if a.settings.FirewallPort == port {
+		return
+	}
+	a.settings.FirewallPort = port
+	if err := store.SaveSettings(a.settings); err != nil {
+		log.Printf("保存防火墙提示状态失败: %v", err)
+	}
+	// 提权进程只做一件事：netsh 添加放行规则，随后立即退出。
+	if err := agent.RunElevated([]string{fmt.Sprintf("-firewall=%d", port)}, 2*time.Minute); err != nil {
+		log.Printf("下载端口 %d 防火墙放行失败: %v", port, err)
+		a.ui(func() { a.setStatus(i18n.T("share.firewallFail", "port", fmt.Sprint(port))) })
+		return
+	}
+	a.ui(func() { a.setStatus(i18n.T("share.firewallOk", "port", fmt.Sprint(port))) })
+}
+
+// downloadAgent 显示受控端下载地址与目标机可直接执行的命令。
+func (a *App) downloadAgent() {
+	if a.share == nil || !a.share.Started() {
+		walk.MsgBox(a.mw, i18n.T("share.title"), i18n.T("share.notRunning"),
+			walk.MsgBoxIconWarning|walk.MsgBoxOK)
+		return
+	}
+	showDownloadDialog(a.mw, a.share.URLs(), a.share.Port())
 }
 
 // openLocal 本机无人值守设置：配对密码、控制端口与开机自启开关。

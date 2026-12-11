@@ -90,8 +90,12 @@ type Settings struct {
 	PairKey          string `json:"pairKey"`     // 固定配对密码：手动安装的常驻 agent 使用
 	MaxSessions      int    `json:"maxSessions"` // 并发会话上限，默认 4
 	ProbeIntervalSec int    `json:"probeIntervalSec"`
-	SaveCredential   bool   `json:"saveCredential"`
-	AutoCleanup      bool   `json:"autoCleanup"`
+	// SharePort 受控端下载服务端口（目标机访问 http://IP:端口/d），默认 8010
+	SharePort int `json:"sharePort"`
+	// FirewallPort 已提示过为下载端口放行防火墙的端口号，避免每次启动重复弹 UAC
+	FirewallPort   int  `json:"firewallPort"`
+	SaveCredential bool `json:"saveCredential"`
+	AutoCleanup    bool `json:"autoCleanup"`
 	// PermMask 新会话的默认权限位；ApprovalRequired 连接前是否要求目标机确认
 	PermMask         uint32 `json:"perm"`
 	ApprovalRequired bool   `json:"approvalRequired"`
@@ -123,6 +127,7 @@ func DefaultSettings() Settings {
 		ClipImageEnabled: true,
 		MaxSessions:      4,
 		ProbeIntervalSec: 10,
+		SharePort:        8010,
 		SaveCredential:   true,
 		AutoCleanup:      true,
 		PermMask:         proto.PermAll,
@@ -222,6 +227,14 @@ func LoadSettings() Settings {
 	}
 	if s.ProbeIntervalSec < 3 || s.ProbeIntervalSec > 600 {
 		s.ProbeIntervalSec = 10
+	}
+	// 下载端口固定由设置决定：非法或与控制/传输端口冲突时回退默认 8010。
+	if s.SharePort <= 0 || s.SharePort > 65535 ||
+		s.SharePort == s.ListenPort || s.SharePort == s.DataPort {
+		s.SharePort = 8010
+	}
+	if s.FirewallPort < 0 || s.FirewallPort > 65535 {
+		s.FirewallPort = 0
 	}
 	s.PermMask &= proto.PermAll
 	if s.RateKBps < 0 || s.RateKBps > 1<<20 {

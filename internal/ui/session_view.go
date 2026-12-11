@@ -699,8 +699,10 @@ func (s *sessionView) manualURL() string {
 	key := s.shareKeyValue()
 	app.share.SetSession(s.dev.IP, key, viewerAddr, s.sessPassword(), app.settings.Transport,
 		app.settings.FPS, app.settings.EffectiveQuality())
-	if _, err := app.share.Ensure(); err != nil {
-		return ""
+	if !app.share.Started() {
+		if _, err := app.share.Start(app.settings.SharePort); err != nil {
+			return ""
+		}
 	}
 	return app.share.URL(localIP)
 }
