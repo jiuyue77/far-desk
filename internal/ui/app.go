@@ -904,7 +904,7 @@ func (a *App) updateSessionInfo() {
 		a.setSessionQuality("")
 		return
 	}
-	a.setSessionInfo(infoLink(sessionSummary(d)))
+	a.setSessionInfo(sessionSummary(d))
 	a.setSessionQuality(qualityText(d))
 }
 
@@ -1647,6 +1647,10 @@ func qualityText(d session.Details) string {
 	}
 	label := "status.quality.poor"
 	switch {
+	// 目标机画面静止时按脏块编码不会产生新帧，帧率为 0 属于正常空闲状态，
+	// 不能据此判成「画质较差」——否则挂着的桌面永远显示为最差质量。
+	case d.FPS < 1 && d.RTTMS > 0 && d.RTTMS < 200:
+		label = "status.quality.idle"
 	case d.RTTMS > 0 && d.RTTMS < 40 && d.FPS >= 25:
 		label = "status.quality.excellent"
 	case d.RTTMS < 120 && d.FPS >= 15:
@@ -2337,11 +2341,9 @@ func (a *App) refreshDisplaySelect(s *sessionView) {
 	}
 	items := make([]string, 0, len(d.Items))
 	for _, it := range d.Items {
-		label := fmt.Sprintf("%s · %dx%d", i18n.T("session.display.item", "n", fmt.Sprint(it.Index+1)), it.Width, it.Height)
-		if it.Primary {
-			label += i18n.T("session.display.primary")
-		}
-		items = append(items, label)
+		// 工具条按钮宽度固定，带上「（主）」会被省略号截断，这里只保留序号与分辨率。
+		items = append(items, fmt.Sprintf("%s · %dx%d",
+			i18n.T("session.display.item", "n", fmt.Sprint(it.Index+1)), it.Width, it.Height))
 	}
 	a.displaySel.SetVisible(true)
 	if strings.Join(items, "\x00") != strings.Join(a.displaySel.Items(), "\x00") {
@@ -2830,15 +2832,6 @@ func randomPassword() string {
 		return fmt.Sprintf("%d", time.Now().UnixNano())
 	}
 	return hex.EncodeToString(b)
-}
-
-// infoLink 把底部摘要包成 SysLink 链接；SysLink 文本是标记，需转义元字符。
-func infoLink(text string) string {
-	if text == "" {
-		return ""
-	}
-	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
-	return `<a href="details">` + r.Replace(text) + `</a>`
 }
 
 func reasonOf(err error) string {
