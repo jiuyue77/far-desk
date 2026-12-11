@@ -1081,21 +1081,6 @@ func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher,
 					log.Printf("发送目标机设置结果失败: %v", err)
 				}
 			}()
-		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlRDPPrep:
-			// 远程桌面配置修正涉及注册表与服务重启，放到独立协程。
-			// 主控端通过请求体下发勾选项；旧版主控端不带请求体，按全部处理。
-			var req proto.RDPPrepRequest
-			_ = json.Unmarshal(f.Payload, &req)
-			fix := req.Fix
-			go func() {
-				res := applyRDPPrep(fix)
-				payload, _ := json.Marshal(res)
-				if err := conn.WriteFrame(&proto.Frame{
-					Chan: proto.ChanCtrl, Type: proto.CtrlRDPPrepResult, Payload: payload,
-				}); err != nil {
-					log.Printf("发送远程桌面配置结果失败: %v", err)
-				}
-			}()
 		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlTool:
 			handleToolRequest(conn, f.Payload)
 		case f.Chan == proto.ChanInput:

@@ -235,12 +235,9 @@ func deviceMatches(d devmgr.Device, filter string) bool {
 
 func deviceText(d devmgr.Device) string {
 	status := i18n.T("status." + d.Status)
-	// 连接方式标识：RDP 外部会话与配对码直连一眼可辨，便于选择连接路径。
+	// 已配置配对密码的设备加「直连」标识，与需要推送受控端的设备区分。
 	tag := ""
-	switch {
-	case d.ConnMode == devmgr.ModeRDP:
-		tag = "[" + i18n.T("connect.mode.rdp") + "] "
-	case d.ConnectKeyEnc != "":
+	if d.ConnectKeyEnc != "" {
 		tag = "[" + i18n.T("connect.mode.direct") + "] "
 	}
 	// 名称默认取 IP 时只显示一次；不同分组出现相同 IP 属于正常情况，设备仍按 ID 独立展示。

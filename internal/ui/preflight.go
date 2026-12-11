@@ -2,11 +2,11 @@
 
 package ui
 
-// 连接前自检：按连接方式检查系统版本、受控端/端口、管理员凭据等，
-// 把结论与修复建议写入设备配置；需要改动目标机服务/防火墙/RDP 时，
-// 先展示具体改动并取得用户确认。
+// 连接前自检：检查受控端/端口、管理员凭据等，
+// 把结论与修复建议写入设备配置；需要注入临时受控端时先展示改动并取得用户确认。
 
 import (
+	"log"
 	"net"
 	"strconv"
 	"strings"
@@ -44,10 +44,6 @@ func (a *App) farDeskPreflight(dev devmgr.Device) bool {
 	}
 	pass, _ := a.devices.Credential(dev)
 	credSet := strings.TrimSpace(dev.AdminUser) != "" && (pass != "" || dev.EmptyPassword)
-	edition := strings.TrimSpace(dev.Edition)
-	if edition == "" {
-		edition = i18n.T("precheck.unknown")
-	}
 
 	pairText := i18n.T("precheck.unset")
 	if keySet {
@@ -70,7 +66,6 @@ func (a *App) farDeskPreflight(dev devmgr.Device) bool {
 		i18n.T("precheck.linePair", "value", pairText),
 		i18n.T("precheck.linePort", "value", portText),
 		i18n.T("precheck.lineCred", "value", credText),
-		i18n.T("precheck.lineEdition", "value", edition),
 	}, "\n")
 
 	advice := i18n.T("precheck.adviceDirect")
@@ -86,6 +81,16 @@ func (a *App) farDeskPreflight(dev devmgr.Device) bool {
 		return true
 	}
 	return showPrecheckDialog(a.mw, summary, advice)
+}
+
+// saveCheckReport 把最近一次连接前自检的结论与建议写入设备配置。
+func (a *App) saveCheckReport(dev devmgr.Device, summary, advice string) {
+	if dev.ID == "" {
+		return
+	}
+	if err := a.devices.SetCheckReport(dev.ID, time.Now().Format(time.RFC3339), summary, advice); err != nil {
+		log.Printf("保存自检结果失败: %v", err)
+	}
 }
 
 // showPrecheckDialog 展示自检结论与建议，返回 true 表示继续连接。

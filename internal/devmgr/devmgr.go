@@ -29,14 +29,6 @@ type Group struct {
 	ParentID string `json:"parentId"`
 }
 
-// 设备连接方式
-const (
-	// ModeDirect 自研方式（配对码直连或自动推送后回连）
-	ModeDirect = ""
-	// ModeRDP Windows 远程桌面（外部 mstsc 窗口，目标机需开启 3389）
-	ModeRDP = "rdp"
-)
-
 // Device 设备
 type Device struct {
 	ID             string `json:"id"`
@@ -62,10 +54,6 @@ type Device struct {
 	ConnectKeyEnc string `json:"connectKeyEnc,omitempty"`
 	// CtrlPort 目标机无人值守控制端口，0 表示默认 48733
 	CtrlPort int `json:"ctrlPort,omitempty"`
-	// ConnMode 连接方式：空为自研方式，rdp 为 Windows 远程桌面（外部 mstsc）
-	ConnMode string `json:"connMode,omitempty"`
-	// Edition 目标机 Windows 版本标识（如 Core 家庭版 / Professional 专业版），由受控端上报
-	Edition string `json:"edition,omitempty"`
 	// LastCheckAt/Summary/Advice 最近一次连接前自检的时间、结论与修复建议
 	LastCheckAt      string `json:"lastCheckAt,omitempty"`
 	LastCheckSummary string `json:"lastCheckSummary,omitempty"`
@@ -406,33 +394,6 @@ func (m *Manager) SetDeviceCode(id, code string) error {
 			m.lib.Devices[i].DeviceCode = code
 			return m.save()
 		}
-	}
-	return fmt.Errorf("设备不存在")
-}
-
-// IsHomeEdition 判断 Windows 版本标识是否为家庭版（不支持作为远程桌面被控端）。
-func IsHomeEdition(edition string) bool {
-	e := strings.ToLower(strings.TrimSpace(edition))
-	switch e {
-	case "core", "corecountryspecific", "coren", "coresinglelanguage":
-		return true
-	}
-	return strings.Contains(e, "home")
-}
-
-// SetEdition 记录目标机 Windows 版本标识（如 Core / Professional）。
-func (m *Manager) SetEdition(id, edition string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for i := range m.lib.Devices {
-		if m.lib.Devices[i].ID != id {
-			continue
-		}
-		if m.lib.Devices[i].Edition == edition {
-			return nil
-		}
-		m.lib.Devices[i].Edition = edition
-		return m.save()
 	}
 	return fmt.Errorf("设备不存在")
 }

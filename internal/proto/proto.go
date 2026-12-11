@@ -61,8 +61,6 @@ const (
 	CtrlToolResult    uint8 = 24 // agent → viewer，JSON ToolResponse：工具箱执行结果
 	CtrlSetEncoder    uint8 = 25 // viewer → agent，mode(1) decoders(1)：0=JPEG 1=自动，decoders 为解码能力掩码
 	CtrlEncoderInfo   uint8 = 26 // agent → viewer，JSON EncoderInfo：最终采用的编码方式
-	CtrlRDPPrep       uint8 = 27 // viewer → agent：修正远程桌面配置（开启 RDP/3389/NLA/用户组）
-	CtrlRDPPrepResult uint8 = 28 // agent → viewer，JSON RDPPrepResult：修正结果与系统版本
 )
 
 // DefaultControlPort 无人值守受控端默认控制端口（直连入口，与主控端监听端口区分）。
