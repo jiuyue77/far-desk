@@ -104,6 +104,11 @@ type SessionInfo struct {
 	ControlPort int    `json:"controlPort,omitempty"`
 	// Caps 双方能力交集；0 表示旧受控端未上报能力位图。
 	Caps Caps `json:"caps,omitempty"`
+	// 媒体旁路：视频与音频各自反向拨号到 MediaPort，用令牌区分会话与流类型。
+	// 仅在能力位图含 CapsMediaStream 时下发；旧受控端忽略这些字段。
+	MediaPort  int    `json:"mediaPort,omitempty"`
+	VideoToken string `json:"videoToken,omitempty"`
+	AudioToken string `json:"audioToken,omitempty"`
 }
 
 // DirectOffer 主控端直连无人值守受控端时提交的会话参数。

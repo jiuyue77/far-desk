@@ -89,6 +89,13 @@ type EncoderInfo struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
+// 媒体旁路连接握手标识：MAGIC(4) + 令牌(32)，与文件数据旁路共用数据端口。
+// 视频与音频各自独占一条连接，避免大视频帧拖慢音频与统计回传。
+var (
+	MediaMagicVideo = [4]byte{'F', 'D', 'M', 'V'}
+	MediaMagicAudio = [4]byte{'F', 'D', 'M', 'A'}
+)
+
 // input 通道消息类型（viewer → agent）
 //
 //	MouseMove   : x(2) y(2)                     图像坐标

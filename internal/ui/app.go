@@ -1903,7 +1903,30 @@ func (a *App) acceptConn(c proto.FrameConn) {
 		RateKBps: a.settings.RateKBps,
 		Caps:     hello.Caps,
 	}
+	// 媒体旁路：视频与音频各登记一个令牌，受控端握手后反向拨号到数据端口。
+	// 旧受控端没有该能力位，视频与音频继续混在控制连接上传输。
+	var videoToken, audioToken string
+	if hello.Caps.Has(proto.CapsMediaStream) {
+		videoToken, audioToken = xfer.NewToken(), xfer.NewToken()
+		videoCh := a.dataHub.RegisterMedia(videoToken, session.MediaVideo)
+		audioCh := a.dataHub.RegisterMedia(audioToken, session.MediaAudio)
+		sv.viewer.SetMediaStreams(videoCh, audioCh, func() {
+			a.dataHub.DropMedia(videoToken)
+			a.dataHub.DropMedia(audioToken)
+		})
+		cfg.MediaPort = a.dataHub.Port()
+		cfg.VideoToken = videoToken
+		cfg.AudioToken = audioToken
+	}
+	// 握手失败或会话已被关闭时不会进入 Viewer.Handle，需要在这里注销令牌。
+	dropMedia := func() {
+		if videoToken != "" {
+			a.dataHub.DropMedia(videoToken)
+			a.dataHub.DropMedia(audioToken)
+		}
+	}
 	if err := proto.ServerHandshake(c, password, cfg); err != nil {
+		dropMedia()
 		a.auth.fail(ip)
 		detail := err.Error()
 		// 旧 agent 没有 resident 标记与能力位，常驻模式只会用固定密码回连，
@@ -1922,6 +1945,7 @@ func (a *App) acceptConn(c proto.FrameConn) {
 	a.auth.reset(ip)
 	_ = c.SetDeadline(time.Time{})
 	if !a.hasSession(sv) {
+		dropMedia()
 		_ = c.Close()
 		return
 	}

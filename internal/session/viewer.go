@@ -115,6 +115,11 @@ type Viewer struct {
 	agentVer string
 	// caps 双方能力交集；0 表示旧受控端未上报，能力门控回退版本判断。
 	caps proto.Caps
+	// 媒体旁路：视频与音频各自独立连接，控制连接只保留输入、光标与文件元数据。
+	mediaMu      sync.Mutex
+	mediaVideo   <-chan proto.FrameConn
+	mediaAudio   <-chan proto.FrameConn
+	mediaCleanup func()
 	// decMask 本机解码能力：bit0=H.264，bit1=H.265。
 	decMask uint8
 	// dec 当前 H.264/H.265 码流的解码器；JPEG 路径为 nil。
@@ -159,10 +164,25 @@ type connStats struct {
 	w, h        int
 }
 
+// SetMediaStreams 登记本次会话的媒体连接交接通道与令牌注销函数。
+// 须在 Handle 之前调用；旧受控端不走媒体旁路时保持为空。
+func (v *Viewer) SetMediaStreams(video, audio <-chan proto.FrameConn, cleanup func()) {
+	v.mediaMu.Lock()
+	v.mediaVideo, v.mediaAudio, v.mediaCleanup = video, audio, cleanup
+	v.mediaMu.Unlock()
+}
+
 // Handle 处理一个已完成握手的连接，阻塞直到断开。
 // 同一会话只接受一条连接：常驻 agent 与推送 agent 可能同时回连，后到者直接丢弃。
 func (v *Viewer) Handle(c proto.FrameConn, hello *proto.Hello) error {
 	defer c.Close()
+	// 媒体令牌在握手阶段登记，重复连接也要注销，避免令牌与交接通道泄漏。
+	v.mediaMu.Lock()
+	mediaVideo, mediaAudio, mediaCleanup := v.mediaVideo, v.mediaAudio, v.mediaCleanup
+	v.mediaMu.Unlock()
+	if mediaCleanup != nil {
+		defer mediaCleanup()
+	}
 	if !v.active.CompareAndSwap(false, true) {
 		return fmt.Errorf("会话已建立，忽略重复连接")
 	}
@@ -206,11 +226,27 @@ func (v *Viewer) Handle(c proto.FrameConn, hello *proto.Hello) error {
 		defer wg.Done()
 		v.detailsLoop(st, base, done)
 	}()
+	// 媒体连接由 agent 反向拨号，握手完成后随时可能到达；断线后 agent 会重建。
+	if mediaVideo != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			v.mediaLoop(mediaVideo, MediaVideo, st, done)
+		}()
+	}
+	if mediaAudio != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			v.mediaLoop(mediaAudio, MediaAudio, st, done)
+		}()
+	}
 
 	err := v.readLoop(c, st)
-	v.closeDecoder()
+	// 先停掉媒体读取协程再释放解码器，避免它们仍在解帧时访问已关闭的解码器。
 	close(done)
 	wg.Wait()
+	v.closeDecoder()
 	v.inputs.clear()
 	// 先清活动标记再回调 OnEnd：自动重连依赖「会话已结束」这一状态。
 	v.active.Store(false)
@@ -229,9 +265,7 @@ func (v *Viewer) Handle(c proto.FrameConn, hello *proto.Hello) error {
 }
 
 func (v *Viewer) readLoop(c proto.FrameConn, st *connStats) error {
-	var canvas *image.RGBA
-	pending := 0
-	var frameDecodeStarted time.Time
+	vs := &videoState{}
 	for {
 		f, err := c.ReadFrame()
 		if err != nil {
@@ -286,55 +320,7 @@ func (v *Viewer) readLoop(c proto.FrameConn, st *connStats) error {
 				}
 			}
 		case proto.ChanVideo:
-			switch f.Type {
-			case proto.VideoFrameBegin:
-				w, h, count, err := parseBegin(f.Payload)
-				if err != nil {
-					log.Printf("帧头解析失败: %v", err)
-					continue
-				}
-				if canvas == nil || canvas.Rect.Dx() != w || canvas.Rect.Dy() != h {
-					canvas = image.NewRGBA(image.Rect(0, 0, w, h))
-				}
-				pending = count
-				frameDecodeStarted = time.Now()
-			case proto.VideoFrameTile:
-				if canvas == nil {
-					continue
-				}
-				x, y, w, h, data, err := parseTile(f.Payload)
-				if err != nil {
-					log.Printf("瓦片解析失败: %v", err)
-					continue
-				}
-				if x+w > canvas.Rect.Dx() || y+h > canvas.Rect.Dy() {
-					continue
-				}
-				img, err := jpeg.Decode(bytes.NewReader(data))
-				if err != nil {
-					log.Printf("JPEG 解码失败: %v", err)
-				} else {
-					draw.Draw(canvas, image.Rect(x, y, x+w, y+h), img, img.Bounds().Min, draw.Src)
-				}
-				if pending > 0 {
-					pending--
-				}
-				if pending == 0 {
-					if !frameDecodeStarted.IsZero() {
-						st.setDecode(float64(time.Since(frameDecodeStarted)) / float64(time.Millisecond))
-					}
-					st.addFrame(canvas.Rect.Dx(), canvas.Rect.Dy())
-					if v.OnFrame != nil {
-						v.OnFrame(cloneRGBA(canvas))
-					}
-				}
-			case proto.VideoStreamConfig:
-				v.applyStreamConfig(f.Payload)
-			case proto.VideoStreamChunk:
-				started := time.Now()
-				v.decodeChunk(st, f.Payload)
-				st.setDecode(float64(time.Since(started)) / float64(time.Millisecond))
-			}
+			v.handleVideoFrame(f, st, vs)
 		case proto.ChanCursor:
 			if f.Type == proto.CursorPos && len(f.Payload) >= 5 && v.OnCursor != nil {
 				x := int(binary.BigEndian.Uint16(f.Payload[0:2]))
@@ -368,19 +354,136 @@ func (v *Viewer) readLoop(c proto.FrameConn, st *connStats) error {
 				v.OnFile(f.Type, f.Payload)
 			}
 		case proto.ChanAudio:
-			switch f.Type {
-			case proto.AudioFormat:
-				if len(f.Payload) >= 8 && v.OnAudioFormat != nil {
-					v.OnAudioFormat(
-						int(binary.BigEndian.Uint32(f.Payload[0:4])),
-						int(binary.BigEndian.Uint16(f.Payload[4:6])),
-						int(binary.BigEndian.Uint16(f.Payload[6:8])))
-				}
-			case proto.AudioPCM:
-				if v.OnAudioPCM != nil {
-					v.OnAudioPCM(f.Payload)
-				}
+			v.handleAudioFrame(f)
+		}
+	}
+}
+
+// videoState 一条视频来源的组帧状态。
+// 控制连接与媒体连接各自持有独立状态，避免两路并发时瓦片拼到同一画布。
+type videoState struct {
+	canvas        *image.RGBA
+	pending       int
+	decodeStarted time.Time
+}
+
+// handleVideoFrame 处理 JPEG 瓦片组帧与 H.264/H.265 码流解码。
+func (v *Viewer) handleVideoFrame(f *proto.Frame, st *connStats, vs *videoState) {
+	if f.Chan != proto.ChanVideo {
+		return
+	}
+	switch f.Type {
+	case proto.VideoFrameBegin:
+		w, h, count, err := parseBegin(f.Payload)
+		if err != nil {
+			log.Printf("帧头解析失败: %v", err)
+			return
+		}
+		if vs.canvas == nil || vs.canvas.Rect.Dx() != w || vs.canvas.Rect.Dy() != h {
+			vs.canvas = image.NewRGBA(image.Rect(0, 0, w, h))
+		}
+		vs.pending = count
+		vs.decodeStarted = time.Now()
+	case proto.VideoFrameTile:
+		if vs.canvas == nil {
+			return
+		}
+		x, y, w, h, data, err := parseTile(f.Payload)
+		if err != nil {
+			log.Printf("瓦片解析失败: %v", err)
+			return
+		}
+		if x+w > vs.canvas.Rect.Dx() || y+h > vs.canvas.Rect.Dy() {
+			return
+		}
+		img, err := jpeg.Decode(bytes.NewReader(data))
+		if err != nil {
+			log.Printf("JPEG 解码失败: %v", err)
+		} else {
+			draw.Draw(vs.canvas, image.Rect(x, y, x+w, y+h), img, img.Bounds().Min, draw.Src)
+		}
+		if vs.pending > 0 {
+			vs.pending--
+		}
+		if vs.pending == 0 {
+			if !vs.decodeStarted.IsZero() {
+				st.setDecode(float64(time.Since(vs.decodeStarted)) / float64(time.Millisecond))
 			}
+			st.addFrame(vs.canvas.Rect.Dx(), vs.canvas.Rect.Dy())
+			if v.OnFrame != nil {
+				v.OnFrame(cloneRGBA(vs.canvas))
+			}
+		}
+	case proto.VideoStreamConfig:
+		v.applyStreamConfig(f.Payload)
+	case proto.VideoStreamChunk:
+		started := time.Now()
+		v.decodeChunk(st, f.Payload)
+		st.setDecode(float64(time.Since(started)) / float64(time.Millisecond))
+	}
+}
+
+// handleAudioFrame 处理音频格式与 PCM 数据。
+func (v *Viewer) handleAudioFrame(f *proto.Frame) {
+	if f.Chan != proto.ChanAudio {
+		return
+	}
+	switch f.Type {
+	case proto.AudioFormat:
+		if len(f.Payload) >= 8 && v.OnAudioFormat != nil {
+			v.OnAudioFormat(
+				int(binary.BigEndian.Uint32(f.Payload[0:4])),
+				int(binary.BigEndian.Uint16(f.Payload[4:6])),
+				int(binary.BigEndian.Uint16(f.Payload[6:8])))
+		}
+	case proto.AudioPCM:
+		if v.OnAudioPCM != nil {
+			v.OnAudioPCM(f.Payload)
+		}
+	}
+}
+
+// mediaLoop 接收媒体旁路连接：一条连接断开后等待受控端重建，期间该路丢帧。
+func (v *Viewer) mediaLoop(ch <-chan proto.FrameConn, kind MediaKind, st *connStats, done <-chan struct{}) {
+	vs := &videoState{}
+	for {
+		select {
+		case <-done:
+			return
+		case c, ok := <-ch:
+			if !ok {
+				return
+			}
+			v.readMediaConn(c, kind, st, vs, done)
+		}
+	}
+}
+
+// readMediaConn 读取一条媒体连接直到断开；本协程独享该路的组帧状态。
+func (v *Viewer) readMediaConn(c proto.FrameConn, kind MediaKind, st *connStats, vs *videoState, done <-chan struct{}) {
+	stop := make(chan struct{})
+	defer close(stop)
+	// 会话结束时控制连接先断开，这里主动关闭媒体连接解除 ReadFrame 阻塞。
+	go func() {
+		select {
+		case <-done:
+			_ = c.Close()
+		case <-stop:
+		}
+	}()
+	defer c.Close()
+	_ = c.SetDeadline(time.Time{})
+	for {
+		f, err := c.ReadFrame()
+		if err != nil {
+			return
+		}
+		st.addBytes(len(f.Payload))
+		switch kind {
+		case MediaVideo:
+			v.handleVideoFrame(f, st, vs)
+		case MediaAudio:
+			v.handleAudioFrame(f)
 		}
 	}
 }

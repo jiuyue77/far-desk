@@ -30,6 +30,7 @@ const (
 	CapsClipboardFiles Caps = 1 << 18 // 剪贴板文件与拖拽上传
 	CapsClipboardImage Caps = 1 << 19 // 剪贴板图片
 	CapsDynamicChannel Caps = 1 << 20 // 动态虚拟通道（规划）
+	CapsMediaStream    Caps = 1 << 21 // 视频/音频独立媒体连接
 )
 
 // 重定向 24–31
@@ -75,7 +76,7 @@ func (c Caps) Supports(bit Caps, agentVersion string, fallback func(string) bool
 func AgentCaps() Caps {
 	return CapsJPEG | CapsH264 | CapsH265 | CapsHardwareCodec |
 		CapsMultiDisplay | CapsAudio | CapsPrivacy |
-		CapsFile | CapsClipboardText | CapsClipboardFiles | CapsClipboardImage |
+		CapsFile | CapsClipboardText | CapsClipboardFiles | CapsClipboardImage | CapsMediaStream |
 		CapsApproval | CapsResident | CapsTools | CapsDirect |
 		CapsInputKeyboard | CapsInputMouse
 }
@@ -85,7 +86,7 @@ func AgentCaps() Caps {
 func ViewerCaps() Caps {
 	return CapsJPEG |
 		CapsMultiDisplay | CapsAudio | CapsPrivacy |
-		CapsFile | CapsClipboardText | CapsClipboardFiles | CapsClipboardImage |
+		CapsFile | CapsClipboardText | CapsClipboardFiles | CapsClipboardImage | CapsMediaStream |
 		CapsResident | CapsTools | CapsDirect |
 		CapsInputKeyboard | CapsInputMouse
 }

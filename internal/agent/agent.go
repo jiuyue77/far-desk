@@ -451,6 +451,66 @@ func run() {
 		log.Printf("文件传输数据端口: %s", dataAddr)
 	}
 
+	// 媒体旁路：视频与音频各自一条独立连接，大视频帧不再挤占音频与控制消息。
+	// 任一路建立失败时该路继续走控制连接，功能不受影响。
+	var videoSink, audioSink *mediaSink
+	if info.Caps.Has(proto.CapsMediaStream) && info.MediaPort > 0 &&
+		info.VideoToken != "" && info.AudioToken != "" {
+		if host, _, e := net.SplitHostPort(*server); e == nil {
+			mediaAddr := net.JoinHostPort(host, strconv.Itoa(info.MediaPort))
+			var wg sync.WaitGroup
+			var verr, aerr error
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				videoSink, verr = dialMediaSink(mediaAddr, proto.MediaMagicVideo, info.VideoToken)
+			}()
+			go func() {
+				defer wg.Done()
+				audioSink, aerr = dialMediaSink(mediaAddr, proto.MediaMagicAudio, info.AudioToken)
+			}()
+			wg.Wait()
+			if verr != nil {
+				log.Printf("视频媒体连接建立失败（视频走控制连接）: %v", verr)
+			}
+			if aerr != nil {
+				log.Printf("音频媒体连接建立失败（音频走控制连接）: %v", aerr)
+			}
+			if videoSink != nil {
+				log.Printf("视频媒体连接: %s", mediaAddr)
+				defer videoSink.close()
+			}
+			if audioSink != nil {
+				defer audioSink.close()
+			}
+		}
+	}
+	var videoResync <-chan struct{}
+	if videoSink != nil {
+		videoResync = videoSink.resync
+	}
+	var audioResync <-chan struct{}
+	if audioSink != nil {
+		audioResync = audioSink.resync
+	}
+	// 音频媒体连接重建后需要重发格式帧，否则主控端不知道 PCM 参数。
+	var audioNeedFormat atomic.Bool
+	// sendVideo / sendAudio 统一媒体出口：媒体连接断线重连期间丢帧，不切回控制连接。
+	sendVideo := func(f *proto.Frame) error {
+		if videoSink != nil {
+			videoSink.write(f)
+			return nil
+		}
+		return conn.WriteFrame(f)
+	}
+	sendAudio := func(f *proto.Frame) error {
+		if audioSink != nil {
+			audioSink.write(f)
+			return nil
+		}
+		return conn.WriteFrame(f)
+	}
+
 	cap, err := capture.NewBest(displaySnapshot())
 	if err != nil {
 		log.Fatalf("初始化屏幕采集失败: %v", err)
@@ -500,7 +560,7 @@ func run() {
 		payload[0] = mf.CodecID(codec)
 		binary.BigEndian.PutUint16(payload[1:3], uint16(w))
 		binary.BigEndian.PutUint16(payload[3:5], uint16(h))
-		if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanVideo, Type: proto.VideoStreamConfig, Payload: payload}); err != nil {
+		if err := sendVideo(&proto.Frame{Chan: proto.ChanVideo, Type: proto.VideoStreamConfig, Payload: payload}); err != nil {
 			log.Printf("发送码流配置失败: %v", err)
 		}
 	}
@@ -588,20 +648,19 @@ func run() {
 		if audioCap != nil {
 			return
 		}
-		formatSent := false
+		audioNeedFormat.Store(true)
 		c, err := audio.StartCapture(func(f audio.Format, pcm []byte) error {
-			if !formatSent {
+			if audioNeedFormat.CompareAndSwap(true, false) {
 				hdr := make([]byte, 8)
 				binary.BigEndian.PutUint32(hdr[0:4], uint32(f.Rate))
 				binary.BigEndian.PutUint16(hdr[4:6], uint16(f.Channels))
 				binary.BigEndian.PutUint16(hdr[6:8], uint16(f.Bits))
-				if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanAudio, Type: proto.AudioFormat, Payload: hdr}); err != nil {
+				if err := sendAudio(&proto.Frame{Chan: proto.ChanAudio, Type: proto.AudioFormat, Payload: hdr}); err != nil {
 					return err
 				}
-				formatSent = true
 				log.Printf("音频转发已开启：%d Hz / %d 声道 / 16 bit PCM", f.Rate, f.Channels)
 			}
-			return conn.WriteFrame(&proto.Frame{Chan: proto.ChanAudio, Type: proto.AudioPCM, Payload: pcm})
+			return sendAudio(&proto.Frame{Chan: proto.ChanAudio, Type: proto.AudioPCM, Payload: pcm})
 		})
 		if err != nil {
 			log.Printf("开启音频转发失败: %v", err)
@@ -677,6 +736,15 @@ func run() {
 		case err := <-done:
 			log.Printf("连接结束: %v", err)
 			return
+		case <-videoResync:
+			// 媒体连接重建后主控端需要重新收到码流配置与关键帧，否则会一直黑屏。
+			forceFull = true
+			if hw.opened() {
+				hw.close()
+			}
+			log.Printf("视频媒体连接已重建，重建编码器并重发码流配置")
+		case <-audioResync:
+			audioNeedFormat.Store(true)
 		case <-sig:
 			log.Printf("收到退出信号，断开连接")
 			return
@@ -832,7 +900,7 @@ func run() {
 						payload[0] = 1
 					}
 					copy(payload[1:], c)
-					if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanVideo, Type: proto.VideoStreamChunk, Payload: payload}); err != nil {
+					if err := sendVideo(&proto.Frame{Chan: proto.ChanVideo, Type: proto.VideoStreamChunk, Payload: payload}); err != nil {
 						log.Printf("发送码流失败: %v", err)
 						return
 					}
@@ -867,13 +935,13 @@ func run() {
 				continue
 			}
 			writeStart := time.Now()
-			if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanVideo, Type: proto.VideoFrameBegin, Payload: begin}); err != nil {
+			if err := sendVideo(&proto.Frame{Chan: proto.ChanVideo, Type: proto.VideoFrameBegin, Payload: begin}); err != nil {
 				log.Printf("发送帧头失败: %v", err)
 				return
 			}
 			size := len(begin)
 			for _, t := range tiles {
-				if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanVideo, Type: proto.VideoFrameTile, Payload: t}); err != nil {
+				if err := sendVideo(&proto.Frame{Chan: proto.ChanVideo, Type: proto.VideoFrameTile, Payload: t}); err != nil {
 					log.Printf("发送画面失败: %v", err)
 					return
 				}
