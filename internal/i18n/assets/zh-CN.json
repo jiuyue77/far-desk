@@ -122,6 +122,7 @@
   "session.cancelXfer": "取消传输",
   "session.disconnect": "断开",
   "session.settings": "设置",
+  "session.more.tip": "更多操作：工具箱、隐私屏",
   "session.settings.title": "会话设置",
   "session.settings.video": "视频",
   "session.settings.resolution": "分辨率",

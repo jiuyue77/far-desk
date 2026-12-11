@@ -122,6 +122,7 @@
   "session.cancelXfer": "Cancel transfer",
   "session.disconnect": "Disconnect",
   "session.settings": "Settings",
+  "session.more.tip": "More actions: tools, privacy screen",
   "session.settings.title": "Session Settings",
   "session.settings.video": "Video",
   "session.settings.resolution": "Resolution",

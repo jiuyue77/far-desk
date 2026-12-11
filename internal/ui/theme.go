@@ -441,6 +441,9 @@ func effectiveBg(w walk.Window, p themePalette) walk.Color {
 		case "field":
 			// 输入框外框 Composite 填充边框色，内嵌 LineEdit 四周留出 1px 描边。
 			return p.Border
+		case "search":
+			// 搜索框自行绘制圆角描边，底色与所在工作台一致。
+			return p.Surface
 		case "bar":
 			// 悬浮工具条覆盖在远程画面上，始终保持深色。
 			return p.BarBg
@@ -590,6 +593,10 @@ func themeWidget(w walk.Window, p themePalette) {
 		}
 	case *walk.Composite:
 		c.SetBackground(themeBrush(effectiveBg(c, p)))
+		if c.Name() == "search" {
+			// 搜索框的圆角描边由子类化的背景绘制完成，换主题后必须重绘。
+			c.Invalidate()
+		}
 	case *walk.MainWindow:
 		c.SetBackground(themeBrush(p.Bg))
 		winui.DarkFrame(uintptr(c.Handle()), p.Dark)
@@ -614,8 +621,6 @@ func themeWidget(w walk.Window, p themePalette) {
 	case *brandWidget:
 		_ = c.Invalidate()
 	case *statusPill:
-		_ = c.Invalidate()
-	case *searchIconWidget:
 		_ = c.Invalidate()
 	case *emptyStateView:
 		_ = c.Invalidate()
@@ -704,6 +709,17 @@ func newMenuButton(parent walk.Container, text string, width, height int, onClic
 // newOverlayButtonSized 创建悬浮工具条上的深色按钮。
 func newOverlayButtonSized(parent walk.Container, text string, width, height int, onClick func()) (*flatButton, error) {
 	return newFlatButtonStyle(parent, text, false, true, width, height, onClick)
+}
+
+// newOverlayIconButton 创建悬浮工具条上的纯图标按钮（悬停提示补充语义）。
+func newOverlayIconButton(parent walk.Container, icon string, width, height int, tooltip string, onClick func()) (*flatButton, error) {
+	b, err := newFlatButtonStyle(parent, "", false, true, width, height, onClick)
+	if err != nil {
+		return nil, err
+	}
+	b.icon = icon
+	_ = b.SetToolTipText(tooltip)
+	return b, nil
 }
 
 // newFlatButtonIconSized 创建带左侧矢量图标的扁平按钮。
@@ -907,6 +923,34 @@ func drawIcon(hdc windows.Handle, name string, x, y, size int, color uint32) {
 		view.StrokeRoundRect(hdc, px(5), py(11), px(19)-px(5), py(20)-py(11), size/8, stroke, color)
 		view.DrawPolyline(hdc, []view.Point{{px(8), py(11)}, {px(8), py(7)}, {px(12), py(4)}, {px(16), py(7)}, {px(16), py(11)}}, stroke, color)
 		view.FillCircle(hdc, px(12), py(15), stroke/2+1, color)
+	case "volume":
+		// 扬声器：箱体 + 两道声波。
+		view.DrawPolyline(hdc, []view.Point{
+			{px(4), py(9)}, {px(7), py(9)}, {px(12), py(5)}, {px(12), py(19)},
+			{px(7), py(15)}, {px(4), py(15)}, {px(4), py(9)},
+		}, stroke, color)
+		view.DrawPolyline(hdc, []view.Point{{px(15), py(9)}, {px(17), py(12)}, {px(15), py(15)}}, stroke, color)
+		view.DrawPolyline(hdc, []view.Point{{px(18), py(7)}, {px(21), py(12)}, {px(18), py(17)}}, stroke, color)
+	case "mute":
+		// 扬声器 + 关闭叉号。
+		view.DrawPolyline(hdc, []view.Point{
+			{px(4), py(9)}, {px(7), py(9)}, {px(12), py(5)}, {px(12), py(19)},
+			{px(7), py(15)}, {px(4), py(15)}, {px(4), py(9)},
+		}, stroke, color)
+		view.DrawLine(hdc, px(15), py(9), px(21), py(15), stroke, color)
+		view.DrawLine(hdc, px(21), py(9), px(15), py(15), stroke, color)
+	case "record":
+		view.FillCircle(hdc, px(12), py(12), size*5/24, color)
+	case "stop":
+		view.FillRect(hdc, px(6), py(6), px(18)-px(6), px(18)-py(6), color)
+	case "more":
+		r := size / 18
+		if r < 2 {
+			r = 2
+		}
+		for _, mx := range []int{6, 12, 18} {
+			view.FillCircle(hdc, px(mx), py(12), r, color)
+		}
 	}
 }
 
@@ -1131,34 +1175,104 @@ func (s *statusPill) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 	return nil
 }
 
-// searchIconWidget 搜索框左侧的放大镜图标。
-type searchIconWidget struct {
-	*walk.CustomWidget
+// searchField 主窗口搜索框：自绘圆角描边与放大镜，内部仍是原生 LineEdit。
+// Walk 的 Composite 只能填充单色底，这里子类化其 WM_ERASEBKGND，
+// 既保留原生输入法/选中/键盘行为，又得到单层圆角外观（不再内外两层框）。
+type searchField struct {
+	frame *walk.Composite
+	edit  *walk.LineEdit
 }
 
-func newSearchIconWidget(parent walk.Container) (*searchIconWidget, error) {
-	s := &searchIconWidget{}
-	cw, err := walk.NewCustomWidgetPixels(parent, 0, s.paint)
+var (
+	searchFieldMu   sync.Mutex
+	searchFields    = map[win.HWND]*searchField{}
+	searchFieldPrev = map[win.HWND]uintptr{}
+)
+
+var searchFieldProc = syscall.NewCallback(searchFieldWndProc)
+
+// newSearchField 创建搜索框：外层是自绘圆角容器，内嵌无边框输入框。
+func newSearchField(parent walk.Container, cue string) (*walk.Composite, *walk.LineEdit, error) {
+	frame, err := walk.NewComposite(parent)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	s.CustomWidget = cw
-	cw.SetPaintMode(walk.PaintNoErase)
-	cw.SetInvalidatesOnResize(true)
-	_ = cw.SetMinMaxSize(walk.Size{Width: 30, Height: 30}, walk.Size{Width: 30, Height: 30})
-	return s, nil
+	frame.SetName("search")
+	box := walk.NewHBoxLayout()
+	// 左侧 30px 留给放大镜；四周留 4px，让输入框的直角落在圆角填充内，不会切到描边。
+	box.SetMargins(walk.Margins{HNear: 30, VNear: 4, HFar: 4, VFar: 4})
+	box.SetSpacing(0)
+	frame.SetLayout(box)
+	if err := frame.SetMinMaxSize(walk.Size{Width: 180, Height: 32}, walk.Size{Width: 260, Height: 32}); err != nil {
+		return nil, nil, err
+	}
+
+	edit, err := walk.NewLineEdit(frame)
+	if err != nil {
+		frame.Dispose()
+		return nil, nil, err
+	}
+	removeEditEdges(edit.Handle())
+	_ = edit.SetMinMaxSize(walk.Size{Width: 80, Height: 24}, walk.Size{Width: 400, Height: 24})
+	setCueBanner(edit, cue)
+
+	sf := &searchField{frame: frame, edit: edit}
+	// WS_CLIPCHILDREN：背景只绘制子控件以外的区域（描边、圆角与图标），不会盖住输入框。
+	style := win.GetWindowLong(frame.Handle(), win.GWL_STYLE)
+	win.SetWindowLong(frame.Handle(), win.GWL_STYLE, style|win.WS_CLIPCHILDREN)
+	prev := win.SetWindowLongPtr(frame.Handle(), win.GWLP_WNDPROC, searchFieldProc)
+	searchFieldMu.Lock()
+	searchFields[frame.Handle()] = sf
+	searchFieldPrev[frame.Handle()] = prev
+	searchFieldMu.Unlock()
+
+	installFocusChangeHandler(edit.Handle(), func(bool) { frame.Invalidate() })
+	frame.SizeChanged().Attach(func() { frame.Invalidate() })
+	// 点击图标或描边留白处也把焦点交给输入框。
+	frame.MouseDown().Attach(func(x, y int, button walk.MouseButton) {
+		if button == walk.LeftButton {
+			edit.SetFocus()
+		}
+	})
+	return frame, edit, nil
 }
 
-func (s *searchIconWidget) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
+func searchFieldWndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
+	searchFieldMu.Lock()
+	sf := searchFields[hwnd]
+	prev := searchFieldPrev[hwnd]
+	if msg == win.WM_NCDESTROY {
+		delete(searchFields, hwnd)
+		delete(searchFieldPrev, hwnd)
+	}
+	searchFieldMu.Unlock()
+	if sf != nil && msg == win.WM_ERASEBKGND {
+		paintSearchField(sf, win.HDC(wParam))
+		return 1
+	}
+	if prev == 0 {
+		return win.DefWindowProc(hwnd, msg, wParam, lParam)
+	}
+	return win.CallWindowProc(prev, hwnd, msg, wParam, lParam)
+}
+
+func paintSearchField(sf *searchField, hdc win.HDC) {
 	p := activePalette
-	cb := s.ClientBoundsPixels()
+	dpi := sf.frame.DPI()
+	cb := sf.frame.ClientBoundsPixels()
 	w, h := int(cb.Width), int(cb.Height)
-	hdc := windows.Handle(canvas.HDC())
-	dpi := canvas.DPI()
-	view.FillRect(hdc, 0, 0, w, h, uint32(effectiveBg(s.Parent(), p)))
+	if w <= 0 || h <= 0 {
+		return
+	}
+	dc := windows.Handle(hdc)
+	view.FillRect(dc, 0, 0, w, h, uint32(effectiveBg(sf.frame.Parent(), p)))
+	border := p.Border
+	if win.GetFocus() == sf.edit.Handle() {
+		border = p.Accent
+	}
+	view.FillRoundRect(dc, 0, 0, w, h, radiusControl*dpi/96, uint32(p.Field), uint32(border))
 	icon := 16 * dpi / 96
-	drawIcon(hdc, "search", (w-icon)/2, (h-icon)/2, icon, uint32(p.Dim))
-	return nil
+	drawIcon(dc, "search", 10*dpi/96, (h-icon)/2, icon, uint32(p.Dim))
 }
 
 // emptyStateView 设备卡片的空状态：居中图标 + 提示文字。
@@ -1218,10 +1332,11 @@ func (e *emptyStateView) paint(canvas *walk.Canvas, bounds walk.Rectangle) error
 }
 
 var (
-	focusPrevMu        sync.Mutex
-	focusPrev          = map[win.HWND]uintptr{}
-	focusLostHandlers  = map[win.HWND]func(){}
-	mouseLeaveHandlers = map[win.HWND]func(){}
+	focusPrevMu         sync.Mutex
+	focusPrev           = map[win.HWND]uintptr{}
+	focusLostHandlers   = map[win.HWND]func(){}
+	focusChangeHandlers = map[win.HWND]func(bool){}
+	mouseLeaveHandlers  = map[win.HWND]func(){}
 )
 
 var focusWndProcPtr = syscall.NewCallback(focusWndProc)
@@ -1247,6 +1362,14 @@ func installFocusLostHandler(hwnd win.HWND, handler func()) {
 	focusPrevMu.Unlock()
 }
 
+// installFocusChangeHandler 在控件获得/失去键盘焦点时回调（用于刷新外层自绘容器）。
+func installFocusChangeHandler(hwnd win.HWND, handler func(bool)) {
+	installFocusRedraw(hwnd)
+	focusPrevMu.Lock()
+	focusChangeHandlers[hwnd] = handler
+	focusPrevMu.Unlock()
+}
+
 // installMouseLeaveHandler 在鼠标离开自绘控件时回调（Walk 未暴露 MouseLeave 事件）。
 func installMouseLeaveHandler(hwnd win.HWND, handler func()) {
 	installFocusRedraw(hwnd)
@@ -1262,10 +1385,12 @@ func focusWndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
 	focusPrevMu.Lock()
 	prev := focusPrev[hwnd]
 	onLostFocus := focusLostHandlers[hwnd]
+	onFocusChange := focusChangeHandlers[hwnd]
 	onMouseLeave := mouseLeaveHandlers[hwnd]
 	if msg == win.WM_NCDESTROY {
 		delete(focusPrev, hwnd)
 		delete(focusLostHandlers, hwnd)
+		delete(focusChangeHandlers, hwnd)
 		delete(mouseLeaveHandlers, hwnd)
 	}
 	focusPrevMu.Unlock()
@@ -1280,6 +1405,9 @@ func focusWndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
 	}
 	if msg == win.WM_MOUSELEAVE && onMouseLeave != nil {
 		onMouseLeave()
+	}
+	if (msg == win.WM_SETFOCUS || msg == win.WM_KILLFOCUS) && onFocusChange != nil {
+		onFocusChange(msg == win.WM_SETFOCUS)
 	}
 	if (msg == win.WM_KILLFOCUS || msg == win.WM_NCDESTROY) && onLostFocus != nil {
 		onLostFocus()
@@ -1438,6 +1566,15 @@ func (b *flatButton) SetActive(on bool) {
 		return
 	}
 	b.enabled = on
+	b.Invalidate()
+}
+
+// SetIcon 切换按钮图标（例如静音/取消静音、录制/停止录制）。
+func (b *flatButton) SetIcon(name string) {
+	if b.icon == name {
+		return
+	}
+	b.icon = name
 	b.Invalidate()
 }
 

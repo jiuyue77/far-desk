@@ -76,6 +76,7 @@ type App struct {
 	devices     *devmgr.Manager
 	tree        *deviceTree
 	treeView    *walk.TreeView
+	treeScroll  *thinScrollbar
 	status      *statusText
 	info        *walk.Label
 	quality     *walk.Label
@@ -131,13 +132,12 @@ type App struct {
 	btnQualityUp         *flatButton
 	btnCombo             *flatButton
 	btnAudio             *flatButton
-	btnPrivacy           *flatButton
 	displaySel           *flatSelect
 	btnFullscreen        *flatButton
 	btnSessionSettings   *flatButton
 	btnSessionFiles      *flatButton
-	btnToolbox           *flatButton
 	btnRecord            *flatButton
+	btnSessionMore       *flatButton
 	btnCancelXfer        *flatButton
 	btnSessionDisconnect *flatButton
 	// RDP 外部会话专用按钮：打开 .rdp 与重开窗口（自研会话时隐藏）
@@ -379,30 +379,12 @@ func (a *App) buildWindow() error {
 		return err
 	}
 
-	// 搜索框：外层 1px 描边，左侧放大镜，内嵌 LineEdit。
-	searchFrame, err := walk.NewComposite(top)
+	// 搜索框：单层圆角描边，左侧放大镜，内嵌无边框 LineEdit。
+	searchFrame, edit, err := newSearchField(top, i18n.T("home.search"))
 	if err != nil {
-		return err
-	}
-	searchFrame.SetName("field")
-	searchBox := walk.NewHBoxLayout()
-	searchBox.SetMargins(walk.Margins{HNear: 1, VNear: 1, HFar: 1, VFar: 1})
-	searchBox.SetSpacing(0)
-	searchFrame.SetLayout(searchBox)
-	if err := searchFrame.SetMinMaxSize(walk.Size{Width: 156, Height: 32}, walk.Size{Width: 224, Height: 32}); err != nil {
 		return err
 	}
 	a.searchFrame = searchFrame
-	if _, err = newSearchIconWidget(searchFrame); err != nil {
-		return err
-	}
-	edit, err := walk.NewLineEdit(searchFrame)
-	if err != nil {
-		return err
-	}
-	removeEditEdges(edit.Handle())
-	_ = edit.SetMinMaxSize(walk.Size{Width: 122, Height: 22}, walk.Size{Width: 186, Height: 22})
-	setCueBanner(edit, i18n.T("home.search"))
 	edit.TextChanged().Attach(func() { a.setFilter(edit.Text()) })
 	edit.KeyDown().Attach(func(key walk.Key) {
 		if key == walk.KeyEscape {
@@ -450,7 +432,8 @@ func (a *App) buildWindow() error {
 	card.SetName("card")
 	cardGrid := walk.NewGridLayout()
 	// 设备树与空状态都留出内边距，行选中底色不再贴到卡片描边上。
-	cardGrid.SetMargins(walk.Margins{HNear: 6, VNear: 6, HFar: 6, VFar: 6})
+	// 右侧多留 10px 给自绘细滚动条，选中行不会被滑块压住。
+	cardGrid.SetMargins(walk.Margins{HNear: 6, VNear: 6, HFar: 16, VFar: 6})
 	cardGrid.SetSpacing(0)
 	card.SetLayout(cardGrid)
 	a.card = card
@@ -472,6 +455,11 @@ func (a *App) buildWindow() error {
 		return err
 	}
 	a.emptyView.SetVisible(false)
+
+	// 自绘细滚动条：不参与栅格排版，由自身轮询 TreeView 位置与滚动状态后手动定位。
+	if a.treeScroll, err = newThinScrollbar(card, tv); err != nil {
+		return err
+	}
 
 	// 网格统一拉伸单元格内容，避免 BoxLayout 的交叉轴对齐导致卡片不占满。
 	if err := bodyBox.SetRange(outline, walk.Rectangle{X: 0, Y: 0, Width: 1, Height: 1}); err != nil {
@@ -630,7 +618,7 @@ func (a *App) buildSessionWindow() error {
 	}
 
 	// 显示器选择：仅多显示器目标机且 agent 版本支持时显示。
-	if a.displaySel, err = newOverlaySelect(sessBar, 190, a.selectDisplay); err != nil {
+	if a.displaySel, err = newOverlaySelect(sessBar, 160, a.selectDisplay); err != nil {
 		return err
 	}
 	a.displaySel.SetActive(false)
@@ -638,63 +626,59 @@ func (a *App) buildSessionWindow() error {
 	_ = a.displaySel.SetToolTipText(i18n.T("session.display.tip"))
 
 	if a.btnCombo, err = newOverlayButtonSized(sessBar, i18n.T("session.combo"),
-		68, 32, a.showComboMenu); err != nil {
+		58, 32, a.showComboMenu); err != nil {
 		return err
 	}
 	_ = a.btnCombo.SetToolTipText(i18n.T("session.combo.tip"))
 
 	if a.btnFullscreen, err = newOverlayButtonSized(sessBar, i18n.T("session.fullscreen"),
-		96, 32, a.toggleSessionFullscreen); err != nil {
+		84, 32, a.toggleSessionFullscreen); err != nil {
 		return err
 	}
 	_ = a.btnFullscreen.SetToolTipText(i18n.T("session.fullscreen.tip"))
 
-	audioLabel := i18n.T("session.audio.off")
-	if a.settings.AudioEnabled {
-		audioLabel = i18n.T("session.audio.on")
-	}
-	if a.btnQualityDown, err = newOverlayButtonSized(sessBar, i18n.T("session.quality.down"),
-		80, 32, func() { a.adjustQuality(-10) }); err != nil {
+	// 一键降质/升质：纯符号按钮，含义由悬停提示补充，避免两个长文字按钮撑宽工具条。
+	if a.btnQualityDown, err = newOverlayButtonSized(sessBar, "−",
+		28, 32, func() { a.adjustQuality(-10) }); err != nil {
 		return err
 	}
 	_ = a.btnQualityDown.SetToolTipText(i18n.T("session.quality.down.tip"))
-	if a.btnQualityUp, err = newOverlayButtonSized(sessBar, i18n.T("session.quality.up"),
-		80, 32, func() { a.adjustQuality(10) }); err != nil {
+	if a.btnQualityUp, err = newOverlayButtonSized(sessBar, "+",
+		28, 32, func() { a.adjustQuality(10) }); err != nil {
 		return err
 	}
 	_ = a.btnQualityUp.SetToolTipText(i18n.T("session.quality.up.tip"))
-	if a.btnAudio, err = newOverlayButtonSized(sessBar, audioLabel, 92, 32, a.toggleAudio); err != nil {
+
+	// 声音、文件、设置、录制与更多操作改为图标按钮，常驻项只保留高频动作。
+	audioTip := i18n.T("session.audio.off")
+	if a.settings.AudioEnabled {
+		audioTip = i18n.T("session.audio.on")
+	}
+	if a.btnAudio, err = newOverlayIconButton(sessBar, "volume", 32, 32, audioTip, a.toggleAudio); err != nil {
 		return err
 	}
-	if a.btnPrivacy, err = newOverlayButtonSized(sessBar, i18n.T("session.privacy.off"),
-		92, 32, a.togglePrivacy); err != nil {
-		return err
-	}
-	_ = a.btnPrivacy.SetToolTipText(i18n.T("session.privacy.tip"))
 	// 传输/显示控制与会话操作分隔。
 	if _, err = newBarDivider(sessBar); err != nil {
 		return err
 	}
-	if a.btnSessionSettings, err = newOverlayButtonSized(sessBar, i18n.T("session.settings"),
-		68, 32, a.openSessionSettings); err != nil {
+	if a.btnSessionFiles, err = newOverlayIconButton(sessBar, "folder", 32, 32,
+		i18n.T("session.files"), a.openFiles); err != nil {
 		return err
 	}
-	if a.btnSessionFiles, err = newOverlayButtonSized(sessBar, i18n.T("session.files"),
-		68, 32, a.openFiles); err != nil {
+	if a.btnSessionSettings, err = newOverlayIconButton(sessBar, "settings", 32, 32,
+		i18n.T("session.settings"), a.openSessionSettings); err != nil {
 		return err
 	}
-	if a.btnToolbox, err = newOverlayButtonSized(sessBar, i18n.T("session.toolbox"),
-		68, 32, a.openToolbox); err != nil {
+	if a.btnRecord, err = newOverlayIconButton(sessBar, "record", 32, 32,
+		i18n.T("session.record.tip"), a.toggleSessionRecording); err != nil {
 		return err
 	}
-	_ = a.btnToolbox.SetToolTipText(i18n.T("session.toolbox.tip"))
-	if a.btnRecord, err = newOverlayButtonSized(sessBar, i18n.T("session.record"),
-		76, 32, a.toggleSessionRecording); err != nil {
+	if a.btnSessionMore, err = newOverlayIconButton(sessBar, "more", 32, 32,
+		i18n.T("session.more.tip"), a.showSessionMoreMenu); err != nil {
 		return err
 	}
-	_ = a.btnRecord.SetToolTipText(i18n.T("session.record.tip"))
 	if a.btnCancelXfer, err = newOverlayButtonSized(sessBar, i18n.T("session.cancelXfer"),
-		92, 32, a.cancelTransfer); err != nil {
+		84, 32, a.cancelTransfer); err != nil {
 		return err
 	}
 	// 只在拖拽上传/剪贴板同步进行中显示，避免工具条常驻一个无效按钮。
@@ -1677,17 +1661,13 @@ func (a *App) retranslate() {
 		_ = a.localBtn.SetToolTipText(i18n.T("tb.local"))
 	}
 	if a.btnSessionSettings != nil {
-		a.btnSessionSettings.SetText(i18n.T("session.settings"))
+		_ = a.btnSessionSettings.SetToolTipText(i18n.T("session.settings"))
 	}
 	if a.btnSessionFiles != nil {
-		a.btnSessionFiles.SetText(i18n.T("session.files"))
+		_ = a.btnSessionFiles.SetToolTipText(i18n.T("session.files"))
 	}
-	if a.btnToolbox != nil {
-		a.btnToolbox.SetText(i18n.T("session.toolbox"))
-		_ = a.btnToolbox.SetToolTipText(i18n.T("session.toolbox.tip"))
-	}
-	if a.btnPrivacy != nil {
-		_ = a.btnPrivacy.SetToolTipText(i18n.T("session.privacy.tip"))
+	if a.btnSessionMore != nil {
+		_ = a.btnSessionMore.SetToolTipText(i18n.T("session.more.tip"))
 	}
 	if a.btnCancelXfer != nil {
 		a.btnCancelXfer.SetText(i18n.T("session.cancelXfer"))
@@ -1713,12 +1693,11 @@ func (a *App) retranslate() {
 		_ = a.btnFullscreen.SetToolTipText(i18n.T("session.fullscreen.tip"))
 	}
 	if a.btnRecord != nil {
-		if s := a.activeSession(); s != nil && s.isRecording() {
-			a.btnRecord.SetText(i18n.T("session.record.stop"))
-		} else {
-			a.btnRecord.SetText(i18n.T("session.record"))
-		}
 		_ = a.btnRecord.SetToolTipText(i18n.T("session.record.tip"))
+	}
+	if a.btnAudio != nil {
+		// 图标与提示由 refreshSessionBar 按当前声音状态刷新。
+		a.refreshSessionBar()
 	}
 	if a.btnToolbarShow != nil {
 		a.btnToolbarShow.SetText(i18n.T("session.toolbar.show"))
@@ -2203,6 +2182,9 @@ func (a *App) probeNow() {
 
 func (a *App) shutdown() {
 	a.closing.Store(true)
+	if a.treeScroll != nil {
+		a.treeScroll.stopPolling()
+	}
 	a.enqueueClip(nil)
 	if a.stopProbe != nil {
 		close(a.stopProbe)
@@ -2473,6 +2455,34 @@ func (a *App) togglePrivacy() {
 	a.refreshSessionBar()
 }
 
+// showSessionMoreMenu 弹出会话工具条的「更多」菜单：工具箱与隐私屏等低频操作收进菜单，
+// 避免工具条常驻一排长文字按钮。
+func (a *App) showSessionMoreMenu() {
+	s := a.activeSession()
+	active := s != nil && (s.viewer.IsActive() || s.rdp != nil)
+	agentVer := ""
+	permControl := false
+	if s != nil {
+		agentVer = s.detailsSnapshot().Agent
+		permControl = s.hasPerm(proto.PermControl)
+	}
+	toolboxEnabled := active && permControl && proto.SupportTools(agentVer)
+	privacyEnabled := active && permControl && proto.SupportPrivacy(agentVer)
+	privacyText := i18n.T("session.privacy.off")
+	if s != nil && s.privacyOn.Load() {
+		privacyText = i18n.T("session.privacy.on")
+	}
+	id := popupMenuAt(a.sessWin, []menuEntry{
+		{text: i18n.T("session.toolbox"), icon: "grid", enabled: toolboxEnabled, run: a.openToolbox},
+		{text: privacyText, icon: "lock", enabled: privacyEnabled, run: a.togglePrivacy},
+	}, a.btnSessionMore)
+	if id == 1 && toolboxEnabled {
+		a.openToolbox()
+	} else if id == 2 && privacyEnabled {
+		a.togglePrivacy()
+	}
+}
+
 // refreshSessionBar 刷新会话工具条文字与可用状态。
 func (a *App) refreshSessionBar() {
 	if a.btnQualityDown == nil {
@@ -2482,34 +2492,25 @@ func (a *App) refreshSessionBar() {
 	active := s != nil && (s.viewer.IsActive() || s.rdp != nil)
 	a.btnQualityDown.SetActive(active)
 	a.btnQualityUp.SetActive(active)
+	// 声音/录制用图标表达状态：静音显示叉号，录制中显示停止方块。
 	if s != nil && s.audioOn.Load() {
-		a.btnAudio.SetText(i18n.T("session.audio.on"))
+		a.btnAudio.SetIcon("volume")
+		_ = a.btnAudio.SetToolTipText(i18n.T("session.audio.on"))
 	} else {
-		a.btnAudio.SetText(i18n.T("session.audio.off"))
+		a.btnAudio.SetIcon("mute")
+		_ = a.btnAudio.SetToolTipText(i18n.T("session.audio.off"))
 	}
 	a.btnAudio.SetActive(active && s != nil && s.hasPerm(proto.PermAudio))
-	if a.btnPrivacy != nil {
-		if s != nil && s.privacyOn.Load() {
-			a.btnPrivacy.SetText(i18n.T("session.privacy.on"))
-		} else {
-			a.btnPrivacy.SetText(i18n.T("session.privacy.off"))
-		}
-		a.btnPrivacy.SetActive(active && s != nil && s.hasPerm(proto.PermControl) &&
-			proto.SupportPrivacy(s.detailsSnapshot().Agent))
-	}
 	a.btnSessionSettings.SetActive(active)
 	a.btnSessionFiles.SetActive(active && s != nil && s.hasPerm(proto.PermFiles))
-	if a.btnToolbox != nil {
-		a.btnToolbox.SetActive(active && s != nil && s.hasPerm(proto.PermControl) &&
-			proto.SupportTools(s.detailsSnapshot().Agent))
-	}
+	a.btnSessionMore.SetActive(active)
 	a.btnSessionDisconnect.SetActive(active)
 	if a.btnRecord != nil {
 		a.btnRecord.SetActive(active)
 		if s != nil && s.isRecording() {
-			a.btnRecord.SetText(i18n.T("session.record.stop"))
+			a.btnRecord.SetIcon("stop")
 		} else {
-			a.btnRecord.SetText(i18n.T("session.record"))
+			a.btnRecord.SetIcon("record")
 		}
 	}
 	if a.btnFullscreen != nil {
