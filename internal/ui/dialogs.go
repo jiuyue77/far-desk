@@ -341,6 +341,85 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 	return res
 }
 
+// pairDialogResult 配对码添加设备的返回值。
+type pairDialogResult struct {
+	Device    devmgr.Device
+	PairKey   string
+	Confirmed bool
+}
+
+// showPairDialog 通过配对码添加设备：设备码 + 配对密码 + 局域网地址。
+// 这是方式一（自研远控）的主入口，连接只用配对密码鉴权，不需要管理员账号。
+func showPairDialog(owner walk.Form, defaultPort int) pairDialogResult {
+	res := pairDialogResult{}
+	dlg, _ := newDialogScaffold(owner, i18n.T("pair.title"), 520, 420)
+	if dlg == nil {
+		return res
+	}
+	hint, _ := walk.NewLabel(dlg)
+	hint.SetName("dim")
+	hint.SetText(i18n.T("pair.hint"))
+
+	card := sectionCard(dlg, "")
+	nameCell, codeCell := fieldPair(card, i18n.T("pair.field.name"), i18n.T("pair.field.code"))
+	nameEdit, _ := newFieldEdit(nameCell)
+	nameEdit.SetToolTipText(i18n.T("pair.name.tip"))
+	codeEdit, _ := newFieldEdit(codeCell)
+	codeEdit.SetToolTipText(i18n.T("pair.code.tip"))
+
+	ipCell, portCell := fieldPair(card, i18n.T("pair.field.ip"), i18n.T("pair.field.port"))
+	ipEdit, _ := newFieldEdit(ipCell)
+	portEdit, _ := newFieldEdit(portCell)
+	if defaultPort <= 0 || defaultPort > 65535 {
+		defaultPort = proto.DefaultControlPort
+	}
+	portEdit.SetText(strconv.Itoa(defaultPort))
+
+	keyEdit, _ := newFieldEdit(fieldStack(card, i18n.T("pair.field.key")))
+	_ = keyEdit.SetToolTipText(i18n.T("pair.key.tip"))
+
+	keyHint, _ := walk.NewLabel(dlg)
+	keyHint.SetName("dim")
+	keyHint.SetText(i18n.T("pair.key.tip"))
+
+	confirmed := false
+	dialogButtons(dlg, i18n.T("common.ok"), i18n.T("common.cancel"), func() {
+		ip := strings.TrimSpace(ipEdit.Text())
+		if ip == "" {
+			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("pair.err.ip"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+			return
+		}
+		key, valid := agent.NormalizePairKey(keyEdit.Text())
+		if !valid {
+			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("pair.err.key"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+			return
+		}
+		port, _ := strconv.Atoi(strings.TrimSpace(portEdit.Text()))
+		if port <= 0 || port > 65535 {
+			port = proto.DefaultControlPort
+		}
+		code := strings.ToUpper(strings.TrimSpace(codeEdit.Text()))
+		name := strings.TrimSpace(nameEdit.Text())
+		if name == "" {
+			name = code
+		}
+		res.Device = devmgr.Device{
+			Name:       name,
+			IP:         ip,
+			DeviceCode: code,
+			CtrlPort:   port,
+			ConnMode:   devmgr.ModeDirect,
+		}
+		res.PairKey = key
+		confirmed = true
+		dlg.Accept()
+	})
+	themeAll(dlg, activePalette)
+	dlg.Run()
+	res.Confirmed = confirmed
+	return res
+}
+
 // showLocalDialog 本机无人值守设置：设备码、配对密码、控制端口与开机自启开关。
 func showLocalDialog(owner walk.Form, st agent.UnattendedStatus) (enabled bool, pairKey string, port int, ok bool) {
 	enabled, pairKey, port = st.Enabled, st.PairKey, st.Port

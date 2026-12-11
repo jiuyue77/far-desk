@@ -523,7 +523,18 @@ func (s *sessionView) startConnect(user, pass string) {
 			if app.closing.Load() {
 				return
 			}
-			log.Printf("直连 %s 失败，回退推送受控端: %v", dev.IP, derr)
+			log.Printf("直连 %s 失败: %v", dev.IP, derr)
+			// 配对码方式只用配对密码鉴权：没有管理员凭据时不提示输入账号，
+			// 直接给出引导版下载/配对提示；有凭据才降级为「自动安装」的 SMB 推送。
+			if user == "" && pass == "" {
+				app.ui(func() {
+					s.showDownloadPrompt(i18n.T("connect.pairFailedTitle"),
+						i18n.T("connect.pairFailedText", "err", derr.Error()))
+				})
+				s.waitConnectedFor(app)
+				return
+			}
+			log.Printf("直连 %s 失败，改用自动安装（SMB 推送）: %v", dev.IP, derr)
 		}
 
 		// 推送需要管理员凭据；只有配对密码（未保存管理员密码）时在这里补一次输入。

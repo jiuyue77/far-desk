@@ -29,6 +29,14 @@ type Group struct {
 	ParentID string `json:"parentId"`
 }
 
+// 设备连接方式
+const (
+	// ModeDirect 自研方式（配对码直连或自动推送后回连）
+	ModeDirect = ""
+	// ModeRDP Windows 远程桌面（外部 mstsc 窗口，目标机需开启 3389）
+	ModeRDP = "rdp"
+)
+
 // Device 设备
 type Device struct {
 	ID             string `json:"id"`
@@ -54,6 +62,10 @@ type Device struct {
 	ConnectKeyEnc string `json:"connectKeyEnc,omitempty"`
 	// CtrlPort 目标机无人值守控制端口，0 表示默认 48733
 	CtrlPort int `json:"ctrlPort,omitempty"`
+	// ConnMode 连接方式：空为自研方式，rdp 为 Windows 远程桌面（外部 mstsc）
+	ConnMode string `json:"connMode,omitempty"`
+	// Edition 目标机 Windows 版本标识（如 Core 家庭版 / Professional 专业版），由受控端上报
+	Edition string `json:"edition,omitempty"`
 	// ConnectKey 运行时明文，不持久化
 	ConnectKey string `json:"-"`
 

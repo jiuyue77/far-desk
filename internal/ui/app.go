@@ -83,6 +83,7 @@ type App struct {
 	localBtn    *flatButton
 
 	actAddDevice   *walk.Action
+	actAddPair     *walk.Action
 	actAddGroup    *walk.Action
 	actImport      *walk.Action
 	actExport      *walk.Action
@@ -1385,6 +1386,8 @@ func (a *App) buildMenu() {
 	fileMenu := sub(menu, "menu.file")
 	a.actAddDevice = newAction("menu.file.addDevice", a.addDevice)
 	add(fileMenu, a.actAddDevice)
+	a.actAddPair = newAction("menu.file.addPair", a.addPairDevice)
+	add(fileMenu, a.actAddPair)
 	a.actAddGroup = newAction("menu.file.addGroup", a.addGroup)
 	add(fileMenu, a.actAddGroup)
 	add(fileMenu, walk.NewSeparatorAction())
@@ -1591,6 +1594,7 @@ func (a *App) buildButtonBar() {
 	}{
 		{"tb.addGroup", "folder", false, a.addGroup, a.actAddGroup},
 		{"tb.addDevice", "plus", true, a.addDevice, a.actAddDevice},
+		{"tb.addPair", "link", false, a.addPairDevice, a.actAddPair},
 	}
 	for _, op := range ops {
 		btn, err := newFlatButtonIconSized(a.bar, i18n.T(op.key), op.icon, op.primary, 108, 32, op.fn)
@@ -2548,6 +2552,29 @@ func (a *App) addDevice() {
 		}
 	}
 	a.refreshTree()
+}
+
+// addPairDevice 通过配对码添加设备：目标机只需运行 FarDesk 并开启无人值守，
+// 主控端用设备码 + 配对密码直连，不需要管理员凭据。
+func (a *App) addPairDevice() {
+	res := showPairDialog(a.mw, proto.DefaultControlPort)
+	if !res.Confirmed {
+		return
+	}
+	added, err := a.devices.AddDevice(res.Device, "")
+	if err != nil {
+		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
+		return
+	}
+	if err := a.devices.SetConnectKey(added.ID, res.PairKey); err != nil {
+		walk.MsgBox(a.mw, i18n.T("common.warning"), err.Error(), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+	}
+	a.refreshTree()
+	added.ConnectKey = res.PairKey
+	if walk.MsgBox(a.mw, i18n.T("pair.title"), i18n.T("pair.added", "name", added.Name),
+		walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) == walk.DlgCmdYes {
+		a.connectDevice(added)
+	}
 }
 
 func (a *App) editDevice() {

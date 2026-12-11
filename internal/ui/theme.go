@@ -740,6 +740,11 @@ func drawIcon(hdc windows.Handle, name string, x, y, size int, color uint32) {
 		view.StrokeRoundRect(hdc, px(3), py(4), px(21)-px(3), py(17)-py(4), size*2/24, stroke, color)
 		view.DrawLine(hdc, px(12), py(17), px(12), py(20), stroke, color)
 		view.DrawLine(hdc, px(8), py(20), px(16), py(20), stroke, color)
+	case "link":
+		// 两节链条：配对码直连入口。
+		view.StrokeRoundRect(hdc, px(2), py(9), px(11)-px(2), py(15)-py(9), size*3/24, stroke, color)
+		view.StrokeRoundRect(hdc, px(13), py(9), px(22)-px(13), py(15)-py(9), size*3/24, stroke, color)
+		view.DrawLine(hdc, px(10), py(12), px(14), py(12), stroke, color)
 	}
 }
 

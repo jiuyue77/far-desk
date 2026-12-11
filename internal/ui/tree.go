@@ -235,9 +235,17 @@ func deviceMatches(d devmgr.Device, filter string) bool {
 
 func deviceText(d devmgr.Device) string {
 	status := i18n.T("status." + d.Status)
+	// 连接方式标识：RDP 外部会话与配对码直连一眼可辨，便于选择连接路径。
+	tag := ""
+	switch {
+	case d.ConnMode == devmgr.ModeRDP:
+		tag = "[" + i18n.T("connect.mode.rdp") + "] "
+	case d.ConnectKeyEnc != "":
+		tag = "[" + i18n.T("connect.mode.direct") + "] "
+	}
 	// 名称默认取 IP 时只显示一次；不同分组出现相同 IP 属于正常情况，设备仍按 ID 独立展示。
 	if strings.TrimSpace(d.Name) == "" || d.Name == d.IP {
-		return fmt.Sprintf("%s  [%s]", d.IP, status)
+		return fmt.Sprintf("%s%s  [%s]", tag, d.IP, status)
 	}
-	return fmt.Sprintf("%s  (%s)  [%s]", d.Name, d.IP, status)
+	return fmt.Sprintf("%s%s  (%s)  [%s]", tag, d.Name, d.IP, status)
 }
