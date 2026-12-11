@@ -2520,7 +2520,7 @@ func (a *App) addDevice() {
 		groupID = g.ID
 	}
 	dev := devmgr.Device{GroupID: groupID, SaveCredential: a.settings.SaveCredential, CtrlPort: proto.DefaultControlPort}
-	res := showDeviceDialog(a.mw, a.devices.Snapshot(), dev, true)
+	res := showDeviceDialog(a.mw, a.devices.Snapshot(), dev, true, "")
 	if !res.Confirmed {
 		return
 	}
@@ -2544,7 +2544,8 @@ func (a *App) editDevice() {
 	}
 	editing := *dev
 	editing.ConnectKey = devmgr.DecodeConnectKey(editing)
-	res := showDeviceDialog(a.mw, a.devices.Snapshot(), editing, false)
+	savedPassword, _ := a.devices.Credential(editing)
+	res := showDeviceDialog(a.mw, a.devices.Snapshot(), editing, false, savedPassword)
 	if !res.Confirmed {
 		return
 	}

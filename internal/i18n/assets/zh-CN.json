@@ -217,6 +217,8 @@
   "device.field.ip": "IP 地址",
   "device.field.user": "管理员账号",
   "device.field.password": "密码",
+  "device.field.showPassword": "显示密码",
+  "device.field.showPassword.tip": "勾选后以明文显示已保存的管理员密码",
   "device.field.group": "所属分组",
   "device.field.note": "备注",
   "device.field.code": "设备码",

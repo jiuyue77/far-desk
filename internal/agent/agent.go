@@ -225,7 +225,7 @@ func run() {
 	var (
 		server    = flag.String("c", "127.0.0.1:48731", "主控端地址 host:port")
 		pass      = flag.String("pass", "", "连接密码（默认取 FARDESK_PASS 环境变量）")
-		mode      = flag.String("mode", "tcp", "传输协议：tcp / udp / quic / auto（auto 依次尝试 QUIC → UDP → TCP）")
+		mode      = flag.String("mode", "auto", "传输协议：auto / tcp / udp / quic（auto 依次尝试 QUIC → UDP → TCP）")
 		fps       = flag.Int("fps", 30, "采集帧率 (30/60)")
 		quality   = flag.Int("quality", 90, "JPEG 质量 (50-95)")
 		tile      = flag.Int("tile", 32, "脏块尺寸")
@@ -332,8 +332,8 @@ func run() {
 
 	tpMode := strings.ToLower(strings.TrimSpace(*mode))
 	if tpMode != "tcp" && tpMode != "udp" && tpMode != "quic" && tpMode != "auto" {
-		log.Printf("未知传输协议 %q，改用 tcp", *mode)
-		tpMode = "tcp"
+		log.Printf("未知传输协议 %q，改用 auto", *mode)
+		tpMode = "auto"
 	}
 	if *fps < 1 {
 		*fps = 30

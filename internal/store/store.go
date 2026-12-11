@@ -78,7 +78,7 @@ type Settings struct {
 	Theme            string `json:"theme"` // system / light / dark
 	ListenPort       int    `json:"listenPort"`
 	DataPort         int    `json:"dataPort"`
-	Transport        string `json:"transport"` // tcp / quic / auto（自动：QUIC 优先，失败回退 TCP）
+	Transport        string `json:"transport"` // auto（默认：QUIC → UDP → TCP）/ tcp / udp / quic
 	FPS              int    `json:"fps"`
 	QualityMode      string `json:"qualityMode"` // clear / balanced / smooth
 	Quality          int    `json:"quality"`
@@ -112,7 +112,7 @@ func DefaultSettings() Settings {
 		Theme:            "system",
 		ListenPort:       48731,
 		DataPort:         48732,
-		Transport:        "tcp",
+		Transport:        "auto",
 		FPS:              30,
 		QualityMode:      "balanced",
 		Quality:          90,
@@ -199,7 +199,7 @@ func LoadSettings() Settings {
 	switch s.Transport {
 	case "tcp", "udp", "quic", "auto":
 	default:
-		s.Transport = "tcp"
+		s.Transport = "auto"
 	}
 	if s.FPS != 30 && s.FPS != 60 {
 		s.FPS = 30

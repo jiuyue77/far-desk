@@ -217,6 +217,8 @@
   "device.field.ip": "IP Address",
   "device.field.user": "Admin User",
   "device.field.password": "Password",
+  "device.field.showPassword": "Show password",
+  "device.field.showPassword.tip": "Show the saved admin password in plain text",
   "device.field.group": "Group",
   "device.field.note": "Note",
   "device.field.code": "Device Code",

@@ -214,8 +214,9 @@ type deviceDialogResult struct {
 	Confirmed       bool
 }
 
-// showDeviceDialog 添加/编辑设备。
-func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, isNew bool) deviceDialogResult {
+// showDeviceDialog 添加/编辑设备。savedPassword 为已保存的管理员密码，
+// 编辑时回显为掩码，便于用「显示」按钮核对，不必重新输入。
+func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, isNew bool, savedPassword string) deviceDialogResult {
 	res := deviceDialogResult{Device: dev}
 	titleKey := "device.add.title"
 	if !isNew {
@@ -242,6 +243,9 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 	}
 	passEdit, _ := newFieldEdit(passCell)
 	passEdit.SetPasswordMode(true)
+	if savedPassword != "" {
+		passEdit.SetText(savedPassword)
+	}
 
 	groupCell, noteCell := fieldPair(card, i18n.T("device.field.group"), i18n.T("device.field.note"))
 	groupCombo, _ := newFlatSelect(groupCell, nil, 0, nil)
@@ -278,6 +282,13 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 	_ = codeEdit.SetToolTipText(i18n.T("device.code.tip"))
 
 	saveChk, _ := newFlatCheck(card, i18n.T("device.field.saveCredential"), dev.SaveCredential, 300, nil)
+	showChk, _ := newFlatCheck(card, i18n.T("device.field.showPassword"), false, 300, func(on bool) {
+		passEdit.SetPasswordMode(!on)
+		passEdit.Invalidate()
+	})
+	if showChk != nil {
+		_ = showChk.SetToolTipText(i18n.T("device.field.showPassword.tip"))
+	}
 
 	result := dev
 	password := ""
