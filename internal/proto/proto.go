@@ -98,12 +98,14 @@ type EncoderInfo struct {
 //	MouseWheel  : delta(2, 有符号) x(2) y(2)
 //	Key         : vk(2) down(1) extended(1)
 //	SAS         : 空负载，目标机触发 Ctrl+Alt+Del
+//	ReleaseAll  : 空负载，释放当前连接注入的按键与鼠标按钮
 const (
 	InputMouseMove   uint8 = 1
 	InputMouseButton uint8 = 2
 	InputMouseWheel  uint8 = 3
 	InputKey         uint8 = 4
 	InputSAS         uint8 = 5
+	InputReleaseAll  uint8 = 6
 )
 
 // clip 通道消息类型

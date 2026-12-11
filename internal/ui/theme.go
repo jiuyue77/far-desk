@@ -4,7 +4,6 @@ package ui
 
 import (
 	"fmt"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -22,6 +21,7 @@ import (
 // themePalette 一套界面配色（walk.Color 为 COLORREF：0x00BBGGRR）。
 type themePalette struct {
 	Dark          bool
+	HighContrast  bool
 	Bg            walk.Color // 窗口底色
 	Surface       walk.Color // 卡片/表格底色
 	Field         walk.Color // 输入框底色
@@ -36,6 +36,7 @@ type themePalette struct {
 	Hover         walk.Color // 悬停底色
 	Active        walk.Color // 按下底色
 	Success       walk.Color // 在线/成功状态
+	Danger        walk.Color
 	VideoBg       walk.Color // 远程画面留边底色
 	Placeholder   walk.Color // 无画面提示文字
 	// 悬浮工具条覆盖在画面上，保持深色以与任何窗口主题形成层次。
@@ -74,6 +75,7 @@ func lightPalette() themePalette {
 		Hover:         walk.RGB(0xF0, 0xF2, 0xF5),
 		Active:        walk.RGB(0xE8, 0xEB, 0xF0),
 		Success:       walk.RGB(0x22, 0xA0, 0x6B),
+		Danger:        walk.RGB(0xE5, 0x48, 0x4D),
 		VideoBg:       walk.RGB(0x0B, 0x0F, 0x16),
 		Placeholder:   walk.RGB(0x9C, 0xA3, 0xAF),
 		BarBg:         walk.RGB(0xFF, 0xFF, 0xFF),
@@ -100,6 +102,7 @@ func darkPalette() themePalette {
 		Hover:         walk.RGB(0x26, 0x2A, 0x30),
 		Active:        walk.RGB(0x2E, 0x33, 0x3B),
 		Success:       walk.RGB(0x22, 0xA0, 0x6B),
+		Danger:        walk.RGB(0xFF, 0x6B, 0x70),
 		VideoBg:       walk.RGB(0x0B, 0x0D, 0x10),
 		Placeholder:   walk.RGB(0x7C, 0x84, 0x90),
 		BarBg:         walk.RGB(0x1A, 0x23, 0x32),
@@ -122,10 +125,78 @@ func resolvePalette(mode string) themePalette {
 	default:
 		dark = systemPrefersDark()
 	}
+	p := lightPalette()
 	if dark {
-		return darkPalette()
+		p = darkPalette()
 	}
-	return lightPalette()
+	if highContrastEnabled() {
+		return highContrastPalette()
+	}
+	return p
+}
+
+const (
+	spiGetHighContrast        = 0x0042
+	spiGetClientAreaAnimation = 0x1042
+	highContrastOn            = 0x00000001
+)
+
+type highContrastInfo struct {
+	cbSize        uint32
+	flags         uint32
+	defaultScheme *uint16
+}
+
+func highContrastEnabled() bool {
+	info := highContrastInfo{cbSize: uint32(unsafe.Sizeof(highContrastInfo{}))}
+	ok, _, _ := procSystemParametersInfoW.Call(
+		spiGetHighContrast,
+		uintptr(info.cbSize),
+		uintptr(unsafe.Pointer(&info)),
+		0,
+	)
+	return ok != 0 && info.flags&highContrastOn != 0
+}
+
+func highContrastPalette() themePalette {
+	window := walk.Color(win.GetSysColor(win.COLOR_WINDOW))
+	text := walk.Color(win.GetSysColor(win.COLOR_WINDOWTEXT))
+	highlight := walk.Color(win.GetSysColor(win.COLOR_HIGHLIGHT))
+	return themePalette{
+		HighContrast:  true,
+		Bg:            window,
+		Surface:       window,
+		Field:         window,
+		Border:        text,
+		Text:          text,
+		Dim:           text,
+		Disabled:      walk.Color(win.GetSysColor(win.COLOR_GRAYTEXT)),
+		Accent:        highlight,
+		AccentHover:   highlight,
+		AccentPressed: highlight,
+		AccentText:    walk.Color(win.GetSysColor(win.COLOR_HIGHLIGHTTEXT)),
+		Hover:         highlight,
+		Active:        highlight,
+		Success:       text,
+		Danger:        text,
+		VideoBg:       window,
+		Placeholder:   text,
+		BarBg:         window,
+		BarBorder:     text,
+		BarText:       text,
+		BarHover:      highlight,
+	}
+}
+
+func animationsEnabled() bool {
+	var enabled int32
+	ok, _, _ := procSystemParametersInfoW.Call(
+		spiGetClientAreaAnimation,
+		0,
+		uintptr(unsafe.Pointer(&enabled)),
+		0,
+	)
+	return ok != 0 && enabled != 0
 }
 
 // systemPrefersDark 读取系统「应用主题」设置，缺省按浅色处理。
@@ -135,6 +206,8 @@ var (
 	treeNotifyMu    sync.Mutex
 	treeNotifyPrev  = map[win.HWND]uintptr{}
 	treeNotifyChild = map[win.HWND]win.HWND{}
+	treeHoverItems  = map[win.HWND]uintptr{}
+	treeHoverBound  = map[win.HWND]bool{}
 
 	treeSelBg   = walk.RGB(0x4C, 0x9A, 0xFF)
 	treeSelText = walk.RGB(0xFF, 0xFF, 0xFF)
@@ -164,12 +237,63 @@ func installTreeFullRowSelect(tv *walk.TreeView) {
 	treeNotifyChild[h] = tv.Handle()
 	treeNotifyMu.Unlock()
 	if ok {
+		bindTreeHover(tv)
 		return
 	}
 	prev := win.SetWindowLongPtr(h, win.GWLP_WNDPROC, treeWndProcPtr)
 	treeNotifyMu.Lock()
 	treeNotifyPrev[h] = prev
 	treeNotifyMu.Unlock()
+	bindTreeHover(tv)
+}
+
+type treeHitTestInfo struct {
+	point win.POINT
+	flags uint32
+	item  uintptr
+}
+
+func bindTreeHover(tv *walk.TreeView) {
+	h := tv.Handle()
+	treeNotifyMu.Lock()
+	if treeHoverBound[h] {
+		treeNotifyMu.Unlock()
+		return
+	}
+	treeHoverBound[h] = true
+	treeNotifyMu.Unlock()
+
+	tv.MouseMove().Attach(func(x, y int, button walk.MouseButton) {
+		info := treeHitTestInfo{point: win.POINT{X: int32(x), Y: int32(y)}}
+		item := win.SendMessage(h, win.TVM_HITTEST, 0, uintptr(unsafe.Pointer(&info)))
+		setTreeHover(h, item)
+		time.AfterFunc(250*time.Millisecond, func() {
+			if tv.IsDisposed() {
+				return
+			}
+			var cursor win.POINT
+			var rect win.RECT
+			if !win.GetCursorPos(&cursor) || !win.GetWindowRect(h, &rect) {
+				return
+			}
+			inside := cursor.X >= rect.Left && cursor.X < rect.Right &&
+				cursor.Y >= rect.Top && cursor.Y < rect.Bottom
+			if !inside {
+				setTreeHover(h, 0)
+			}
+		})
+	})
+}
+
+func setTreeHover(hwnd win.HWND, item uintptr) {
+	treeNotifyMu.Lock()
+	if treeHoverItems[hwnd] == item {
+		treeNotifyMu.Unlock()
+		return
+	}
+	treeHoverItems[hwnd] = item
+	treeNotifyMu.Unlock()
+	win.InvalidateRect(hwnd, nil, false)
 }
 
 func treeNotifyProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
@@ -185,6 +309,9 @@ func treeNotifyProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
 			case win.CDDS_PREPAINT:
 				return win.CDRF_NOTIFYITEMDRAW
 			case win.CDDS_ITEMPREPAINT:
+				treeNotifyMu.Lock()
+				hovered := treeHoverItems[child] == cd.DwItemSpec
+				treeNotifyMu.Unlock()
 				if cd.UItemState&win.CDIS_SELECTED != 0 {
 					var rc win.RECT
 					win.GetClientRect(nm.HwndFrom, &rc)
@@ -194,6 +321,15 @@ func treeNotifyProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
 					cd.UItemState &^= win.CDIS_SELECTED
 					cd.ClrText = win.COLORREF(treeSelText)
 					cd.ClrTextBk = win.COLORREF(treeSelBg)
+					return win.CDRF_NEWFONT
+				}
+				if hovered {
+					var rc win.RECT
+					win.GetClientRect(nm.HwndFrom, &rc)
+					view.FillRect(windows.Handle(cd.Hdc), 0, int(cd.Rc.Top),
+						int(rc.Right), int(cd.Rc.Bottom-cd.Rc.Top), uint32(activePalette.Hover))
+					cd.ClrText = win.COLORREF(activePalette.Text)
+					cd.ClrTextBk = win.COLORREF(activePalette.Hover)
 					return win.CDRF_NEWFONT
 				}
 				return win.CDRF_DODEFAULT
@@ -206,6 +342,14 @@ func treeNotifyProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
 	}
 	treeNotifyMu.Lock()
 	prev := treeNotifyPrev[hwnd]
+	if msg == win.WM_NCDESTROY {
+		delete(treeNotifyPrev, hwnd)
+		if child := treeNotifyChild[hwnd]; child != 0 {
+			delete(treeHoverItems, child)
+			delete(treeHoverBound, child)
+		}
+		delete(treeNotifyChild, hwnd)
+	}
 	treeNotifyMu.Unlock()
 	if prev == 0 {
 		return win.DefWindowProc(hwnd, msg, wParam, lParam)
@@ -227,114 +371,6 @@ func setCueBanner(le *walk.LineEdit, text string) {
 	le.SendMessage(win.EM_SETCUEBANNER, 1, uintptr(unsafe.Pointer(p)))
 }
 
-var (
-	procGetMenu          = windows.NewLazySystemDLL("user32.dll").NewProc("GetMenu")
-	procGetMenuItemRect  = windows.NewLazySystemDLL("user32.dll").NewProc("GetMenuItemRect")
-	procGetMenuStringW   = windows.NewLazySystemDLL("user32.dll").NewProc("GetMenuStringW")
-	procGetWindowDC      = windows.NewLazySystemDLL("user32.dll").NewProc("GetWindowDC")
-	procFillRect         = windows.NewLazySystemDLL("user32.dll").NewProc("FillRect")
-	procCreateSolidBrush = windows.NewLazySystemDLL("gdi32.dll").NewProc("CreateSolidBrush")
-
-	menuBarPrevProc  uintptr
-	menuBarInstalled win.HWND
-	menuBarWndProc   = syscall.NewCallback(darkMenuBarWndProc)
-)
-
-// installDarkMenuBar 接管主窗口过程，在系统绘制非客户区之后补画菜单栏。
-// 系统在深色模式下只把下拉菜单变深，菜单栏仍按浅色绘制，深色界面上会留一条白边。
-func installDarkMenuBar(hwnd win.HWND) {
-	if hwnd == 0 || menuBarInstalled == hwnd || procGetMenu.Find() != nil {
-		return
-	}
-	prev := win.SetWindowLongPtr(hwnd, win.GWLP_WNDPROC, menuBarWndProc)
-	if prev == 0 {
-		return
-	}
-	menuBarPrevProc = prev
-	menuBarInstalled = hwnd
-}
-
-// darkMenuBarWndProc 先交给原窗口过程，再覆盖绘制菜单栏条带与文字。
-func darkMenuBarWndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
-	if menuBarPrevProc == 0 {
-		return win.DefWindowProc(hwnd, msg, wParam, lParam)
-	}
-	ret := win.CallWindowProc(menuBarPrevProc, hwnd, msg, wParam, lParam)
-	if msg == win.WM_NCPAINT {
-		paintDarkMenuBar(hwnd)
-	}
-	return ret
-}
-
-// paintDarkMenuBar 用主题色填充菜单栏并重绘各项文字。
-func paintDarkMenuBar(hwnd win.HWND) {
-	p := activePalette
-	if !p.Dark || procGetMenuItemRect.Find() != nil || procGetWindowDC.Find() != nil {
-		return
-	}
-	hMenu, _, _ := procGetMenu.Call(uintptr(hwnd))
-	if hMenu == 0 {
-		return
-	}
-	count := int(win.GetMenuItemCount(win.HMENU(hMenu)))
-	if count <= 0 {
-		return
-	}
-	var item, wr, cr win.RECT
-	if ok, _, _ := procGetMenuItemRect.Call(uintptr(hwnd), hMenu, 0, uintptr(unsafe.Pointer(&item))); ok == 0 {
-		return
-	}
-	win.GetWindowRect(hwnd, &wr)
-	win.GetClientRect(hwnd, &cr)
-	barH := int(item.Bottom - item.Top)
-	if barH <= 0 || cr.Right <= 0 {
-		return
-	}
-	pt := win.POINT{}
-	win.ClientToScreen(hwnd, &pt)
-	barBottom := int(pt.Y) - int(wr.Top)
-	barTop := barBottom - barH
-	barLeft := int(pt.X) - int(wr.Left)
-	if barTop < 0 {
-		return
-	}
-	hdcRaw, _, _ := procGetWindowDC.Call(uintptr(hwnd))
-	if hdcRaw == 0 {
-		return
-	}
-	hdc := win.HDC(hdcRaw)
-	defer win.ReleaseDC(hwnd, hdc)
-
-	if procCreateSolidBrush.Find() == nil && procFillRect.Find() == nil {
-		if brush, _, _ := procCreateSolidBrush.Call(uintptr(p.Bg)); brush != 0 {
-			rc := win.RECT{
-				Left: int32(barLeft), Top: int32(barTop),
-				Right: int32(barLeft) + cr.Right, Bottom: int32(barBottom),
-			}
-			_, _, _ = procFillRect.Call(uintptr(hdc), uintptr(unsafe.Pointer(&rc)), brush)
-			win.DeleteObject(win.HGDIOBJ(brush))
-		}
-	}
-	fontSize := barH * 11 / 20
-	if fontSize < 10 {
-		fontSize = 10
-	}
-	var buf [128]uint16
-	for i := 0; i < count; i++ {
-		var rc win.RECT
-		if ok, _, _ := procGetMenuItemRect.Call(uintptr(hwnd), hMenu, uintptr(i), uintptr(unsafe.Pointer(&rc))); ok == 0 {
-			continue
-		}
-		n, _, _ := procGetMenuStringW.Call(hMenu, uintptr(i), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), win.MF_BYPOSITION)
-		if n == 0 {
-			continue
-		}
-		label := strings.ReplaceAll(syscall.UTF16ToString(buf[:n]), "&", "")
-		view.DrawTextCentered(windows.Handle(hdcRaw), int(rc.Left)-int(wr.Left), int(rc.Top)-int(wr.Top),
-			int(rc.Right-rc.Left), int(rc.Bottom-rc.Top), fontSize, label, uint32(p.Text))
-	}
-}
-
 // themeBrush 为指定颜色创建实心画刷。
 // 不能缓存复用：Walk 在画刷从最后一个窗口解绑时会直接 DeleteObject，
 // 缓存实例会变成空句柄，之后再拿去 SetBackground 就画不出任何颜色。
@@ -350,21 +386,13 @@ func themeBrush(c walk.Color) *walk.SolidColorBrush {
 func (a *App) applyTheme(mode string) {
 	p := resolvePalette(mode)
 	activePalette = p
-	// 进程级主题必须在重建菜单前生效，否则菜单栏仍是系统浅色。
-	winui.SetAppDarkMode(p.Dark)
+	winui.SetAppDarkMode(p.Dark && !p.HighContrast)
 	if a.mw == nil {
 		return
 	}
 	themeAll(a.mw, p)
 	if a.sessWin != nil {
 		themeAll(a.sessWin, p)
-	}
-	if a.mw != nil {
-		installDarkMenuBar(a.mw.Handle())
-		win.DrawMenuBar(a.mw.Handle())
-	}
-	if a.sessWin != nil {
-		win.DrawMenuBar(a.sessWin.Handle())
 	}
 	if a.sessBar != nil {
 		// 悬浮工具条覆盖在画面上，固定使用深色，与任何窗口主题都能形成层次。
@@ -405,7 +433,7 @@ func effectiveBg(w walk.Window, p themePalette) walk.Color {
 		return p.Bg
 	case *walk.Composite:
 		switch c.Name() {
-		case "card", "topbar":
+		case "card", "topbar", "commandbar":
 			return p.Surface
 		case "accent":
 			return p.Accent
@@ -585,15 +613,17 @@ func (s *themeStyler) StyleCell(style *walk.CellStyle) {
 type flatButton struct {
 	*walk.CustomWidget
 
-	text     string
-	icon     string
-	iconSize int // 逻辑像素，0 表示默认 16
-	primary  bool
-	overlay  bool // 深色悬浮工具条上的浅色按钮
-	enabled  bool
-	hover    bool
-	pressed  bool
-	onClick  func()
+	text        string
+	icon        string
+	iconSize    int // 逻辑像素，0 表示默认 16
+	primary     bool
+	overlay     bool // 深色悬浮工具条上的浅色按钮
+	enabled     bool
+	hover       bool
+	hoverAmount float64
+	hoverGen    uint64
+	pressed     bool
+	onClick     func()
 }
 
 func newFlatButton(parent walk.Container, text string, primary bool, onClick func()) (*flatButton, error) {
@@ -650,12 +680,12 @@ func newFlatButtonStyle(parent walk.Container, text string, primary, overlay boo
 	cw.SetPaintMode(walk.PaintNoErase)
 	cw.SetInvalidatesOnResize(true)
 	_ = cw.SetMinMaxSize(walk.Size{Width: width, Height: height}, walk.Size{Width: width, Height: height})
+	if text != "" {
+		_ = cw.Accessibility().SetName(text)
+	}
 
 	cw.MouseMove().Attach(func(x, y int, button walk.MouseButton) {
-		if !b.hover {
-			b.hover = true
-			cw.Invalidate()
-		}
+		b.setHovered(true)
 		b.trackHover()
 	})
 	cw.MouseDown().Attach(func(x, y int, button walk.MouseButton) {
@@ -745,6 +775,50 @@ func drawIcon(hdc windows.Handle, name string, x, y, size int, color uint32) {
 		view.StrokeRoundRect(hdc, px(2), py(9), px(11)-px(2), py(15)-py(9), size*3/24, stroke, color)
 		view.StrokeRoundRect(hdc, px(13), py(9), px(22)-px(13), py(15)-py(9), size*3/24, stroke, color)
 		view.DrawLine(hdc, px(10), py(12), px(14), py(12), stroke, color)
+	case "close":
+		view.DrawLine(hdc, px(6), py(6), px(18), py(18), stroke, color)
+		view.DrawLine(hdc, px(18), py(6), px(6), py(18), stroke, color)
+	case "download":
+		view.DrawLine(hdc, px(12), py(4), px(12), py(15), stroke, color)
+		view.DrawPolyline(hdc, []view.Point{{px(7), py(11)}, {px(12), py(16)}, {px(17), py(11)}}, stroke, color)
+		view.DrawLine(hdc, px(5), py(20), px(19), py(20), stroke, color)
+	case "upload":
+		view.DrawLine(hdc, px(12), py(20), px(12), py(9), stroke, color)
+		view.DrawPolyline(hdc, []view.Point{{px(7), py(13)}, {px(12), py(8)}, {px(17), py(13)}}, stroke, color)
+		view.DrawLine(hdc, px(5), py(4), px(19), py(4), stroke, color)
+	case "play":
+		view.DrawPolyline(hdc, []view.Point{{px(8), py(5)}, {px(18), py(12)}, {px(8), py(19)}, {px(8), py(5)}}, stroke, color)
+	case "info":
+		view.StrokeCircle(hdc, px(12), py(12), size*9/24, stroke, color)
+		view.FillCircle(hdc, px(12), py(8), stroke, color)
+		view.DrawLine(hdc, px(12), py(11), px(12), py(17), stroke, color)
+	case "history":
+		view.StrokeCircle(hdc, px(12), py(12), size*9/24, stroke, color)
+		view.DrawLine(hdc, px(12), py(7), px(12), py(12), stroke, color)
+		view.DrawLine(hdc, px(12), py(12), px(16), py(14), stroke, color)
+	case "edit":
+		view.DrawLine(hdc, px(6), py(18), px(17), py(7), stroke, color)
+		view.DrawLine(hdc, px(5), py(20), px(9), py(19), stroke, color)
+		view.DrawLine(hdc, px(16), py(6), px(19), py(9), stroke, color)
+	case "trash":
+		view.DrawPolyline(hdc, []view.Point{{px(7), py(8)}, {px(8), py(20)}, {px(16), py(20)}, {px(17), py(8)}}, stroke, color)
+		view.DrawLine(hdc, px(5), py(6), px(19), py(6), stroke, color)
+		view.DrawLine(hdc, px(9), py(4), px(15), py(4), stroke, color)
+		view.DrawLine(hdc, px(10), py(10), px(10), py(17), stroke, color)
+		view.DrawLine(hdc, px(14), py(10), px(14), py(17), stroke, color)
+	case "refresh":
+		view.StrokeCircle(hdc, px(12), py(12), size*8/24, stroke, color)
+		view.DrawPolyline(hdc, []view.Point{{px(13), py(3)}, {px(19), py(4)}, {px(18), py(10)}}, stroke, color)
+	case "keyboard":
+		view.StrokeRoundRect(hdc, px(3), py(6), px(21)-px(3), py(18)-py(6), size/8, stroke, color)
+		for _, x := range []int{7, 11, 15, 19} {
+			view.FillCircle(hdc, px(x), py(10), stroke/2+1, color)
+		}
+		view.DrawLine(hdc, px(8), py(14), px(16), py(14), stroke, color)
+	case "lock":
+		view.StrokeRoundRect(hdc, px(5), py(11), px(19)-px(5), py(20)-py(11), size/8, stroke, color)
+		view.DrawPolyline(hdc, []view.Point{{px(8), py(11)}, {px(8), py(7)}, {px(12), py(4)}, {px(16), py(7)}, {px(16), py(11)}}, stroke, color)
+		view.FillCircle(hdc, px(12), py(15), stroke/2+1, color)
 	}
 }
 
@@ -810,15 +884,8 @@ func (b *brandWidget) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 	return nil
 }
 
-// 信息栏可点击指标：静态控件本身不发送鼠标事件，子类化窗口过程补上
-// 左键点击与手型光标。原生 SysLink 在深色主题下仍是系统配色，因此不用它。
-var (
-	linkMu     sync.Mutex
-	linkCalls  = map[win.HWND]func(){}
-	linkPrev   = map[win.HWND]uintptr{}
-	linkProc   = syscall.NewCallback(linkWndProc)
-	handCursor = win.LoadCursor(0, win.MAKEINTRESOURCE(win.IDC_HAND))
-)
+// 信息栏可点击指标。保留静态控件的主题绘制，直接用 Walk 鼠标事件处理点击。
+var handCursor = win.LoadCursor(0, win.MAKEINTRESOURCE(win.IDC_HAND))
 
 // makeLabelClickable 让标签可点击，用于底部信息栏的会话指标。
 func makeLabelClickable(label *walk.Label, fn func()) {
@@ -828,37 +895,18 @@ func makeLabelClickable(label *walk.Label, fn func()) {
 	h := win.HWND(label.Handle())
 	style := win.GetWindowLong(h, win.GWL_STYLE)
 	win.SetWindowLong(h, win.GWL_STYLE, style|win.SS_NOTIFY)
-	linkMu.Lock()
-	linkCalls[h] = fn
-	_, installed := linkPrev[h]
-	linkMu.Unlock()
-	if installed {
-		return
-	}
-	prev := win.SetWindowLongPtr(h, win.GWLP_WNDPROC, linkProc)
-	linkMu.Lock()
-	linkPrev[h] = prev
-	linkMu.Unlock()
+	label.MouseUp().Attach(func(_, _ int, button walk.MouseButton) {
+		invokeOnLeftClick(button, fn)
+	})
+	label.MouseMove().Attach(func(_, _ int, _ walk.MouseButton) {
+		win.SetCursor(handCursor)
+	})
 }
 
-func linkWndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
-	linkMu.Lock()
-	prev := linkPrev[hwnd]
-	fn := linkCalls[hwnd]
-	linkMu.Unlock()
-	switch msg {
-	case win.WM_LBUTTONUP:
-		if fn != nil {
-			fn()
-		}
-	case win.WM_SETCURSOR:
-		win.SetCursor(handCursor)
-		return 1
+func invokeOnLeftClick(button walk.MouseButton, fn func()) {
+	if button == walk.LeftButton && fn != nil {
+		fn()
 	}
-	if prev == 0 {
-		return win.DefWindowProc(hwnd, msg, wParam, lParam)
-	}
-	return win.CallWindowProc(prev, hwnd, msg, wParam, lParam)
 }
 
 // barGrip 悬浮工具条左侧的拖动手柄：自绘 2×3 圆点，
@@ -1082,8 +1130,9 @@ func (e *emptyStateView) paint(canvas *walk.Canvas, bounds walk.Rectangle) error
 }
 
 var (
-	focusPrevMu sync.Mutex
-	focusPrev   = map[win.HWND]uintptr{}
+	focusPrevMu       sync.Mutex
+	focusPrev         = map[win.HWND]uintptr{}
+	focusLostHandlers = map[win.HWND]func(){}
 )
 
 var focusWndProcPtr = syscall.NewCallback(focusWndProc)
@@ -1102,16 +1151,28 @@ func installFocusRedraw(hwnd win.HWND) {
 	focusPrevMu.Unlock()
 }
 
+func installFocusLostHandler(hwnd win.HWND, handler func()) {
+	installFocusRedraw(hwnd)
+	focusPrevMu.Lock()
+	focusLostHandlers[hwnd] = handler
+	focusPrevMu.Unlock()
+}
+
 func focusWndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
 	if msg == win.WM_SETFOCUS || msg == win.WM_KILLFOCUS {
 		win.InvalidateRect(hwnd, nil, false)
 	}
 	focusPrevMu.Lock()
 	prev := focusPrev[hwnd]
+	onLostFocus := focusLostHandlers[hwnd]
 	if msg == win.WM_NCDESTROY {
 		delete(focusPrev, hwnd)
+		delete(focusLostHandlers, hwnd)
 	}
 	focusPrevMu.Unlock()
+	if (msg == win.WM_KILLFOCUS || msg == win.WM_NCDESTROY) && onLostFocus != nil {
+		onLostFocus()
+	}
 	if prev == 0 {
 		return win.DefWindowProc(hwnd, msg, wParam, lParam)
 	}
@@ -1133,6 +1194,10 @@ func blendColor(fg, bg walk.Color, alpha float64) walk.Color {
 // drawFocusRing 在控件获得键盘焦点时绘制 2px 焦点环（鼠标点击不显示）。
 func drawFocusRing(hdc windows.Handle, hwnd win.HWND, x, y, w, h, radius int, accent, back walk.Color) {
 	if win.GetFocus() != hwnd {
+		return
+	}
+	if activePalette.HighContrast {
+		view.StrokeRoundRect(hdc, x, y, w, h, radius+2, 2, uint32(accent))
 		return
 	}
 	view.StrokeRoundRect(hdc, x, y, w, h, radius, 2, uint32(blendColor(accent, back, 0.4)))
@@ -1164,9 +1229,70 @@ func trackHoverAfterMove(cw *walk.CustomWidget, hover *bool) {
 	})
 }
 
-// trackHover 光标离开按钮后清除悬停态。
+func (b *flatButton) setHovered(hover bool) {
+	if b.hover == hover {
+		return
+	}
+	b.hover = hover
+	target := 0.0
+	if hover {
+		target = 1
+	}
+	if activePalette.HighContrast || !animationsEnabled() {
+		b.hoverAmount = target
+		b.Invalidate()
+		return
+	}
+	b.hoverGen++
+	generation := b.hoverGen
+	start := b.hoverAmount
+	started := time.Now()
+	var step func()
+	step = func() {
+		if b.CustomWidget.IsDisposed() || b.hoverGen != generation {
+			return
+		}
+		progress := float64(time.Since(started)) / float64(160*time.Millisecond)
+		if progress > 1 {
+			progress = 1
+		}
+		eased := 1 - (1-progress)*(1-progress)
+		b.hoverAmount = start + (target-start)*eased
+		b.Invalidate()
+		if progress < 1 {
+			time.AfterFunc(16*time.Millisecond, func() {
+				if b.CustomWidget.IsDisposed() {
+					return
+				}
+				b.Synchronize(step)
+			})
+		}
+	}
+	step()
+}
+
 func (b *flatButton) trackHover() {
-	trackHoverAfterMove(b.CustomWidget, &b.hover)
+	time.AfterFunc(300*time.Millisecond, func() {
+		cw := b.CustomWidget
+		if cw.IsDisposed() {
+			return
+		}
+		var pt win.POINT
+		if !win.GetCursorPos(&pt) {
+			return
+		}
+		var r win.RECT
+		if !win.GetWindowRect(cw.Handle(), &r) {
+			return
+		}
+		inside := int(pt.X) >= int(r.Left) && int(pt.X) < int(r.Right) &&
+			int(pt.Y) >= int(r.Top) && int(pt.Y) < int(r.Bottom)
+		cw.Synchronize(func() {
+			if !cw.IsDisposed() {
+				b.setHovered(inside)
+			}
+		})
+	})
 }
 
 func (b *flatButton) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
@@ -1183,14 +1309,17 @@ func (b *flatButton) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 	if b.primary {
 		fill, border, text = p.Accent, p.Accent, p.AccentText
 	}
-	if b.hover && b.enabled {
+	if b.hoverAmount > 0 && b.enabled {
+		amount := b.hoverAmount
 		if b.primary {
-			fill = p.AccentHover
-			border = p.AccentHover
+			fill = blendColor(p.AccentHover, p.Accent, amount)
+			border = fill
 		} else if b.overlay {
-			fill, border = p.BarHover, p.Accent
+			fill = blendColor(p.BarHover, p.BarBg, amount)
+			border = blendColor(p.Accent, p.BarBorder, amount)
 		} else {
-			fill, border = p.Hover, p.Accent
+			fill = blendColor(p.Hover, p.Surface, amount)
+			border = blendColor(p.Accent, p.Border, amount)
 		}
 	}
 	if b.pressed {
@@ -1255,6 +1384,7 @@ func (b *flatButton) SetText(s string) {
 		return
 	}
 	b.text = s
+	_ = b.Accessibility().SetName(s)
 	b.Invalidate()
 }
 

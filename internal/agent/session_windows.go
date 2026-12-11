@@ -159,8 +159,9 @@ func startProcessInSession(token windows.Token, args []string, sid uint32) bool 
 	si := &windows.StartupInfo{Desktop: desktop}
 	si.Cb = uint32(unsafe.Sizeof(*si))
 	var pi windows.ProcessInformation
+	// Keep the interactive desktop clear; a console can cover local input.
 	err = windows.CreateProcessAsUser(token, appName, cmdLine, nil, nil, false,
-		windows.CREATE_UNICODE_ENVIRONMENT|windows.CREATE_NEW_CONSOLE, env, dir, si, &pi)
+		windows.CREATE_UNICODE_ENVIRONMENT|windows.CREATE_NO_WINDOW, env, dir, si, &pi)
 	if err != nil {
 		logOnce(sid+0x100, "会话 %d 内启动失败: %v", sid, err)
 		return false

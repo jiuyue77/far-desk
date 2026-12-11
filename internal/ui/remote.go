@@ -15,6 +15,8 @@ import (
 )
 
 const wsTabStop = 0x00010000
+const remoteMouseMoveInterval = 8 * time.Millisecond
+const cursorPredictionGrace = 100 * time.Millisecond
 
 // remoteView 远程画面自绘控件：绘制视频帧、本地光标，并把键鼠事件转发给受控端。
 type remoteView struct {
@@ -47,6 +49,7 @@ func newRemoteView(parent walk.Container, sess *sessionView) (*remoteView, error
 	// 双缓冲：光标移动会触发重绘，单缓冲重绘会先填背景再贴图，肉眼可见闪烁。
 	cw.SetPaintMode(walk.PaintBuffered)
 	cw.SetInvalidatesOnResize(true)
+	installFocusLostHandler(cw.Handle(), rv.sess.sendReleaseAll)
 
 	cw.MouseMove().Attach(func(x, y int, button walk.MouseButton) {
 		// 全屏时鼠标移到画面顶部唤出工具条（mstsc 的连接栏交互）；
@@ -143,7 +146,7 @@ func (rv *remoteView) setImage(img *image.RGBA) {
 // 以本地预测为准，否则箭头会被旧位置拉回去，产生「慢半拍」的观感。
 func (rv *remoteView) setCursor(x, y int, visible bool) {
 	rv.mu.Lock()
-	if time.Since(rv.lastPredict) < 500*time.Millisecond {
+	if time.Since(rv.lastPredict) < cursorPredictionGrace {
 		rv.mu.Unlock()
 		return
 	}
@@ -185,7 +188,7 @@ func (rv *remoteView) toImage(x, y int) (int, int, bool) {
 }
 
 // onMove 处理鼠标移动：本地先按当前位置预测绘制光标（不等受控端回传），
-// 再以 4ms 节流上报。节流窗口内的最后一个位置会定时补发，
+// 再以 8ms 节流上报。节流窗口内的最后一个位置会定时补发，
 // 否则快速甩动后受控端指针会停在旧位置，点击前的画面显得「跟不上」。
 func (rv *remoteView) onMove(x, y int) {
 	if !rv.sess.viewer.IsActive() {
@@ -203,14 +206,14 @@ func (rv *remoteView) onMove(x, y int) {
 	if paint {
 		rv.lastPaint = now
 	}
-	send := now.Sub(rv.lastMove) >= 4*time.Millisecond
+	send := now.Sub(rv.lastMove) >= remoteMouseMoveInterval
 	if send {
 		rv.lastMove = now
 		rv.pending = false
 	} else {
 		rv.pendingX, rv.pendingY, rv.pending = mx, my, true
 		if rv.flushTimer == nil {
-			rv.flushTimer = time.AfterFunc(4*time.Millisecond, rv.flushPending)
+			rv.flushTimer = time.AfterFunc(remoteMouseMoveInterval, rv.flushPending)
 		}
 	}
 	rv.mu.Unlock()

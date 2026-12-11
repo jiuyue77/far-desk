@@ -427,6 +427,11 @@ func run() {
 		log.Printf("本次连接未获目标机批准，已断开")
 		return
 	}
+	defer func() {
+		if err := input.ReleaseAll(); err != nil {
+			log.Printf("会话结束时释放远程输入失败: %v", err)
+		}
+	}()
 	// 会话结束（进程退出）时删除本机剪贴板暂存文件。
 	defer xfer.CleanupStaging(0)
 	// 会话结束（进程退出/连接断开）时务必关闭隐私屏，避免黑窗残留在目标机。
@@ -895,15 +900,17 @@ func run() {
 		case <-statsTicker.C:
 			snap := st.sample()
 			payload, _ := json.Marshal(struct {
-				FPS      float64 `json:"fps"`
-				KBps     float64 `json:"kbps"`
-				EncodeMS float64 `json:"encodeMs"`
-				Drops    float64 `json:"drops"`
-				Quality  int     `json:"quality"`
-				Mode     string  `json:"mode"`
+				FPS         float64 `json:"fps"`
+				KBps        float64 `json:"kbps"`
+				CaptureMS   float64 `json:"captureMs"`
+				EncodeMS    float64 `json:"encodeMs"`
+				Drops       float64 `json:"drops"`
+				Quality     int     `json:"quality"`
+				Mode        string  `json:"mode"`
+				CaptureMode string  `json:"captureMode"`
 			}{
-				FPS: snap.fps, KBps: snap.kbps, EncodeMS: snap.encodeMS,
-				Drops: snap.drops, Quality: adaptCtl.Quality(), Mode: hw.modeText(),
+				FPS: snap.fps, KBps: snap.kbps, CaptureMS: snap.captureMS, EncodeMS: snap.encodeMS,
+				Drops: snap.drops, Quality: adaptCtl.Quality(), Mode: hw.modeText(), CaptureMode: cap.Mode(),
 			})
 			if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanCtrl, Type: proto.CtrlStats, Payload: payload}); err != nil {
 				log.Printf("发送统计失败: %v", err)
@@ -1005,8 +1012,14 @@ func readCtrl(conn proto.FrameConn, done chan<- error, clipW *clipboard.Watcher,
 			}
 		case f.Chan == proto.ChanCtrl && f.Type == proto.CtrlSetPerms:
 			if len(f.Payload) >= 1 {
-				sessionPerms.Store(uint32(f.Payload[0]) & proto.PermAll)
-				log.Printf("会话权限已更新: 0x%x", sessionPerms.Load())
+				perms := uint32(f.Payload[0]) & proto.PermAll
+				previous := sessionPerms.Swap(perms)
+				if previous&proto.PermControl != 0 && perms&proto.PermControl == 0 {
+					if err := input.ReleaseAll(); err != nil {
+						log.Printf("收回控制权限时释放远程输入失败: %v", err)
+					}
+				}
+				log.Printf("会话权限已更新: 0x%x", perms)
 				if !allowed(proto.PermAudio) {
 					select {
 					case audioCh <- false:
@@ -1113,6 +1126,10 @@ func handleInput(f *proto.Frame) {
 	d := displaySnapshot()
 	m := input.Monitor{Left: d.Left, Top: d.Top, Width: d.Width, Height: d.Height}
 	switch f.Type {
+	case proto.InputReleaseAll:
+		if err := input.ReleaseAll(); err != nil {
+			log.Printf("控制端失焦时释放远程输入失败: %v", err)
+		}
 	case proto.InputSAS:
 		log.Printf("收到 Ctrl+Alt+Del 请求")
 		input.SendSAS()

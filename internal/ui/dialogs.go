@@ -380,7 +380,7 @@ type pairDialogResult struct {
 // 这是方式一（自研远控）的主入口，连接只用配对密码鉴权，不需要管理员账号。
 func showPairDialog(owner walk.Form, defaultPort int) pairDialogResult {
 	res := pairDialogResult{}
-	dlg, _ := newDialogScaffold(owner, i18n.T("pair.title"), 520, 420)
+	dlg, _ := newDialogScaffold(owner, i18n.T("pair.title"), 520, 450)
 	if dlg == nil {
 		return res
 	}
@@ -409,6 +409,9 @@ func showPairDialog(owner walk.Form, defaultPort int) pairDialogResult {
 	keyHint, _ := walk.NewLabel(dlg)
 	keyHint.SetName("dim")
 	keyHint.SetText(i18n.T("pair.key.tip"))
+	natHint, _ := walk.NewLabel(dlg)
+	natHint.SetName("dim")
+	natHint.SetText(i18n.T("pair.nat.tip"))
 
 	confirmed := false
 	dialogButtons(dlg, i18n.T("common.ok"), i18n.T("common.cancel"), func() {
@@ -1010,6 +1013,11 @@ func formatDetails(d session.Details) string {
 		i18n.T("details.resolution")+": "+res,
 		fmt.Sprintf("%s: %.1f", i18n.T("details.fps"), d.FPS),
 		fmt.Sprintf("%s: %.0f KB/s", i18n.T("details.kbps"), d.KBps),
+		fmt.Sprintf("%s: %.1f", i18n.T("details.senderFps"), d.AgentFPS),
+		fmt.Sprintf("%s: %.0f KB/s", i18n.T("details.senderKbps"), d.AgentKBps),
+		i18n.T("details.captureMode")+": "+d.CaptureMode,
+		fmt.Sprintf("%s: %.1f ms", i18n.T("details.capture"), d.CaptureMS),
+		fmt.Sprintf("%s: %.1f ms", i18n.T("details.decode"), d.DecodeMS),
 		fmt.Sprintf("%s: %.1f ms", i18n.T("details.encode"), d.EncodeMS),
 		fmt.Sprintf("%s: %.1f ms", i18n.T("details.rtt"), d.RTTMS),
 		i18n.T("details.duration")+": "+d.Duration.Truncate(time.Second).String(),

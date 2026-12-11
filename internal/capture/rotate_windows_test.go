@@ -81,3 +81,15 @@ func TestPickRotationBySurfaceSize(t *testing.T) {
 		t.Fatalf("应整帧旋转 180°，实际 %d", got)
 	}
 }
+
+func TestSameFramePixelsDetectsScreenChanges(t *testing.T) {
+	a := &Frame{Width: 2, Height: 1, Stride: 12, Pix: []byte{1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0}}
+	b := &Frame{Width: 2, Height: 1, Stride: 8, Pix: []byte{1, 2, 3, 4, 5, 6, 7, 8}}
+	if !sameFramePixels(a, b) {
+		t.Fatal("equal visible pixels with different row padding should match")
+	}
+	b.Pix[4] = 9
+	if sameFramePixels(a, b) {
+		t.Fatal("different visible pixels should not match")
+	}
+}

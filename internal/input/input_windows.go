@@ -5,6 +5,7 @@ package input
 
 import (
 	"fmt"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -48,6 +49,10 @@ var (
 
 	sasDLL    = windows.NewLazySystemDLL("sas.dll")
 	procSASFn = sasDLL.NewProc("SendSAS")
+
+	heldMu      sync.Mutex
+	heldKeys    = map[uint16]bool{}
+	heldButtons = map[int]bool{}
 )
 
 // SendSAS 触发 Ctrl+Alt+Del。调用无返回值，目标机策略 SoftwareSASGeneration
@@ -143,7 +148,17 @@ func MouseButton(button int, down bool, x, y, imgW, imgH int, m Monitor) error {
 	in := input{typ: inputMouse}
 	mi := (*mouseInput)(unsafe.Pointer(&in.union[0]))
 	*mi = mouseInput{dwFlags: flag}
-	return send(&in)
+	heldMu.Lock()
+	defer heldMu.Unlock()
+	if err := send(&in); err != nil {
+		return err
+	}
+	if down {
+		heldButtons[button] = true
+	} else {
+		delete(heldButtons, button)
+	}
+	return nil
 }
 
 // MouseWheel 发送滚轮事件，delta 为 WHEEL_DELTA 的整数倍（正数向上）。
@@ -174,7 +189,74 @@ func Key(vk uint16, down, extended bool) error {
 	in := input{typ: inputKeyboard}
 	ki := (*keybdInput)(unsafe.Pointer(&in.union[0]))
 	*ki = keybdInput{wVk: vk, wScan: uint16(scan), dwFlags: flags}
-	return send(&in)
+	heldMu.Lock()
+	defer heldMu.Unlock()
+	if err := send(&in); err != nil {
+		return err
+	}
+	if down {
+		heldKeys[vk] = extended
+	} else {
+		delete(heldKeys, vk)
+	}
+	return nil
+}
+
+// ReleaseAll balances injected key/button downs if a release frame was lost or
+// the connection/permission ended while the remote user was holding input.
+func ReleaseAll() error {
+	heldMu.Lock()
+	defer heldMu.Unlock()
+
+	batch := releaseInputs(heldKeys, heldButtons)
+	if len(batch) == 0 {
+		return nil
+	}
+	n, _, err := procSendInput.Call(
+		uintptr(len(batch)),
+		uintptr(unsafe.Pointer(&batch[0])),
+		unsafe.Sizeof(batch[0]),
+	)
+	if n != uintptr(len(batch)) {
+		return fmt.Errorf("释放注入输入失败（已处理 %d/%d 项）: %v", n, len(batch), err)
+	}
+	heldKeys = make(map[uint16]bool)
+	heldButtons = make(map[int]bool)
+	return nil
+}
+
+func releaseInputs(keys map[uint16]bool, buttons map[int]bool) []input {
+	batch := make([]input, 0, len(keys)+len(buttons))
+	for vk, extended := range keys {
+		flags := uint32(keyUp)
+		if extended {
+			flags |= keyExtended
+		}
+		item := input{typ: inputKeyboard}
+		ki := (*keybdInput)(unsafe.Pointer(&item.union[0]))
+		ki.wVk = vk
+		ki.dwFlags = flags
+		batch = append(batch, item)
+	}
+	for button := range buttons {
+		var flag uint32
+		switch button {
+		case ButtonLeft:
+			flag = mouseLeftUp
+		case ButtonRight:
+			flag = mouseRightUp
+		case ButtonMiddle:
+			flag = mouseMiddleUp
+		}
+		if flag == 0 {
+			continue
+		}
+		item := input{typ: inputMouse}
+		mi := (*mouseInput)(unsafe.Pointer(&item.union[0]))
+		mi.dwFlags = flag
+		batch = append(batch, item)
+	}
+	return batch
 }
 
 func send(in *input) error {

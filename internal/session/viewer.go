@@ -23,20 +23,25 @@ import (
 type Details struct {
 	Hostname string
 	// DeviceCode 受控端上报的设备码，用于核对目标机；旧版 agent 为空
-	DeviceCode string
-	OS         string
-	Agent      string
-	Protocol   string // 实际传输方式：tcp / udp / quic
-	Mode       string // 受控端选择的模式：tcp / udp / quic / auto
-	RemoteAddr string
-	Width      int
-	Height     int
-	FPS        float64 // 最近一秒
-	KBps       float64
-	AvgFPS     float64 // 整个会话
-	AvgKBps    float64
-	EncodeMS   float64
-	RTTMS      float64
+	DeviceCode  string
+	OS          string
+	Agent       string
+	Protocol    string // 实际传输方式：tcp / udp / quic
+	Mode        string // 受控端选择的模式：tcp / udp / quic / auto
+	RemoteAddr  string
+	Width       int
+	Height      int
+	FPS         float64 // 最近一秒
+	KBps        float64
+	AgentFPS    float64
+	AgentKBps   float64
+	CaptureMode string
+	AvgFPS      float64 // 整个会话
+	AvgKBps     float64
+	CaptureMS   float64
+	DecodeMS    float64
+	EncodeMS    float64
+	RTTMS       float64
 	// Drops 每秒因采集/编码超时被跳过的帧数
 	Drops float64
 	// EncodeMode 受控端上报的编码方式
@@ -87,7 +92,10 @@ type Viewer struct {
 	OnRDPPrep func(proto.RDPPrepResult)
 
 	// Inbox 待发送的输入/剪贴板帧；由调用方初始化。无会话时写入会被丢弃。
-	Inbox chan *proto.Frame
+	Inbox         chan *proto.Frame
+	inputs        inputFrameQueue
+	inputWake     chan struct{}
+	inputWakeOnce sync.Once
 
 	connMu sync.Mutex
 	conn   proto.FrameConn
@@ -111,12 +119,14 @@ type Viewer struct {
 }
 
 type agentStats struct {
-	EncodeMS float64 `json:"encodeMs"`
-	FPS      float64 `json:"fps"`
-	KBps     float64 `json:"kbps"`
-	Drops    float64 `json:"drops"`
-	Quality  int     `json:"quality"`
-	Mode     string  `json:"mode"`
+	CaptureMS   float64 `json:"captureMs"`
+	EncodeMS    float64 `json:"encodeMs"`
+	FPS         float64 `json:"fps"`
+	KBps        float64 `json:"kbps"`
+	Drops       float64 `json:"drops"`
+	Quality     int     `json:"quality"`
+	Mode        string  `json:"mode"`
+	CaptureMode string  `json:"captureMode"`
 }
 
 type connStats struct {
@@ -129,7 +139,12 @@ type connStats struct {
 	last        time.Time
 	fps         float64
 	kbps        float64
+	agentFPS    float64
+	agentKBps   float64
+	captureMode string
 	encodeMS    float64
+	captureMS   float64
+	decodeMS    float64
 	rttMS       float64
 	drops       float64
 	quality     int
@@ -169,6 +184,8 @@ func (v *Viewer) Handle(c proto.FrameConn, hello *proto.Hello) error {
 	v.decMask = localDecoderMask()
 
 	v.drainInbox()
+	v.inputs.clear()
+	v.inputWakeOnce.Do(func() { v.inputWake = make(chan struct{}, 1) })
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -185,6 +202,7 @@ func (v *Viewer) Handle(c proto.FrameConn, hello *proto.Hello) error {
 	v.closeDecoder()
 	close(done)
 	wg.Wait()
+	v.inputs.clear()
 	// 先清活动标记再回调 OnEnd：自动重连依赖「会话已结束」这一状态。
 	v.active.Store(false)
 	v.connMu.Lock()
@@ -204,6 +222,7 @@ func (v *Viewer) Handle(c proto.FrameConn, hello *proto.Hello) error {
 func (v *Viewer) readLoop(c proto.FrameConn, st *connStats) error {
 	var canvas *image.RGBA
 	pending := 0
+	var frameDecodeStarted time.Time
 	for {
 		f, err := c.ReadFrame()
 		if err != nil {
@@ -274,6 +293,7 @@ func (v *Viewer) readLoop(c proto.FrameConn, st *connStats) error {
 					canvas = image.NewRGBA(image.Rect(0, 0, w, h))
 				}
 				pending = count
+				frameDecodeStarted = time.Now()
 			case proto.VideoFrameTile:
 				if canvas == nil {
 					continue
@@ -296,15 +316,20 @@ func (v *Viewer) readLoop(c proto.FrameConn, st *connStats) error {
 					pending--
 				}
 				if pending == 0 {
+					if !frameDecodeStarted.IsZero() {
+						st.setDecode(float64(time.Since(frameDecodeStarted)) / float64(time.Millisecond))
+					}
 					st.addFrame(canvas.Rect.Dx(), canvas.Rect.Dy())
 					if v.OnFrame != nil {
-						v.OnFrame(canvas)
+						v.OnFrame(cloneRGBA(canvas))
 					}
 				}
 			case proto.VideoStreamConfig:
 				v.applyStreamConfig(f.Payload)
 			case proto.VideoStreamChunk:
+				started := time.Now()
 				v.decodeChunk(st, f.Payload)
+				st.setDecode(float64(time.Since(started)) / float64(time.Millisecond))
 			}
 		case proto.ChanCursor:
 			if f.Type == proto.CursorPos && len(f.Payload) >= 5 && v.OnCursor != nil {
@@ -357,10 +382,28 @@ func (v *Viewer) readLoop(c proto.FrameConn, st *connStats) error {
 }
 
 // writeLoop 发送输入/剪贴板事件，并每秒发一次 PING 测量 RTT
+func cloneRGBA(src *image.RGBA) *image.RGBA {
+	dst := image.NewRGBA(src.Rect)
+	copy(dst.Pix, src.Pix)
+	return dst
+}
+
 func (v *Viewer) writeLoop(c proto.FrameConn, done <-chan struct{}) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		if f := v.inputs.pop(); f != nil {
+			if err := c.WriteFrame(f); err != nil {
+				_ = c.Close()
+				return
+			}
+			continue
+		}
 		select {
 		case <-done:
 			return
@@ -372,6 +415,8 @@ func (v *Viewer) writeLoop(c proto.FrameConn, done <-chan struct{}) {
 				_ = c.Close()
 				return
 			}
+		case <-v.inputWake:
+			// The next loop iteration sends queued input before lower-priority frames.
 		case <-ticker.C:
 			buf := make([]byte, 8)
 			binary.BigEndian.PutUint64(buf, uint64(time.Now().UnixNano()))
@@ -407,6 +452,15 @@ func (v *Viewer) detailsLoop(st *connStats, base Details, done <-chan struct{}) 
 // Send 非阻塞投递一帧（输入/剪贴板），无会话或队列满时丢弃
 func (v *Viewer) Send(f *proto.Frame) {
 	if v.Inbox == nil {
+		return
+	}
+	if f != nil && f.Chan == proto.ChanInput {
+		v.inputWakeOnce.Do(func() { v.inputWake = make(chan struct{}, 1) })
+		v.inputs.push(f)
+		select {
+		case v.inputWake <- struct{}{}:
+		default:
+		}
 		return
 	}
 	select {
@@ -649,7 +703,7 @@ func (v *Viewer) decodeChunk(st *connStats, p []byte) {
 	}
 	st.addFrame(img.Rect.Dx(), img.Rect.Dy())
 	if v.OnFrame != nil {
-		v.OnFrame(img)
+		v.OnFrame(cloneRGBA(img))
 	}
 }
 
@@ -729,6 +783,10 @@ func (s *connStats) addBytes(n int) {
 
 func (s *connStats) setStats(a agentStats) {
 	s.mu.Lock()
+	s.agentFPS = a.FPS
+	s.agentKBps = a.KBps
+	s.captureMode = a.CaptureMode
+	s.captureMS = a.CaptureMS
 	s.encodeMS = a.EncodeMS
 	s.drops = a.Drops
 	s.quality = a.Quality
@@ -739,6 +797,12 @@ func (s *connStats) setStats(a agentStats) {
 func (s *connStats) setRTT(v float64) {
 	s.mu.Lock()
 	s.rttMS = v
+	s.mu.Unlock()
+}
+
+func (s *connStats) setDecode(v float64) {
+	s.mu.Lock()
+	s.decodeMS = v
 	s.mu.Unlock()
 }
 
@@ -759,6 +823,10 @@ func (s *connStats) apply(d *Details) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d.FPS, d.KBps = s.fps, s.kbps
+	d.AgentFPS, d.AgentKBps = s.agentFPS, s.agentKBps
+	d.CaptureMode = s.captureMode
+	d.CaptureMS = s.captureMS
+	d.DecodeMS = s.decodeMS
 	d.EncodeMS, d.RTTMS = s.encodeMS, s.rttMS
 	d.Drops, d.Quality, d.EncodeMode = s.drops, s.quality, s.mode
 	d.Width, d.Height = s.w, s.h
@@ -773,6 +841,10 @@ func (s *connStats) finalize(d *Details) {
 		d.AvgKBps = float64(s.totalBytes) / elapsed / 1024
 	}
 	d.FPS, d.KBps = s.fps, s.kbps
+	d.AgentFPS, d.AgentKBps = s.agentFPS, s.agentKBps
+	d.CaptureMode = s.captureMode
+	d.CaptureMS = s.captureMS
+	d.DecodeMS = s.decodeMS
 	d.EncodeMS, d.RTTMS = s.encodeMS, s.rttMS
 	d.Drops, d.Quality, d.EncodeMode = s.drops, s.quality, s.mode
 	d.Width, d.Height = s.w, s.h

@@ -19,9 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
-	"unsafe"
 
 	"github.com/lxn/walk"
 	"github.com/lxn/win"
@@ -99,19 +97,24 @@ type App struct {
 	actProbe       *walk.Action
 	actFixRDP      *walk.Action
 
-	tbButtons []tbButton
-	texts     []textBinding
+	tbButtons  []tbButton
+	texts      []textBinding
+	menus      []commandMenu
+	actionRuns map[*walk.Action]func()
 
-	sessions []*sessionView
-	sessMu   sync.Mutex
-	activeS  *sessionView
-	dataHub  *session.DataHub
-	clip     *clipboard.Watcher
-	listener *transport.TCPListener
-	quicLn   *transport.QUICListener
-	udpLn    *transport.UDPListener
-	dataLn   *transport.TCPListener
-	share    *deploy.Share
+	sessions                     []*sessionView
+	sessMu                       sync.Mutex
+	activeS                      *sessionView
+	tabDragSource                *sessionView
+	tabDragStartX, tabDragStartY int32
+	tabDragMoved                 bool
+	dataHub                      *session.DataHub
+	clip                         *clipboard.Watcher
+	listener                     *transport.TCPListener
+	quicLn                       *transport.QUICListener
+	udpLn                        *transport.UDPListener
+	dataLn                       *transport.TCPListener
+	share                        *deploy.Share
 
 	// 远程会话独立窗口：仅在有会话时显示，主窗口只保留设备列表
 	sessWin              *walk.MainWindow
@@ -185,7 +188,7 @@ func Run() error {
 	i18n.SetLang(settings.Language)
 	activePalette = resolvePalette(settings.Theme)
 	// 进程级深色模式必须在创建菜单和窗口前设置，否则标题栏/菜单不跟随。
-	winui.SetAppDarkMode(activePalette.Dark)
+	winui.SetAppDarkMode(activePalette.Dark && !activePalette.HighContrast)
 	// 清理上次运行遗留的剪贴板暂存文件。
 	xfer.CleanupStaging(24 * time.Hour)
 
@@ -302,14 +305,25 @@ func (a *App) buildWindow() error {
 	}
 	mw.SetTitle(i18n.T("app.title"))
 	mw.SetSize(initialSize(mw.DPI()))
-	mw.SetLayout(walk.NewVBoxLayout())
+	mainLayout := walk.NewVBoxLayout()
+	mw.SetLayout(mainLayout)
 
 	// 底部信息栏用自绘 Composite 实现，便于跟随主题配色（原生状态栏在深色下仍是亮色）。
 	a.mw.StatusBar().SetVisible(false)
 	a.buildMenu()
+	if !win.SetMenu(a.mw.Handle(), 0) {
+		return fmt.Errorf("隐藏系统菜单栏失败")
+	}
+	win.DrawMenuBar(a.mw.Handle())
+	if err := a.buildCommandBar(mw); err != nil {
+		return err
+	}
 
 	content, err := walk.NewComposite(mw)
 	if err != nil {
+		return err
+	}
+	if err := mainLayout.SetStretchFactor(content, 1); err != nil {
 		return err
 	}
 	// 三行网格：顶部工作台 / 设备卡片 / 信息栏，只有卡片吃掉富余高度。
@@ -792,16 +806,38 @@ func (a *App) addSession(dev devmgr.Device) *sessionView {
 			s.tabBtn = btn
 			_ = btn.SetToolTipText(s.dev.IP)
 			btn.MouseDown().Attach(func(x, y int, button walk.MouseButton) {
-				if button == walk.RightButton {
+				switch button {
+				case walk.RightButton:
 					a.showTabMenu(s)
+				case walk.MiddleButton:
+					a.closeSession(s)
+				case walk.LeftButton:
+					var pt win.POINT
+					if win.GetCursorPos(&pt) {
+						a.tabDragSource = s
+						a.tabDragStartX, a.tabDragStartY = pt.X, pt.Y
+						a.tabDragMoved = false
+					}
 				}
 			})
+			btn.MouseMove().Attach(func(x, y int, button walk.MouseButton) {
+				if button == walk.LeftButton && a.tabDragSource != nil {
+					a.moveDraggedTab(a.tabDragSource)
+				}
+			})
+			btn.MouseUp().Attach(func(x, y int, button walk.MouseButton) {
+				if button == walk.LeftButton {
+					a.tabDragSource = nil
+				}
+			})
+			_ = btn.Accessibility().SetName(s.tabLabel())
 		}
 		if btn, err := newFlatButtonSized(a.tabStrip, "×", false, 24, 30, func() {
 			a.closeSession(s)
 		}); err == nil {
 			s.tabClose = btn
 			_ = btn.SetToolTipText(i18n.T("session.tab.close"))
+			_ = btn.Accessibility().SetName(i18n.T("session.tab.close"))
 		}
 	}
 	a.sessMu.Lock()
@@ -814,6 +850,9 @@ func (a *App) addSession(dev devmgr.Device) *sessionView {
 
 // removeSession 移除会话并释放其控件；没有会话时隐藏会话窗口。
 func (a *App) removeSession(s *sessionView) {
+	if a.tabDragSource == s {
+		a.tabDragSource = nil
+	}
 	a.sessMu.Lock()
 	idx := -1
 	for i, item := range a.sessions {
@@ -1050,48 +1089,66 @@ func (a *App) layoutTabs() {
 	}
 }
 
-// menuEntry 弹出菜单中的一项。
-type menuEntry struct {
-	id      uint32
-	text    string
-	enabled bool
-}
-
-// popupMenu 在鼠标位置弹出菜单并返回选中项 ID，0 表示取消。
-func (a *App) popupMenu(entries []menuEntry) uint32 {
-	if a.sessWin == nil {
-		return 0
-	}
-	hmenu := win.CreatePopupMenu()
-	if hmenu == 0 {
-		return 0
-	}
-	defer win.DestroyMenu(hmenu)
-	for _, e := range entries {
-		state := uint32(win.MFS_ENABLED)
-		if !e.enabled {
-			state = win.MFS_DISABLED
-		}
-		win.InsertMenuItem(hmenu, e.id, true, &win.MENUITEMINFO{
-			CbSize:     uint32(unsafe.Sizeof(win.MENUITEMINFO{})),
-			FMask:      win.MIIM_ID | win.MIIM_STRING | win.MIIM_STATE,
-			FType:      win.MFT_STRING,
-			FState:     state,
-			WID:        e.id,
-			DwTypeData: syscall.StringToUTF16Ptr(e.text),
-		})
+func (a *App) moveDraggedTab(source *sessionView) {
+	if source == nil || a.tabDragSource != source {
+		return
 	}
 	var pt win.POINT
 	if !win.GetCursorPos(&pt) {
-		return 0
+		return
 	}
-	root := a.sessWin.Handle()
-	win.SetForegroundWindow(root)
-	cmd := win.TrackPopupMenuEx(hmenu,
-		win.TPM_LEFTALIGN|win.TPM_TOPALIGN|win.TPM_RETURNCMD|win.TPM_NOANIMATION,
-		pt.X, pt.Y, root, nil)
-	win.PostMessage(root, win.WM_NULL, 0, 0)
-	return uint32(cmd)
+	dx, dy := int(pt.X-a.tabDragStartX), int(pt.Y-a.tabDragStartY)
+	if !a.tabDragMoved && dx*dx+dy*dy < 36 {
+		return
+	}
+	a.tabDragMoved = true
+
+	a.sessMu.Lock()
+	list := append([]*sessionView(nil), a.sessions...)
+	a.sessMu.Unlock()
+	from := -1
+	target := 0
+	for i, item := range list {
+		if item == source {
+			from = i
+			continue
+		}
+		if item.tabBtn == nil {
+			continue
+		}
+		var r win.RECT
+		if win.GetWindowRect(item.tabBtn.Handle(), &r) && pt.X > (r.Left+r.Right)/2 {
+			target = i + 1
+		}
+	}
+	if from < 0 {
+		return
+	}
+	if target > from {
+		target--
+	}
+	if target < 0 {
+		target = 0
+	}
+	if target >= len(list) {
+		target = len(list) - 1
+	}
+	if target == from {
+		return
+	}
+
+	a.sessMu.Lock()
+	for i, item := range a.sessions {
+		if item == source {
+			a.sessions = append(a.sessions[:i], a.sessions[i+1:]...)
+			break
+		}
+	}
+	a.sessions = append(a.sessions, nil)
+	copy(a.sessions[target+1:], a.sessions[target:])
+	a.sessions[target] = source
+	a.sessMu.Unlock()
+	a.layoutTabs()
 }
 
 // showTabMenu 在会话标签上弹出右键菜单：重新连接 / 关闭会话。
@@ -1101,8 +1158,8 @@ func (a *App) showTabMenu(s *sessionView) {
 	}
 	reachable := s.user != "" || s.pass != ""
 	cmd := a.popupMenu([]menuEntry{
-		{1, i18n.T("session.reconnect"), reachable && !s.connecting},
-		{2, i18n.T("session.tab.close"), true},
+		{id: 1, text: i18n.T("session.reconnect"), enabled: reachable && !s.connecting, icon: "refresh"},
+		{id: 2, text: i18n.T("session.tab.close"), enabled: true, icon: "close", danger: true},
 	})
 	switch cmd {
 	case 1:
@@ -1133,14 +1190,14 @@ func (a *App) showComboMenu() {
 		cmdCtrlEsc
 	)
 	cmd := a.popupMenu([]menuEntry{
-		{cmdSAS, i18n.T("combo.sas"), true},
-		{cmdAltTab, i18n.T("combo.altTab"), true},
-		{cmdAltShiftTab, i18n.T("combo.altShiftTab"), true},
-		{cmdWin, i18n.T("combo.win"), true},
-		{cmdTaskMgr, i18n.T("combo.taskMgr"), true},
-		{cmdAltF4, i18n.T("combo.altF4"), true},
-		{cmdLock, i18n.T("combo.lock"), true},
-		{cmdCtrlEsc, i18n.T("combo.ctrlEsc"), true},
+		{id: cmdSAS, text: i18n.T("combo.sas"), enabled: true, icon: "keyboard"},
+		{id: cmdAltTab, text: i18n.T("combo.altTab"), enabled: true, icon: "keyboard"},
+		{id: cmdAltShiftTab, text: i18n.T("combo.altShiftTab"), enabled: true, icon: "keyboard"},
+		{id: cmdWin, text: i18n.T("combo.win"), enabled: true, icon: "keyboard"},
+		{id: cmdTaskMgr, text: i18n.T("combo.taskMgr"), enabled: true, icon: "settings"},
+		{id: cmdAltF4, text: i18n.T("combo.altF4"), enabled: true, icon: "close"},
+		{id: cmdLock, text: i18n.T("combo.lock"), enabled: true, icon: "lock"},
+		{id: cmdCtrlEsc, text: i18n.T("combo.ctrlEsc"), enabled: true, icon: "keyboard"},
 	})
 	switch cmd {
 	case cmdSAS:
@@ -1380,107 +1437,118 @@ func (a *App) bindText(key string, set func(string)) {
 }
 
 func (a *App) buildMenu() {
+	a.actionRuns = make(map[*walk.Action]func())
 	newAction := func(key string, fn func()) *walk.Action {
 		act := walk.NewAction()
 		_ = act.SetText(i18n.T(key))
 		a.bindText(key, func(s string) { _ = act.SetText(s) })
 		if fn != nil {
 			act.Triggered().Attach(fn)
+			a.actionRuns[act] = fn
 		}
 		return act
 	}
-	menu := a.mw.Menu()
-	add := func(parent *walk.Menu, act *walk.Action) { _ = parent.Actions().Add(act) }
-	sub := func(parent *walk.Menu, key string) *walk.Menu {
-		m, err := walk.NewMenu()
-		if err != nil {
-			return parent
-		}
-		if act, err := parent.Actions().AddMenu(m); err == nil {
-			_ = act.SetText(i18n.T(key))
-			a.bindText(key, func(s string) { _ = act.SetText(s) })
-		}
-		return m
+	var fileEntries []menuEntry
+	var deviceEntries []menuEntry
+	var viewEntries []menuEntry
+	var helpEntries []menuEntry
+	add := func(entries *[]menuEntry, act *walk.Action, shortcut, icon string) {
+		*entries = append(*entries, menuEntry{
+			id: uint32(len(*entries) + 1), enabled: true, shortcut: shortcut, icon: icon,
+			action: act, run: a.actionRuns[act],
+		})
+	}
+	separator := func(entries *[]menuEntry) {
+		*entries = append(*entries, menuEntry{
+			id: uint32(len(*entries) + 1), enabled: true, separator: true,
+		})
 	}
 
-	fileMenu := sub(menu, "menu.file")
 	a.actAddDevice = newAction("menu.file.addDevice", a.addDevice)
-	add(fileMenu, a.actAddDevice)
+	add(&fileEntries, a.actAddDevice, "Ctrl+N", "plus")
 	a.actAddPair = newAction("menu.file.addPair", a.addPairDevice)
-	add(fileMenu, a.actAddPair)
+	add(&fileEntries, a.actAddPair, "", "link")
 	a.actAddGroup = newAction("menu.file.addGroup", a.addGroup)
-	add(fileMenu, a.actAddGroup)
-	add(fileMenu, walk.NewSeparatorAction())
+	add(&fileEntries, a.actAddGroup, "Ctrl+Shift+N", "folder")
+	separator(&fileEntries)
 	a.actImport = newAction("menu.file.import", a.importDevices)
-	add(fileMenu, a.actImport)
+	add(&fileEntries, a.actImport, "", "folder")
 	a.actExport = newAction("menu.file.export", a.exportDevices)
-	add(fileMenu, a.actExport)
-	add(fileMenu, newAction("menu.file.download", a.downloadAgent))
-	add(fileMenu, newAction("menu.file.playback", a.openPlayback))
-	add(fileMenu, walk.NewSeparatorAction())
+	add(&fileEntries, a.actExport, "", "download")
+	add(&fileEntries, newAction("menu.file.download", a.downloadAgent), "", "download")
+	add(&fileEntries, newAction("menu.file.playback", a.openPlayback), "", "play")
+	separator(&fileEntries)
 	a.actSettings = newAction("menu.file.settings", a.openSettings)
-	add(fileMenu, a.actSettings)
+	add(&fileEntries, a.actSettings, "", "settings")
 	a.actLocal = newAction("menu.file.local", a.openLocal)
-	add(fileMenu, a.actLocal)
-	add(fileMenu, walk.NewSeparatorAction())
-	add(fileMenu, newAction("menu.file.exit", func() { a.mw.Close() }))
+	add(&fileEntries, a.actLocal, "", "monitor")
+	separator(&fileEntries)
+	add(&fileEntries, newAction("menu.file.exit", func() { a.mw.Close() }), "Alt+F4", "close")
 
-	devMenu := sub(menu, "menu.device")
 	a.actConnect = newAction("menu.device.connect", a.connectSelected)
-	add(devMenu, a.actConnect)
+	add(&deviceEntries, a.actConnect, "Enter", "link")
 	a.actDisconnect = newAction("menu.device.disconnect", a.disconnect)
-	add(devMenu, a.actDisconnect)
-	add(devMenu, walk.NewSeparatorAction())
+	add(&deviceEntries, a.actDisconnect, "", "close")
+	separator(&deviceEntries)
 	a.actEditDevice = newAction("menu.device.edit", a.editDevice)
-	add(devMenu, a.actEditDevice)
+	add(&deviceEntries, a.actEditDevice, "", "edit")
 	a.actDelete = newAction("menu.device.delete", a.deleteDevice)
-	add(devMenu, a.actDelete)
+	add(&deviceEntries, a.actDelete, "Delete", "trash")
 	a.actRenameGroup = newAction("menu.device.renameGroup", a.renameGroup)
-	add(devMenu, a.actRenameGroup)
+	add(&deviceEntries, a.actRenameGroup, "", "edit")
 	a.actDeleteGroup = newAction("menu.device.deleteGroup", a.deleteGroup)
-	add(devMenu, a.actDeleteGroup)
-	add(devMenu, walk.NewSeparatorAction())
+	add(&deviceEntries, a.actDeleteGroup, "", "trash")
+	separator(&deviceEntries)
 	a.actProbe = newAction("menu.device.probe", func() { go a.probeNow() })
-	add(devMenu, a.actProbe)
-	add(devMenu, walk.NewSeparatorAction())
+	add(&deviceEntries, a.actProbe, "F5", "refresh")
+	separator(&deviceEntries)
 	// 首次用 RDP 连接前，可经自研会话让受控端一次性修正远程桌面配置。
 	a.actFixRDP = newAction("menu.device.fixRDP", a.fixRDP)
-	add(devMenu, a.actFixRDP)
+	add(&deviceEntries, a.actFixRDP, "", "settings")
 
-	viewMenu := sub(menu, "menu.view")
 	actSearch := newAction("menu.view.search", a.focusSearch)
-	add(viewMenu, actSearch)
-	add(viewMenu, walk.NewSeparatorAction())
+	add(&viewEntries, actSearch, "Ctrl+F", "search")
+	separator(&viewEntries)
 	a.actDetails = newAction("menu.view.details", a.openDetails)
-	add(viewMenu, a.actDetails)
-	add(viewMenu, newAction("menu.view.history", a.openHistory))
+	add(&viewEntries, a.actDetails, "", "info")
+	add(&viewEntries, newAction("menu.view.history", a.openHistory), "", "history")
+	add(&helpEntries, newAction("menu.help.about", a.about), "", "info")
 
-	helpMenu := sub(menu, "menu.help")
-	add(helpMenu, newAction("menu.help.about", a.about))
+	a.menus = []commandMenu{
+		{key: "menu.file", entries: fileEntries},
+		{key: "menu.device", entries: deviceEntries},
+		{key: "menu.view", entries: viewEntries},
+		{key: "menu.help", entries: helpEntries},
+	}
 
-	// 快捷键：Ctrl+F 搜索设备、Ctrl+N 添加设备、Ctrl+Shift+N 添加分组、F5 刷新探测
-	_ = actSearch.SetShortcut(walk.Shortcut{Modifiers: walk.ModControl, Key: walk.KeyF})
-	_ = a.actAddDevice.SetShortcut(walk.Shortcut{Modifiers: walk.ModControl, Key: walk.KeyN})
-	_ = a.actAddGroup.SetShortcut(walk.Shortcut{Modifiers: walk.ModControl | walk.ModShift, Key: walk.KeyN})
-	_ = a.actProbe.SetShortcut(walk.Shortcut{Key: walk.KeyF5})
+	shortcuts := []struct {
+		action   *walk.Action
+		shortcut walk.Shortcut
+	}{
+		{actSearch, walk.Shortcut{Modifiers: walk.ModControl, Key: walk.KeyF}},
+		{a.actAddDevice, walk.Shortcut{Modifiers: walk.ModControl, Key: walk.KeyN}},
+		{a.actAddGroup, walk.Shortcut{Modifiers: walk.ModControl | walk.ModShift, Key: walk.KeyN}},
+		{a.actProbe, walk.Shortcut{Key: walk.KeyF5}},
+	}
+	for _, item := range shortcuts {
+		_ = item.action.SetShortcut(item.shortcut)
+		_ = a.mw.ShortcutActions().Add(item.action)
+	}
 }
 
 // buildTreeMenu 装配设备树右键菜单，并让右键先选中悬停项。
 func (a *App) buildTreeMenu() {
-	menu, err := walk.NewMenu()
-	if err != nil {
-		return
+	entries := []menuEntry{
+		{id: 1, action: a.actConnect, enabled: true, icon: "link", run: a.actionRuns[a.actConnect]},
+		{id: 2, action: a.actDisconnect, enabled: true, icon: "close", run: a.actionRuns[a.actDisconnect]},
+		{id: 3, separator: true, enabled: true},
+		{id: 4, action: a.actEditDevice, enabled: true, icon: "edit", run: a.actionRuns[a.actEditDevice]},
+		{id: 5, action: a.actDelete, enabled: true, icon: "trash", danger: true, run: a.actionRuns[a.actDelete]},
+		{id: 6, action: a.actRenameGroup, enabled: true, icon: "edit", run: a.actionRuns[a.actRenameGroup]},
+		{id: 7, action: a.actDeleteGroup, enabled: true, icon: "trash", danger: true, run: a.actionRuns[a.actDeleteGroup]},
+		{id: 8, separator: true, enabled: true},
+		{id: 9, action: a.actProbe, enabled: true, icon: "refresh", run: a.actionRuns[a.actProbe]},
 	}
-	add := func(act *walk.Action) { _ = menu.Actions().Add(act) }
-	add(a.actConnect)
-	add(a.actDisconnect)
-	add(walk.NewSeparatorAction())
-	add(a.actEditDevice)
-	add(a.actDelete)
-	add(walk.NewSeparatorAction())
-	add(a.actProbe)
-	a.treeView.SetContextMenu(menu)
-
 	a.treeView.MouseDown().Attach(func(x, y int, button walk.MouseButton) {
 		if button != walk.RightButton {
 			return
@@ -1489,6 +1557,14 @@ func (a *App) buildTreeMenu() {
 			_ = a.treeView.SetCurrentItem(item)
 		}
 		a.updateActions()
+		if id := popupMenuAt(a.mw, entries, nil); id != 0 {
+			for _, entry := range entries {
+				if entry.id == id && entry.run != nil && (entry.action == nil || entry.action.Enabled()) {
+					entry.run()
+					break
+				}
+			}
+		}
 	})
 }
 
@@ -2411,6 +2487,14 @@ func (a *App) fixRDP() {
 			walk.MsgBoxIconWarning|walk.MsgBoxOK)
 		return
 	}
+	s.connMu.Lock()
+	edition := s.dev.Edition
+	s.connMu.Unlock()
+	if devmgr.IsHomeEdition(edition) {
+		walk.MsgBox(a.mw, i18n.T("rdp.homeTitle"), i18n.T("rdp.homeText"),
+			walk.MsgBoxIconWarning|walk.MsgBoxOK)
+		return
+	}
 	s.viewer.RequestRDPPrep()
 	a.setStatus(i18n.T("rdp.fixing"))
 }
@@ -2568,12 +2652,9 @@ func (a *App) connectDevice(target devmgr.Device) {
 	if a.sessWin == nil {
 		return
 	}
-	// RDP 设备：打开外部 mstsc 会话；凭据可选，缺失时由 mstsc 自己询问。
+	// RDP 设备：独立连接路径，由 mstsc 直连目标 3389，不经受控端转发。
 	if target.ConnMode == devmgr.ModeRDP {
-		sv := a.addSession(target)
-		user := target.AdminUser
-		pass, _ := a.devices.Credential(target)
-		sv.startRDP(user, pass)
+		a.connectRDPDevice(target)
 		return
 	}
 	// 无人值守直连不依赖管理员凭据：只有回退推送时才需要，缺失时由 startConnect 里补问。

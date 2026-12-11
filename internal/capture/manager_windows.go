@@ -3,6 +3,7 @@
 package capture
 
 import (
+	"bytes"
 	"fmt"
 	"log"
 	"time"
@@ -10,7 +11,9 @@ import (
 
 const (
 	// dxgiRetryInterval 锁屏/失效后重新尝试 DXGI 的最小间隔，避免每次采集都重建 COM。
-	dxgiRetryInterval = 30 * time.Second
+	dxgiRetryInterval      = 30 * time.Second
+	dxgiStallAfter         = time.Second
+	dxgiStallProbeInterval = time.Second
 )
 
 // Manager 采集源管理器：优先 DXGI（Windows 8+），不可用或处于锁屏/安全桌面时
@@ -22,6 +25,7 @@ type Manager struct {
 
 	locked    bool
 	lastFrame time.Time // DXGI 最近一次成功出帧的时间
+	lastProbe time.Time // 最近一次用 GDI 核验 DXGI 静默的时间
 	retryAt   time.Time // 允许再次尝试创建 DXGI 的时间
 }
 
@@ -49,6 +53,7 @@ func (m *Manager) openDXGI() {
 	}
 	m.dxgi = c
 	m.lastFrame = time.Now()
+	m.lastProbe = time.Time{}
 	log.Printf("采集源: DXGI Desktop Duplication")
 }
 
@@ -123,8 +128,22 @@ func (m *Manager) Capture() (*Frame, error) {
 			m.lastFrame = time.Now()
 			return f, nil
 		case err == nil:
-			// 桌面无变化：保持零带宽。静止桌面本来就没有新帧，
-			// 这不属于故障，不能据此判定 DXGI 失效而回退 GDI。
+			if !m.locked && time.Since(m.lastFrame) >= dxgiStallAfter &&
+				time.Since(m.lastProbe) >= dxgiStallProbeInterval {
+				m.lastProbe = time.Now()
+				if err := m.ensureGDI(); err != nil {
+					return nil, err
+				}
+				gdiFrame, err := m.gdi.Capture()
+				if err != nil {
+					return nil, err
+				}
+				if !sameFramePixels(&m.dxgi.frame, gdiFrame) {
+					log.Printf("DXGI 长时间无帧但 GDI 检测到画面变化，切换到 GDI")
+					m.dropDXGI(dxgiRetryInterval)
+					return gdiFrame, nil
+				}
+			}
 			return nil, nil
 		default:
 			log.Printf("DXGI 采集中断，回退 GDI: %v", err)
@@ -162,7 +181,24 @@ func (m *Manager) dropDXGI(after time.Duration) {
 		_ = m.dxgi.Close()
 		m.dxgi = nil
 	}
+	m.lastProbe = time.Time{}
 	m.retryAt = time.Now().Add(after)
+}
+
+func sameFramePixels(a, b *Frame) bool {
+	if a == nil || b == nil || a.Width != b.Width || a.Height != b.Height ||
+		a.Width <= 0 || a.Height <= 0 || a.Stride < a.Width*4 || b.Stride < b.Width*4 ||
+		len(a.Pix) < a.Stride*a.Height || len(b.Pix) < b.Stride*b.Height {
+		return false
+	}
+	rowBytes := a.Width * 4
+	for y := 0; y < a.Height; y++ {
+		aStart, bStart := y*a.Stride, y*b.Stride
+		if !bytes.Equal(a.Pix[aStart:aStart+rowBytes], b.Pix[bStart:bStart+rowBytes]) {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *Manager) ensureGDI() error {

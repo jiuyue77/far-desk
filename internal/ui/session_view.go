@@ -107,6 +107,13 @@ type sessionView struct {
 	audioOn atomic.Bool
 }
 
+func (s *sessionView) sessionPasswordLocked() string {
+	if s.sessPass == "" {
+		s.sessPass = randomPassword()
+	}
+	return s.sessPass
+}
+
 // newSessionView 创建会话对象与协议会话，画面控件在 createUI 时挂到会话窗口。
 func newSessionView(app *App, dev devmgr.Device) *sessionView {
 	s := &sessionView{app: app, dev: dev, perm: app.settings.PermMask & proto.PermAll}
@@ -455,7 +462,7 @@ func (s *sessionView) startConnect(user, pass string) {
 
 	s.connMu.Lock()
 	s.user, s.pass = user, pass
-	s.sessPass = randomPassword()
+	s.sessionPasswordLocked()
 	// shareKey 仅用于区分并行会话的下载参数，不承担认证作用。
 	s.shareKey = xfer.NewToken()[:12]
 	sessPass := s.sessPass
@@ -1206,6 +1213,13 @@ func (s *sessionView) sendKey(vk uint32, down bool) {
 		buf[3] = 1
 	}
 	s.viewer.Send(&proto.Frame{Chan: proto.ChanInput, Type: proto.InputKey, Payload: buf})
+}
+
+func (s *sessionView) sendReleaseAll() {
+	if s.viewer == nil || !s.viewer.IsActive() {
+		return
+	}
+	s.viewer.Send(&proto.Frame{Chan: proto.ChanInput, Type: proto.InputReleaseAll})
 }
 
 // 组合键使用的虚拟键码

@@ -1,0 +1,289 @@
+//go:build windows
+
+package ui
+
+import (
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"unsafe"
+
+	"github.com/lxn/walk"
+	"github.com/lxn/win"
+	"golang.org/x/sys/windows"
+
+	"fardesk/internal/i18n"
+	"fardesk/internal/view"
+)
+
+type menuEntry struct {
+	id        uint32
+	text      string
+	shortcut  string
+	icon      string
+	enabled   bool
+	separator bool
+	danger    bool
+	action    *walk.Action
+	run       func()
+}
+
+type commandMenu struct {
+	key     string
+	entries []menuEntry
+	button  *flatButton
+}
+
+type menuPaintItem struct {
+	entry menuEntry
+	dpi   int
+}
+
+var (
+	menuItemMu      sync.Mutex
+	menuItems       = map[uintptr]menuPaintItem{}
+	menuOwnerMu     sync.Mutex
+	menuOwnerProcs  = map[win.HWND]uintptr{}
+	nextMenuItemKey uint32
+	menuOwnerProc   = syscall.NewCallback(menuOwnerWndProc)
+)
+
+func installMenuOwner(hwnd win.HWND) bool {
+	if hwnd == 0 {
+		return false
+	}
+	menuOwnerMu.Lock()
+	defer menuOwnerMu.Unlock()
+	if menuOwnerProcs[hwnd] != 0 {
+		return true
+	}
+	prev := win.SetWindowLongPtr(hwnd, win.GWLP_WNDPROC, menuOwnerProc)
+	if prev == 0 {
+		return false
+	}
+	menuOwnerProcs[hwnd] = prev
+	return true
+}
+
+func menuOwnerWndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
+	menuOwnerMu.Lock()
+	prev := menuOwnerProcs[hwnd]
+	menuOwnerMu.Unlock()
+
+	switch msg {
+	case win.WM_MEASUREITEM:
+		if lParam != 0 {
+			mi := (*win.MEASUREITEMSTRUCT)(unsafe.Pointer(lParam))
+			if mi.CtlType == 1 {
+				item := getMenuPaintItem(uintptr(mi.ItemData))
+				if item.entry.separator {
+					mi.ItemWidth = uint32(walk.IntFrom96DPI(220, item.dpi))
+					mi.ItemHeight = uint32(walk.IntFrom96DPI(9, item.dpi))
+				} else {
+					mi.ItemWidth = uint32(walk.IntFrom96DPI(260, item.dpi))
+					mi.ItemHeight = uint32(walk.IntFrom96DPI(32, item.dpi))
+				}
+				return 1
+			}
+		}
+	case win.WM_DRAWITEM:
+		if lParam != 0 {
+			di := (*win.DRAWITEMSTRUCT)(unsafe.Pointer(lParam))
+			if di.CtlType == 1 {
+				drawMenuItem(di, getMenuPaintItem(di.ItemData))
+				return 1
+			}
+		}
+	case win.WM_NCDESTROY:
+		if prev != 0 {
+			deleteMenuOwner(hwnd)
+			return win.CallWindowProc(prev, hwnd, msg, wParam, lParam)
+		}
+	}
+	if prev == 0 {
+		return win.DefWindowProc(hwnd, msg, wParam, lParam)
+	}
+	return win.CallWindowProc(prev, hwnd, msg, wParam, lParam)
+}
+
+func deleteMenuOwner(hwnd win.HWND) {
+	menuOwnerMu.Lock()
+	delete(menuOwnerProcs, hwnd)
+	menuOwnerMu.Unlock()
+}
+
+func getMenuPaintItem(key uintptr) menuPaintItem {
+	menuItemMu.Lock()
+	item := menuItems[key]
+	menuItemMu.Unlock()
+	return item
+}
+
+func drawMenuItem(di *win.DRAWITEMSTRUCT, item menuPaintItem) {
+	p := activePalette
+	r := di.RcItem
+	x, y := int(r.Left), int(r.Top)
+	w, h := int(r.Right-r.Left), int(r.Bottom-r.Top)
+	hdc := windows.Handle(di.HDC)
+	if item.entry.separator {
+		view.FillRect(hdc, x+walk.IntFrom96DPI(8, item.dpi), y+h/2,
+			w-2*walk.IntFrom96DPI(8, item.dpi), 1, uint32(p.Border))
+		return
+	}
+
+	disabled := di.ItemState&(win.ODS_DISABLED|win.ODS_GRAYED) != 0 || !item.entry.enabled
+	fill, text := p.Surface, p.Text
+	if di.ItemState&win.ODS_SELECTED != 0 && !disabled {
+		fill = p.Hover
+	}
+	if disabled {
+		text = p.Disabled
+	} else if item.entry.danger {
+		text = p.Danger
+	}
+	view.FillRect(hdc, x, y, w, h, uint32(fill))
+
+	pad := walk.IntFrom96DPI(12, item.dpi)
+	iconSize := walk.IntFrom96DPI(16, item.dpi)
+	iconX := x + pad
+	if item.entry.icon != "" {
+		drawIcon(hdc, item.entry.icon, iconX, y+(h-iconSize)/2, iconSize, uint32(text))
+	}
+	labelX := x + pad + walk.IntFrom96DPI(24, item.dpi)
+	fontSize := walk.IntFrom96DPI(fontBody, item.dpi)
+	labelWidth := w - (labelX - x) - pad
+	if item.entry.shortcut != "" {
+		shortcutWidth := view.TextWidth(hdc, fontSize, item.entry.shortcut)
+		view.DrawTextLeft(hdc, x+w-pad-shortcutWidth, y, shortcutWidth, h,
+			fontSize, item.entry.shortcut, uint32(p.Dim))
+		labelWidth -= shortcutWidth + walk.IntFrom96DPI(20, item.dpi)
+	}
+	view.DrawTextLeft(hdc, labelX, y, labelWidth, h, fontSize, item.entry.text, uint32(text))
+}
+
+func popupMenuAt(owner walk.Form, entries []menuEntry, anchor walk.Window) uint32 {
+	if owner == nil || !installMenuOwner(owner.Handle()) {
+		return 0
+	}
+	hmenu := win.CreatePopupMenu()
+	if hmenu == 0 {
+		return 0
+	}
+	defer win.DestroyMenu(hmenu)
+
+	dpi := owner.DPI()
+	itemKeys := make([]uintptr, len(entries))
+	menuItemMu.Lock()
+	for i := range entries {
+		key := uintptr(atomic.AddUint32(&nextMenuItemKey, 1))
+		itemKeys[i] = key
+		entry := entries[i]
+		if entry.action != nil {
+			entry.text = entry.action.Text()
+			entry.enabled = entry.action.Enabled()
+		}
+		menuItems[key] = menuPaintItem{entry: entry, dpi: dpi}
+	}
+	menuItemMu.Unlock()
+	defer func() {
+		menuItemMu.Lock()
+		for _, key := range itemKeys {
+			delete(menuItems, key)
+		}
+		menuItemMu.Unlock()
+	}()
+
+	for i := range entries {
+		item := menuItems[itemKeys[i]].entry
+		state := uint32(win.MFS_ENABLED)
+		if !item.enabled {
+			state = win.MFS_DISABLED
+		}
+		itemType := uint32(win.MFT_OWNERDRAW)
+		if item.separator {
+			itemType = win.MFT_OWNERDRAW
+		}
+		id := item.id
+		if id == 0 {
+			id = uint32(i + 1)
+		}
+		win.InsertMenuItem(hmenu, uint32(i), true, &win.MENUITEMINFO{
+			CbSize:     uint32(unsafe.Sizeof(win.MENUITEMINFO{})),
+			FMask:      win.MIIM_ID | win.MIIM_FTYPE | win.MIIM_STATE | win.MIIM_DATA,
+			FType:      itemType,
+			FState:     state,
+			WID:        id,
+			DwItemData: itemKeys[i],
+		})
+	}
+	runtime.KeepAlive(entries)
+
+	var pt win.POINT
+	if anchor != nil {
+		var r win.RECT
+		if !win.GetWindowRect(anchor.Handle(), &r) {
+			return 0
+		}
+		pt = win.POINT{X: r.Left, Y: r.Bottom}
+	} else if !win.GetCursorPos(&pt) {
+		return 0
+	}
+	win.SetForegroundWindow(owner.Handle())
+	cmd := win.TrackPopupMenuEx(hmenu,
+		win.TPM_LEFTALIGN|win.TPM_TOPALIGN|win.TPM_RETURNCMD,
+		pt.X, pt.Y, owner.Handle(), nil)
+	win.PostMessage(owner.Handle(), win.WM_NULL, 0, 0)
+	return uint32(cmd)
+}
+
+func (a *App) popupMenu(entries []menuEntry) uint32 {
+	return popupMenuAt(a.sessWin, entries, nil)
+}
+
+func (a *App) buildCommandBar(parent walk.Container) error {
+	bar, err := walk.NewComposite(parent)
+	if err != nil {
+		return err
+	}
+	bar.SetName("commandbar")
+	hb := walk.NewHBoxLayout()
+	hb.SetMargins(walk.Margins{HNear: 12, VNear: 2, HFar: 12, VFar: 2})
+	hb.SetSpacing(2)
+	bar.SetLayout(hb)
+	if err := bar.SetMinMaxSize(walk.Size{Height: 34}, walk.Size{Height: 34}); err != nil {
+		return err
+	}
+
+	for i := range a.menus {
+		menuIndex := i
+		menu := &a.menus[i]
+		button, err := newFlatButtonSized(bar, i18n.T(menu.key), false, 76, 30, func() {
+			a.showCommandMenu(menuIndex)
+		})
+		if err != nil {
+			return err
+		}
+		menu.button = button
+		_ = button.Accessibility().SetName(i18n.T(menu.key))
+		a.bindText(menu.key, button.SetText)
+	}
+	return nil
+}
+
+func (a *App) showCommandMenu(index int) {
+	if index < 0 || index >= len(a.menus) {
+		return
+	}
+	menu := &a.menus[index]
+	if menu.button == nil {
+		return
+	}
+	id := popupMenuAt(a.mw, menu.entries, menu.button)
+	for _, entry := range menu.entries {
+		if entry.id == id && entry.action != nil && entry.action.Enabled() && entry.run != nil {
+			entry.run()
+			return
+		}
+	}
+}
