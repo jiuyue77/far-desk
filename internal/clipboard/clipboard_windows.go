@@ -38,6 +38,7 @@ const (
 var (
 	user32   = windows.NewLazySystemDLL("user32.dll")
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
+	shell32  = windows.NewLazySystemDLL("shell32.dll")
 
 	procOpenClipboard        = user32.NewProc("OpenClipboard")
 	procCloseClipboard       = user32.NewProc("CloseClipboard")
@@ -46,7 +47,8 @@ var (
 	procSetClipboardData     = user32.NewProc("SetClipboardData")
 	procGetClipboardSequence = user32.NewProc("GetClipboardSequenceNumber")
 	procEnumClipboardFormats = user32.NewProc("EnumClipboardFormats")
-	procDragQueryFileW       = user32.NewProc("DragQueryFileW")
+	// DragQueryFileW 属于 shell32，放到 user32 下会在首次读取文件剪贴板时 panic。
+	procDragQueryFileW       = shell32.NewProc("DragQueryFileW")
 	procRegisterClipboardFmt = user32.NewProc("RegisterClipboardFormatW")
 	procGlobalAlloc          = kernel32.NewProc("GlobalAlloc")
 	procGlobalLock           = kernel32.NewProc("GlobalLock")
