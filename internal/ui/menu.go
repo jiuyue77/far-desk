@@ -82,7 +82,7 @@ func menuOwnerWndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr
 					mi.ItemHeight = uint32(walk.IntFrom96DPI(9, item.dpi))
 				} else {
 					mi.ItemWidth = uint32(walk.IntFrom96DPI(260, item.dpi))
-					mi.ItemHeight = uint32(walk.IntFrom96DPI(32, item.dpi))
+					mi.ItemHeight = uint32(walk.IntFrom96DPI(28, item.dpi))
 				}
 				return 1
 			}
@@ -154,9 +154,10 @@ func drawMenuItem(di *win.DRAWITEMSTRUCT, item menuPaintItem) {
 	fontSize := walk.IntFrom96DPI(fontBody, item.dpi)
 	labelWidth := w - (labelX - x) - pad
 	if item.entry.shortcut != "" {
-		shortcutWidth := view.TextWidth(hdc, fontSize, item.entry.shortcut)
+		shortcutSize := walk.IntFrom96DPI(fontCaption, item.dpi)
+		shortcutWidth := view.TextWidth(hdc, shortcutSize, item.entry.shortcut)
 		view.DrawTextLeft(hdc, x+w-pad-shortcutWidth, y, shortcutWidth, h,
-			fontSize, item.entry.shortcut, uint32(p.Dim))
+			shortcutSize, item.entry.shortcut, uint32(p.Dim))
 		labelWidth -= shortcutWidth + walk.IntFrom96DPI(20, item.dpi)
 	}
 	view.DrawTextLeft(hdc, labelX, y, labelWidth, h, fontSize, item.entry.text, uint32(text))
@@ -247,6 +248,7 @@ func (a *App) buildCommandBar(parent walk.Container) error {
 		return err
 	}
 	bar.SetName("commandbar")
+	a.cmdbar = bar
 	hb := walk.NewHBoxLayout()
 	hb.SetMargins(walk.Margins{HNear: 12, VNear: 2, HFar: 12, VFar: 2})
 	hb.SetSpacing(2)
@@ -267,6 +269,22 @@ func (a *App) buildCommandBar(parent walk.Container) error {
 		menu.button = button
 		_ = button.Accessibility().SetName(i18n.T(menu.key))
 		a.bindText(menu.key, button.SetText)
+	}
+	// 菜单按钮宽度固定；末尾弹性占位吃掉多余宽度，避免按钮被等分到整行。
+	if spacer, err := walk.NewHSpacer(bar); err == nil {
+		_ = hb.SetStretchFactor(spacer, 1000)
+	}
+
+	// Alt 助记键：与 Windows 菜单习惯一致，按 Alt+F/D/V/H 直接展开对应菜单。
+	accelerators := []walk.Key{walk.KeyF, walk.KeyD, walk.KeyV, walk.KeyH}
+	for i := 0; i < len(a.menus) && i < len(accelerators); i++ {
+		index := i
+		act := walk.NewAction()
+		if err := act.SetShortcut(walk.Shortcut{Modifiers: walk.ModAlt, Key: accelerators[i]}); err != nil {
+			continue
+		}
+		act.Triggered().Attach(func() { a.showCommandMenu(index) })
+		_ = a.mw.ShortcutActions().Add(act)
 	}
 	return nil
 }

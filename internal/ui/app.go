@@ -60,6 +60,7 @@ type textBinding struct {
 type App struct {
 	mw        *walk.MainWindow
 	topbar    *walk.Composite
+	cmdbar    *walk.Composite
 	bar       *walk.Composite
 	icon      *walk.Icon
 	brand     *brandWidget
@@ -169,6 +170,10 @@ type App struct {
 	clipSignal  chan struct{}
 	clipMu      sync.Mutex
 	clipPending func()
+	// 通知历史与 Toast：传输、剪贴板、会话事件统一入口。
+	notifyMu      sync.Mutex
+	notifications []notification
+	toasts        []*toastWindow
 	// toolbox 当前打开的远程工具箱；模态对话框，同时最多一个。
 	toolbox *toolboxDialog
 	// xferBusy 是否有拖拽上传/剪贴板同步在传输中（控制“取消传输”按钮）。
@@ -315,15 +320,21 @@ func (a *App) buildWindow() error {
 		return fmt.Errorf("隐藏系统菜单栏失败")
 	}
 	win.DrawMenuBar(a.mw.Handle())
+	// 移除菜单后必须触发非客户区重算，否则窗口顶部仍保留原生菜单栏高度。
+	win.SetWindowPos(a.mw.Handle(), 0, 0, 0, 0, 0,
+		win.SWP_NOMOVE|win.SWP_NOSIZE|win.SWP_NOZORDER|win.SWP_FRAMECHANGED)
 	if err := a.buildCommandBar(mw); err != nil {
 		return err
 	}
+	// BoxLayout 的默认伸展因子为 1：命令栏必须显式保持 1，内容区给大值独占剩余高度，
+	// 否则两者平分后命令栏被最大高度截断，顶部出现空白。
+	_ = mainLayout.SetStretchFactor(a.cmdbar, 1)
 
 	content, err := walk.NewComposite(mw)
 	if err != nil {
 		return err
 	}
-	if err := mainLayout.SetStretchFactor(content, 1); err != nil {
+	if err := mainLayout.SetStretchFactor(content, 1000); err != nil {
 		return err
 	}
 	// 三行网格：顶部工作台 / 设备卡片 / 信息栏，只有卡片吃掉富余高度。
@@ -565,7 +576,7 @@ func (a *App) buildSessionWindow() error {
 		return err
 	}
 	tabs.SetBackground(themeBrush(activePalette.Bg))
-	_ = tabs.SetMinMaxSize(walk.Size{Height: 38}, walk.Size{Height: 38})
+	_ = tabs.SetMinMaxSize(walk.Size{Height: 36}, walk.Size{Height: 36})
 	a.tabStrip = tabs
 
 	// 画面区：各会话的画面容器铺满，悬浮工具条作为其子控件手动定位（拖动/隐藏）。
@@ -800,7 +811,7 @@ func (a *App) addSession(dev devmgr.Device) *sessionView {
 		if s.video != nil {
 			s.video.SetVisible(false)
 		}
-		if btn, err := newFlatButtonSized(a.tabStrip, s.tabLabel(), false, 150, 30, func() {
+		if btn, err := newFlatButtonSized(a.tabStrip, s.tabLabel(), false, 150, 28, func() {
 			a.activateSession(s)
 		}); err == nil {
 			s.tabBtn = btn
@@ -821,6 +832,11 @@ func (a *App) addSession(dev devmgr.Device) *sessionView {
 				}
 			})
 			btn.MouseMove().Attach(func(x, y int, button walk.MouseButton) {
+				if !s.tabHovered {
+					s.tabHovered = true
+					a.layoutTabs()
+					a.trackTabHover(s)
+				}
 				if button == walk.LeftButton && a.tabDragSource != nil {
 					a.moveDraggedTab(a.tabDragSource)
 				}
@@ -832,7 +848,7 @@ func (a *App) addSession(dev devmgr.Device) *sessionView {
 			})
 			_ = btn.Accessibility().SetName(s.tabLabel())
 		}
-		if btn, err := newFlatButtonSized(a.tabStrip, "×", false, 24, 30, func() {
+		if btn, err := newFlatButtonSized(a.tabStrip, "×", false, 24, 28, func() {
 			a.closeSession(s)
 		}); err == nil {
 			s.tabClose = btn
@@ -1064,29 +1080,77 @@ func (a *App) layoutTabs() {
 	dpi := a.tabStrip.DPI()
 	pad := walk.IntFrom96DPI(8, dpi)
 	gap := walk.IntFrom96DPI(4, dpi)
-	h := walk.IntFrom96DPI(30, dpi)
+	h := walk.IntFrom96DPI(28, dpi)
 	y := walk.IntFrom96DPI(4, dpi)
-	x := pad
+	closeW := walk.IntFrom96DPI(24, dpi)
 	a.sessMu.Lock()
 	list := append([]*sessionView(nil), a.sessions...)
+	active := a.activeS
 	a.sessMu.Unlock()
-	for _, s := range list {
-		// 单会话时窗口标题栏 × 已经能关闭它，标签上的 × 隐藏，避免重复入口。
-		showClose := len(list) > 1 && s.tabClose != nil
-		if s.tabClose != nil {
-			s.tabClose.SetVisible(showClose)
-		}
-		if s.tabBtn != nil {
-			w := walk.IntFrom96DPI(150, dpi)
-			_ = s.tabBtn.SetBoundsPixels(walk.Rectangle{X: x, Y: y, Width: w, Height: h})
-			x += w + gap
-		}
-		if showClose {
-			w := walk.IntFrom96DPI(24, dpi)
-			_ = s.tabClose.SetBoundsPixels(walk.Rectangle{X: x, Y: y, Width: w, Height: h})
-			x += w + gap*2
-		}
+	n := len(list)
+	if n == 0 {
+		return
 	}
+
+	// 标签宽度按可用宽度均分并限制上下限：会话多时不撑破标签条。
+	tabW := walk.IntFrom96DPI(180, dpi)
+	avail := int(a.tabStrip.ClientBoundsPixels().Width) - pad*2
+	if reserved := gap*(n-1) + n*(closeW+gap/2); avail-reserved > 0 {
+		tabW = (avail - reserved) / n
+	}
+	if minW := walk.IntFrom96DPI(96, dpi); tabW < minW {
+		tabW = minW
+	}
+	if maxW := walk.IntFrom96DPI(180, dpi); tabW > maxW {
+		tabW = maxW
+	}
+
+	x := pad
+	for _, s := range list {
+		// 关闭按钮仅在多会话时预留位置；非活动标签在悬停时才显示。
+		showClose := n > 1 && s.tabClose != nil && (s == active || s.tabHovered)
+		if s.tabBtn != nil {
+			_ = s.tabBtn.SetBoundsPixels(walk.Rectangle{X: x, Y: y, Width: tabW, Height: h})
+		}
+		x += tabW
+		if n > 1 && s.tabClose != nil {
+			_ = s.tabClose.SetBoundsPixels(walk.Rectangle{X: x + gap/2, Y: y, Width: closeW, Height: h})
+			s.tabClose.SetVisible(showClose)
+			x += gap/2 + closeW
+		}
+		x += gap
+	}
+}
+
+// trackTabHover 光标离开标签后收起其关闭按钮；活动标签的关闭按钮常驻。
+func (a *App) trackTabHover(s *sessionView) {
+	gen := s.tabHoverGen.Add(1)
+	inside := func(w walk.Window) bool {
+		if w == nil {
+			return false
+		}
+		var pt win.POINT
+		if !win.GetCursorPos(&pt) {
+			return false
+		}
+		var r win.RECT
+		return win.GetWindowRect(w.Handle(), &r) &&
+			int(pt.X) >= int(r.Left) && int(pt.X) < int(r.Right) &&
+			int(pt.Y) >= int(r.Top) && int(pt.Y) < int(r.Bottom)
+	}
+	var check func()
+	check = func() {
+		if s.tabHoverGen.Load() != gen || a.closing.Load() {
+			return
+		}
+		if inside(s.tabBtn) || (s.tabClose != nil && s.tabClose.Visible() && inside(s.tabClose)) {
+			time.AfterFunc(220*time.Millisecond, func() { a.ui(check) })
+			return
+		}
+		s.tabHovered = false
+		a.layoutTabs()
+	}
+	time.AfterFunc(220*time.Millisecond, func() { a.ui(check) })
 }
 
 func (a *App) moveDraggedTab(source *sessionView) {
@@ -1511,6 +1575,7 @@ func (a *App) buildMenu() {
 	separator(&viewEntries)
 	a.actDetails = newAction("menu.view.details", a.openDetails)
 	add(&viewEntries, a.actDetails, "", "info")
+	add(&viewEntries, newAction("menu.view.tasks", a.showTaskCenter), "", "history")
 	add(&viewEntries, newAction("menu.view.history", a.openHistory), "", "history")
 	add(&helpEntries, newAction("menu.help.about", a.about), "", "info")
 

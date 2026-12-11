@@ -65,6 +65,10 @@ type sessionView struct {
 
 	tabBtn   *flatButton
 	tabClose *flatButton
+	// tabHovered 光标位于标签范围内；非活动标签据此临时显示关闭按钮。
+	tabHovered bool
+	// tabHoverGen 失效旧的悬停检测链，避免多次进入标签时叠加定时器。
+	tabHoverGen atomic.Uint64
 
 	manualDlg *walk.Dialog
 	// promptShown 本次连接是否已弹过下载提示；只在 UI 线程读写
@@ -181,9 +185,13 @@ func newSessionView(app *App, dev devmgr.Device) *sessionView {
 		},
 		OnDetails: func(d session.Details) {
 			s.detailsMu.Lock()
+			wasIdle := s.details.Started.IsZero()
 			s.details = d
 			s.detailsMu.Unlock()
 			s.markConnected()
+			if wasIdle && !d.Started.IsZero() {
+				app.notifyT(notifySuccess, "toast.title.session", "session.connectedToast", "name", s.name())
+			}
 			app.ui(func() {
 				s.updateTab()
 				if s.isActive() {
@@ -955,6 +963,9 @@ func (s *sessionView) onEnd(d session.Details, err error) {
 			app.setSessionInfo("")
 			app.setSessionQuality("")
 		}
+		if !retry && !restart {
+			app.notifyT(notifyWarning, "toast.title.session", "status.sessionEnd", "reason", reason)
+		}
 		app.setXferBusy(s, false)
 		if s.remote != nil {
 			s.remote.reset()
@@ -1082,11 +1093,13 @@ func (s *sessionView) pushClipboardFiles(paths []string) {
 	app.statusf("status.clipSyncing", "n", fmt.Sprint(len(paths)))
 	if _, err := s.files.PushClipboard(paths, nil); err != nil {
 		app.statusf("status.clipFailed", "err", err.Error())
+		app.notifyT(notifyError, "toast.title.clipboard", "status.clipFailed", "err", err.Error())
 		s.audit("clipboard", "上传失败: "+err.Error())
 		return
 	}
 	s.audit("clipboard", fmt.Sprintf("上传 %d 个文件到目标机剪贴板", len(paths)))
 	app.statusf("status.clipDone")
+	app.notifyT(notifySuccess, "toast.title.clipboard", "status.clipDone")
 }
 
 // pullClipboardFiles 把目标机复制的文件拉到本地暂存目录并写入剪贴板。
@@ -1105,15 +1118,18 @@ func (s *sessionView) pullClipboardFiles(offer proto.ClipFiles) {
 	paths, err := s.files.PullClipboard(offer, nil)
 	if err != nil {
 		app.statusf("status.clipFailed", "err", err.Error())
+		app.notifyT(notifyError, "toast.title.clipboard", "status.clipFailed", "err", err.Error())
 		return
 	}
 	if err := clipboard.WriteFiles(paths); err != nil {
 		app.statusf("status.clipFailed", "err", err.Error())
+		app.notifyT(notifyError, "toast.title.clipboard", "status.clipFailed", "err", err.Error())
 		return
 	}
 	app.clip.Mark()
 	s.audit("clipboard", fmt.Sprintf("从目标机取回 %d 个文件", len(paths)))
 	app.statusf("status.clipDoneLocal")
+	app.notifyT(notifySuccess, "toast.title.clipboard", "status.clipDoneLocal")
 }
 
 // dropUpload 把拖入会话窗口的文件/目录上传到目标机桌面。
@@ -1144,11 +1160,13 @@ func (s *sessionView) dropUpload(paths []string) {
 		})
 		if err != nil {
 			app.statusf("status.dropFailed", "err", err.Error())
+			app.notifyT(notifyError, "toast.title.transfer", "status.dropFailed", "err", err.Error())
 			s.audit("file", "拖拽上传失败: "+err.Error())
 			return
 		}
 		s.audit("file", fmt.Sprintf("拖拽上传 %d 项完成", len(paths)))
 		app.statusf("status.dropDone")
+		app.notifyT(notifySuccess, "toast.title.transfer", "status.dropDone")
 	}()
 }
 

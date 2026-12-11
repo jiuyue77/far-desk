@@ -166,11 +166,16 @@ func dialogButtons(dlg *walk.Dialog, okText, cancelText string, onOK func()) {
 	// 底栏固定高度：窗口拉高或内容区收缩时按钮不被纵向拉伸。
 	_ = row.SetMinMaxSize(walk.Size{}, walk.Size{Height: 36})
 	_, _ = walk.NewHSpacer(row)
+	// Windows 习惯：确定在左、取消在右。
+	var okBtn *flatButton
+	if okText != "" {
+		okBtn, _ = newFlatButtonSized(row, okText, true, 96, 36, onOK)
+	}
 	if cancelText != "" {
 		_, _ = newFlatButtonSized(row, cancelText, false, 96, 36, func() { dlg.Cancel() })
 	}
-	if okText != "" {
-		_, _ = newFlatButtonSized(row, okText, true, 96, 36, onOK)
+	if okBtn != nil {
+		_ = okBtn.SetFocus()
 	}
 	bindDialogKeys(dlg, onOK, func() { dlg.Cancel() })
 }
@@ -291,6 +296,24 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 	} else {
 		modeNote.SetText(i18n.T("device.connMode.tip"))
 	}
+	// 校验错误就地显示在表单内，避免弹窗打断输入。
+	errLabel, _ := walk.NewLabel(card)
+	if errLabel != nil {
+		errLabel.SetName("error")
+		errLabel.SetVisible(false)
+		_ = errLabel.SetMinMaxSize(walk.Size{Height: 30}, walk.Size{})
+	}
+	showErr := func(msg string) {
+		if errLabel != nil {
+			errLabel.SetText(msg)
+			errLabel.SetVisible(true)
+		}
+	}
+	ipEdit.TextChanged().Attach(func() {
+		if errLabel != nil {
+			errLabel.SetVisible(false)
+		}
+	})
 
 	codeEdit, _ := newFieldEdit(fieldStack(card, i18n.T("device.field.code")))
 	codeUnset := dev.DeviceCode == ""
@@ -327,8 +350,12 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 	dialogButtons(dlg, i18n.T("common.ok"), i18n.T("common.cancel"), func() {
 		ip := strings.TrimSpace(ipEdit.Text())
 		if ip == "" {
-			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("device.err.ip"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+			showErr(i18n.T("device.err.ip"))
+			_ = ipEdit.SetFocus()
 			return
+		}
+		if errLabel != nil {
+			errLabel.SetVisible(false)
 		}
 		result.Name = strings.TrimSpace(nameEdit.Text())
 		result.IP = ip
@@ -345,8 +372,7 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 		if modeCombo.CurrentIndex() == 1 {
 			// 家庭版没有远程桌面服务端：直接拒绝并提示改用自研方式。
 			if homeEdition {
-				walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("device.err.homeRDP"),
-					walk.MsgBoxIconWarning|walk.MsgBoxOK)
+				showErr(i18n.T("device.err.homeRDP"))
 				return
 			}
 			result.ConnMode = devmgr.ModeRDP

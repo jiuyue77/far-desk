@@ -96,18 +96,24 @@ type fileDialog struct {
 	remoteModel *fileModel
 	localModel  *fileModel
 
-	remoteTV       *walk.TableView
-	localTV        *walk.TableView
-	remotePathEdit *walk.LineEdit
-	localPathEdit  *walk.LineEdit
-	status         *walk.Label
-	progress       *walk.ProgressBar
-	closeBtn       *flatButton
-	retryBtn       *flatButton
-	queueBtn       *flatButton
-	queuePanel     *walk.Composite
-	queueText      *walk.TextEdit
-	buttons        []*flatButton
+	remoteTV      *walk.TableView
+	localTV       *walk.TableView
+	remoteGrid    *fileGrid
+	localGrid     *fileGrid
+	remoteBar     *pathBar
+	localBar      *pathBar
+	remoteIcons   bool
+	localIcons    bool
+	remoteModeBtn *flatButton
+	localModeBtn  *flatButton
+	status        *walk.Label
+	progress      *walk.ProgressBar
+	closeBtn      *flatButton
+	retryBtn      *flatButton
+	queueBtn      *flatButton
+	queuePanel    *walk.Composite
+	queueText     *walk.TextEdit
+	buttons       []*flatButton
 
 	// 传输队列：串行执行，失败项保留供重试。
 	queueMu sync.Mutex
@@ -160,23 +166,38 @@ func (d *fileDialog) build(owner walk.Form, title string) error {
 	}
 	d.dlg = dlg
 
+	// 主体：左侧上下两个文件区，右侧可折叠的传输队列抽屉。
+	body, _ := walk.NewComposite(dlg)
+	bodyBox := walk.NewHBoxLayout()
+	bodyBox.SetMargins(walk.Margins{})
+	bodyBox.SetSpacing(10)
+	body.SetLayout(bodyBox)
+	panes, _ := walk.NewComposite(body)
+	paneBox := walk.NewVBoxLayout()
+	paneBox.SetMargins(walk.Margins{})
+	paneBox.SetSpacing(10)
+	panes.SetLayout(paneBox)
+	_ = bodyBox.SetStretchFactor(panes, 1)
+
 	// 受控端
-	remoteGroup := sectionCard(dlg, i18n.T("files.remote"))
+	remoteGroup := sectionCard(panes, i18n.T("files.remote"))
 	var remoteBtns []*flatButton
-	d.remotePathEdit, remoteBtns = pathRow(remoteGroup, i18n.T("files.path"), []rowButton{
-		{i18n.T("files.up"), d.remoteUp},
-		{i18n.T("files.refresh"), func() { d.reloadRemote(d.remotePath) }},
-		{i18n.T("files.mkdir"), d.mkdir},
-		{i18n.T("files.delete"), d.remove},
-		{i18n.T("files.rename"), d.rename},
-		{i18n.T("files.download"), d.download},
-	})
+	d.remoteBar, remoteBtns = newPathBar(remoteGroup, i18n.T("files.path"),
+		func(p string) { d.reloadRemote(p) },
+		func(p string) { d.reloadRemote(p) },
+		[]rowButton{
+			{text: i18n.T("files.up"), fn: d.remoteUp},
+			{text: i18n.T("files.refresh"), fn: func() { d.reloadRemote(d.remotePath) }},
+			{text: i18n.T("files.mkdir"), fn: d.mkdir},
+			{text: i18n.T("files.delete"), fn: d.remove},
+			{text: i18n.T("files.rename"), fn: d.rename},
+			{text: i18n.T("files.download"), fn: d.download},
+			{text: i18n.T("files.view"), icon: "grid", fn: func() { d.setIconMode(true, !d.remoteIcons) }},
+		})
+	if n := len(remoteBtns); n > 0 {
+		d.remoteModeBtn = remoteBtns[n-1]
+	}
 	d.buttons = append(d.buttons, remoteBtns...)
-	d.remotePathEdit.KeyDown().Attach(func(key walk.Key) {
-		if key == walk.KeyReturn {
-			d.reloadRemote(strings.TrimSpace(d.remotePathEdit.Text()))
-		}
-	})
 
 	tv, err := walk.NewTableView(remoteGroup)
 	if err != nil {
@@ -201,22 +222,33 @@ func (d *fileDialog) build(owner walk.Form, title string) error {
 		}
 	})
 	d.buildRemoteMenu()
+	if grid, gerr := newFileGrid(remoteGroup, i18n.T("files.remote"),
+		func(e fileEntry) { d.openEntry(true, e) },
+		func(e fileEntry) { d.showGridMenu(true, e) }); gerr == nil {
+		d.remoteGrid = grid
+		grid.SetVisible(false)
+		if cvb, ok := remoteGroup.Layout().(*walk.BoxLayout); ok {
+			_ = cvb.SetStretchFactor(grid, 1)
+		}
+	}
 
 	// 本机
-	localGroup := sectionCard(dlg, i18n.T("files.local"))
+	localGroup := sectionCard(panes, i18n.T("files.local"))
 	d.localDir = defaultLocalDir()
 	var localBtns []*flatButton
-	d.localPathEdit, localBtns = pathRow(localGroup, i18n.T("files.path"), []rowButton{
-		{i18n.T("files.up"), d.localUp},
-		{i18n.T("files.refresh"), func() { d.reloadLocal(d.localDir) }},
-		{i18n.T("files.upload"), d.upload},
-	})
+	d.localBar, localBtns = newPathBar(localGroup, i18n.T("files.path"),
+		func(p string) { d.reloadLocal(p) },
+		func(p string) { d.reloadLocal(p) },
+		[]rowButton{
+			{text: i18n.T("files.up"), fn: d.localUp},
+			{text: i18n.T("files.refresh"), fn: func() { d.reloadLocal(d.localDir) }},
+			{text: i18n.T("files.upload"), fn: d.upload},
+			{text: i18n.T("files.view"), icon: "grid", fn: func() { d.setIconMode(false, !d.localIcons) }},
+		})
+	if n := len(localBtns); n > 0 {
+		d.localModeBtn = localBtns[n-1]
+	}
 	d.buttons = append(d.buttons, localBtns...)
-	d.localPathEdit.KeyDown().Attach(func(key walk.Key) {
-		if key == walk.KeyReturn {
-			d.reloadLocal(strings.TrimSpace(d.localPathEdit.Text()))
-		}
-	})
 
 	ltv, err := walk.NewTableView(localGroup)
 	if err != nil {
@@ -241,21 +273,49 @@ func (d *fileDialog) build(owner walk.Form, title string) error {
 		}
 	})
 	d.buildLocalMenu()
+	if grid, gerr := newFileGrid(localGroup, i18n.T("files.local"),
+		func(e fileEntry) { d.openEntry(false, e) },
+		func(e fileEntry) { d.showGridMenu(false, e) }); gerr == nil {
+		d.localGrid = grid
+		grid.SetVisible(false)
+		if cvb, ok := localGroup.Layout().(*walk.BoxLayout); ok {
+			_ = cvb.SetStretchFactor(grid, 1)
+		}
+	}
 	// 两张卡片均分多余高度，底栏高度固定。
-	_ = vb.SetStretchFactor(remoteGroup, 500)
-	_ = vb.SetStretchFactor(localGroup, 500)
+	_ = paneBox.SetStretchFactor(remoteGroup, 1)
+	_ = paneBox.SetStretchFactor(localGroup, 1)
+	_ = vb.SetStretchFactor(body, 1)
 
-	queuePanel, _ := walk.NewComposite(dlg)
+	// 传输队列抽屉：宽 240，可折叠，关闭后文件区占满整行。
+	queuePanel, _ := walk.NewComposite(body)
 	queuePanel.SetName("card")
 	queueLayout := walk.NewVBoxLayout()
 	queueLayout.SetMargins(walk.Margins{HNear: 8, VNear: 8, HFar: 8, VFar: 8})
 	queueLayout.SetSpacing(6)
 	queuePanel.SetLayout(queueLayout)
+	_ = queuePanel.SetMinMaxSize(walk.Size{Width: 240}, walk.Size{Width: 240})
 	d.queuePanel = queuePanel
+	if head, herr := walk.NewComposite(queuePanel); herr == nil {
+		headBox := walk.NewHBoxLayout()
+		headBox.SetMargins(walk.Margins{})
+		headBox.SetSpacing(6)
+		head.SetLayout(headBox)
+		if lbl, lerr := walk.NewLabel(head); lerr == nil {
+			lbl.SetName("section")
+			lbl.SetText(i18n.T("files.queueTitle"))
+		}
+		_, _ = walk.NewHSpacer(head)
+		if btn, berr := newFlatIconButton(head, "close", 24, 24, i18n.T("common.close"), func() {
+			queuePanel.SetVisible(false)
+		}); berr == nil {
+			_ = btn
+		}
+	}
 	d.queueText, _ = walk.NewTextEdit(queuePanel)
 	if d.queueText != nil {
 		d.queueText.SetReadOnly(true)
-		_ = d.queueText.SetMinMaxSize(walk.Size{Height: 84}, walk.Size{Height: 84})
+		_ = queueLayout.SetStretchFactor(d.queueText, 1)
 	}
 	queuePanel.SetVisible(false)
 
@@ -291,6 +351,7 @@ func (d *fileDialog) build(owner walk.Form, title string) error {
 	closeBtn, _ := newFlatButtonSized(bottom, i18n.T("common.close"), false, 96, 36, func() { dlg.Cancel() })
 	d.closeBtn = closeBtn
 	bindDialogKeys(dlg, nil, func() { dlg.Cancel() })
+	dlg.DropFiles().Attach(func(paths []string) { d.dropUpload(paths) })
 	// 传输/远端操作期间禁止关闭，避免协程回调落到已销毁的对话框上。
 	dlg.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
 		if d.busy.Load() {
@@ -307,35 +368,112 @@ func (d *fileDialog) build(owner walk.Form, title string) error {
 
 type rowButton struct {
 	text string
+	icon string
 	fn   func()
 }
 
-// pathRow 创建「标签 + 路径输入框 + 按钮组」一行，返回输入框与按钮以便统一启停。
-func pathRow(parent walk.Container, label string, buttons []rowButton) (*walk.LineEdit, []*flatButton) {
-	row, _ := walk.NewComposite(parent)
-	hb := walk.NewHBoxLayout()
-	hb.SetMargins(walk.Margins{})
-	hb.SetSpacing(8)
-	row.SetLayout(hb)
-	// 路径行保持紧凑高度，窗口拉高时只让表格占用多余空间。
-	_ = row.SetMinMaxSize(walk.Size{}, walk.Size{Height: 30})
-	lbl, _ := walk.NewLabel(row)
-	if lbl != nil {
-		lbl.SetName("dim")
-		_ = lbl.SetText(label)
-		_ = lbl.SetMinMaxSize(walk.Size{Width: 40}, walk.Size{Width: 40})
-	}
-	edit, _ := newFieldEdit(row)
-	made := make([]*flatButton, 0, len(buttons))
-	for _, b := range buttons {
-		fn := b.fn
-		btn, _ := newFlatButtonSized(row, b.text, false, 84, 30, fn)
-		if btn == nil {
-			continue
+// setIconMode 切换列表/图标视图，两种视图共用同一份目录数据。
+func (d *fileDialog) setIconMode(remote, icons bool) {
+	if remote {
+		d.remoteIcons = icons
+		if d.remoteTV != nil {
+			d.remoteTV.SetVisible(!icons)
 		}
-		made = append(made, btn)
+		if d.remoteGrid != nil {
+			d.remoteGrid.SetVisible(icons)
+		}
+		if d.remoteModeBtn != nil {
+			d.remoteModeBtn.icon = "list"
+			if !icons {
+				d.remoteModeBtn.icon = "grid"
+			}
+			d.remoteModeBtn.Invalidate()
+		}
+		return
 	}
-	return edit, made
+	d.localIcons = icons
+	if d.localTV != nil {
+		d.localTV.SetVisible(!icons)
+	}
+	if d.localGrid != nil {
+		d.localGrid.SetVisible(icons)
+	}
+	if d.localModeBtn != nil {
+		d.localModeBtn.icon = "list"
+		if !icons {
+			d.localModeBtn.icon = "grid"
+		}
+		d.localModeBtn.Invalidate()
+	}
+}
+
+// openEntry 双击打开：目录进入，文件直接传输。
+func (d *fileDialog) openEntry(remote bool, e fileEntry) {
+	if remote {
+		if e.Dir {
+			d.reloadRemote(entryPath(d.remotePath, e))
+			return
+		}
+		d.enqueue(d.remoteTasks([]fileEntry{e}))
+		return
+	}
+	if e.Dir {
+		d.reloadLocal(filepath.Join(d.localDir, e.Name))
+		return
+	}
+	d.enqueue(d.localTasks([]fileEntry{e}))
+}
+
+// showGridMenu 图标视图右键菜单：打开、传输、刷新。
+func (d *fileDialog) showGridMenu(remote bool, e fileEntry) {
+	entries := []menuEntry{
+		{id: 1, text: i18n.T("files.open"), icon: "folder", enabled: true},
+	}
+	if remote {
+		entries = append(entries, menuEntry{id: 2, text: i18n.T("files.download"), icon: "download", enabled: true})
+	} else {
+		entries = append(entries, menuEntry{id: 2, text: i18n.T("files.upload"), icon: "upload", enabled: true})
+	}
+	entries = append(entries, menuEntry{id: 3, text: i18n.T("files.refresh"), icon: "refresh", enabled: true})
+	switch popupMenuAt(d.dlg, entries, nil) {
+	case 1:
+		d.openEntry(remote, e)
+	case 2:
+		if remote {
+			d.enqueue(d.remoteTasks([]fileEntry{e}))
+		} else {
+			d.enqueue(d.localTasks([]fileEntry{e}))
+		}
+	case 3:
+		if remote {
+			d.reloadRemote(d.remotePath)
+		} else {
+			d.reloadLocal(d.localDir)
+		}
+	}
+}
+
+// dropUpload 把资源管理器拖入的文件直接上传到当前远端目录。
+func (d *fileDialog) dropUpload(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	remoteDir := d.remotePath
+	if remoteDir == "" {
+		d.setStatus(i18n.T("files.select"))
+		return
+	}
+	tasks := make([]*xferTask, 0, len(paths))
+	for _, p := range paths {
+		path := p
+		tasks = append(tasks, &xferTask{
+			label: i18n.T("files.uploadLabel") + " " + filepath.Base(path),
+			run: func(c *filectl.Client, fn filectl.ProgressFunc) (filectl.Progress, error) {
+				return c.Upload(path, remoteDir, fn)
+			},
+		})
+	}
+	d.enqueue(tasks)
 }
 
 func addFileColumns(tv *walk.TableView) {
@@ -605,7 +743,12 @@ func (d *fileDialog) reloadRemote(path string) {
 			}
 			d.remotePath = newPath
 			d.remoteModel.set(rows)
-			_ = d.remotePathEdit.SetText(newPath)
+			if d.remoteGrid != nil {
+				d.remoteGrid.setRows(rows)
+			}
+			if d.remoteBar != nil {
+				d.remoteBar.setPath(newPath)
+			}
 			d.setStatus("")
 		})
 	}()
@@ -619,7 +762,12 @@ func (d *fileDialog) reloadLocal(dir string) {
 		return
 	}
 	d.localModel.set(rows)
-	_ = d.localPathEdit.SetText(dir)
+	if d.localGrid != nil {
+		d.localGrid.setRows(rows)
+	}
+	if d.localBar != nil {
+		d.localBar.setPath(dir)
+	}
 }
 
 func readLocalDir(dir string) ([]fileEntry, error) {
@@ -973,6 +1121,7 @@ func (d *fileDialog) finishQueue() {
 		d.queueMu.Lock()
 		failed := len(d.failed)
 		pending := len(d.queue)
+		total, done := d.qTotal, d.qDone
 		if pending == 0 {
 			d.qTotal, d.qDone = 0, 0
 		}
@@ -991,12 +1140,16 @@ func (d *fileDialog) finishQueue() {
 				d.retryBtn.SetVisible(true)
 			}
 			d.setStatus(i18n.T("files.queueFailed", "n", strconv.Itoa(failed)))
+			d.sv.app.notifyT(notifyWarning, "toast.title.transfer", "files.queueFailed", "n", strconv.Itoa(failed))
 			return
 		}
 		if d.retryBtn != nil {
 			d.retryBtn.SetVisible(false)
 		}
 		d.setProgress(0)
+		if total > 0 {
+			d.sv.app.notifyT(notifySuccess, "toast.title.transfer", "files.queueDone", "n", strconv.Itoa(done))
+		}
 		d.reloadLocal(d.localDir)
 		if d.remotePath != "" {
 			d.reloadRemote(d.remotePath)

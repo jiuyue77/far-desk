@@ -26,6 +26,7 @@ type themePalette struct {
 	Surface       walk.Color // 卡片/表格底色
 	Field         walk.Color // 输入框底色
 	Border        walk.Color // 分隔线/描边
+	BorderStrong  walk.Color // 浮层、聚焦容器描边
 	Text          walk.Color
 	Dim           walk.Color // 次要文字
 	Disabled      walk.Color // 禁用文字与图标
@@ -36,6 +37,7 @@ type themePalette struct {
 	Hover         walk.Color // 悬停底色
 	Active        walk.Color // 按下底色
 	Success       walk.Color // 在线/成功状态
+	Warning       walk.Color // 警告
 	Danger        walk.Color
 	VideoBg       walk.Color // 远程画面留边底色
 	Placeholder   walk.Color // 无画面提示文字
@@ -65,6 +67,7 @@ func lightPalette() themePalette {
 		Surface:       walk.RGB(0xFF, 0xFF, 0xFF),
 		Field:         walk.RGB(0xFF, 0xFF, 0xFF),
 		Border:        walk.RGB(0xE3, 0xE6, 0xEA),
+		BorderStrong:  walk.RGB(0xCD, 0xD2, 0xD9),
 		Text:          walk.RGB(0x1F, 0x23, 0x29),
 		Dim:           walk.RGB(0x5C, 0x63, 0x70),
 		Disabled:      walk.RGB(0xA8, 0xAE, 0xB8),
@@ -75,6 +78,7 @@ func lightPalette() themePalette {
 		Hover:         walk.RGB(0xF0, 0xF2, 0xF5),
 		Active:        walk.RGB(0xE8, 0xEB, 0xF0),
 		Success:       walk.RGB(0x22, 0xA0, 0x6B),
+		Warning:       walk.RGB(0xE5, 0xA0, 0x00),
 		Danger:        walk.RGB(0xE5, 0x48, 0x4D),
 		VideoBg:       walk.RGB(0x0B, 0x0F, 0x16),
 		Placeholder:   walk.RGB(0x9C, 0xA3, 0xAF),
@@ -92,6 +96,7 @@ func darkPalette() themePalette {
 		Surface:       walk.RGB(0x1E, 0x21, 0x26),
 		Field:         walk.RGB(0x19, 0x1C, 0x20),
 		Border:        walk.RGB(0x2C, 0x30, 0x36),
+		BorderStrong:  walk.RGB(0x3A, 0x40, 0x48),
 		Text:          walk.RGB(0xE6, 0xE8, 0xEB),
 		Dim:           walk.RGB(0xA0, 0xA6, 0xAF),
 		Disabled:      walk.RGB(0x5C, 0x63, 0x6E),
@@ -102,6 +107,7 @@ func darkPalette() themePalette {
 		Hover:         walk.RGB(0x26, 0x2A, 0x30),
 		Active:        walk.RGB(0x2E, 0x33, 0x3B),
 		Success:       walk.RGB(0x22, 0xA0, 0x6B),
+		Warning:       walk.RGB(0xF0, 0xB4, 0x29),
 		Danger:        walk.RGB(0xFF, 0x6B, 0x70),
 		VideoBg:       walk.RGB(0x0B, 0x0D, 0x10),
 		Placeholder:   walk.RGB(0x7C, 0x84, 0x90),
@@ -168,6 +174,7 @@ func highContrastPalette() themePalette {
 		Surface:       window,
 		Field:         window,
 		Border:        text,
+		BorderStrong:  text,
 		Text:          text,
 		Dim:           text,
 		Disabled:      walk.Color(win.GetSysColor(win.COLOR_GRAYTEXT)),
@@ -178,6 +185,7 @@ func highContrastPalette() themePalette {
 		Hover:         highlight,
 		Active:        highlight,
 		Success:       text,
+		Warning:       text,
 		Danger:        text,
 		VideoBg:       window,
 		Placeholder:   text,
@@ -407,6 +415,8 @@ func (a *App) applyTheme(mode string) {
 			s.remote.Invalidate()
 		}
 	}
+	// 统一字体后强制重排一次，避免 Show 之后设置字体留下过期布局。
+	a.mw.RequestLayout()
 }
 
 // themeAll 递归应用配色到控件树。
@@ -495,8 +505,54 @@ func newFieldEdit(parent walk.Container) (*walk.LineEdit, error) {
 	return edit, nil
 }
 
+// fontSetter 由 Walk 控件包装类型实现，便于统一设置界面字体。
+type fontSetter interface {
+	Font() *walk.Font
+	SetFont(*walk.Font)
+}
+
+var (
+	uiFontBody    *walk.Font
+	uiFontSection *walk.Font
+)
+
+// uiFont 返回指定角色使用的界面字体。Walk 默认 8pt "MS Shell Dlg 2"，
+// 中文环境下字形与自绘文字不一致，统一为微软雅黑。
+func uiFont(section bool) *walk.Font {
+	if uiFontBody == nil {
+		if f, err := walk.NewFont("Microsoft YaHei UI", 9, 0); err == nil {
+			uiFontBody = f
+		}
+		if f, err := walk.NewFont("Microsoft YaHei UI", 10, 0); err == nil {
+			uiFontSection = f
+		}
+	}
+	if section && uiFontSection != nil {
+		return uiFontSection
+	}
+	return uiFontBody
+}
+
+// applyUIFont 设置原生控件的界面字体；字体未变化时不重复设置，避免反复触发排版。
+func applyUIFont(w walk.Window) {
+	fs, ok := w.(fontSetter)
+	if !ok {
+		return
+	}
+	section := false
+	if lbl, ok := w.(*walk.Label); ok {
+		section = lbl.Name() == "section"
+	}
+	f := uiFont(section)
+	if f == nil || fs.Font() == f {
+		return
+	}
+	fs.SetFont(f)
+}
+
 // themeWidget 按控件类型应用背景/文字色。
 func themeWidget(w walk.Window, p themePalette) {
+	applyUIFont(w)
 	switch c := w.(type) {
 	case *walk.TreeView:
 		c.SetBackground(themeBrush(p.Surface))
@@ -539,6 +595,8 @@ func themeWidget(w walk.Window, p themePalette) {
 			c.SetTextColor(p.Accent)
 		case "dim":
 			c.SetTextColor(p.Dim)
+		case "error":
+			c.SetTextColor(p.Danger)
 		default:
 			c.SetTextColor(p.Text)
 		}
@@ -750,6 +808,12 @@ func drawIcon(hdc windows.Handle, name string, x, y, size int, color uint32) {
 		}, stroke, color)
 		view.DrawLine(hdc, px(15), py(11), px(15), py(17), stroke, color)
 		view.DrawLine(hdc, px(12), py(14), px(18), py(14), stroke, color)
+	case "file":
+		view.DrawPolyline(hdc, []view.Point{
+			{px(6), py(3)}, {px(14), py(3)}, {px(19), py(8)}, {px(19), py(21)},
+			{px(6), py(21)}, {px(6), py(3)},
+		}, stroke, color)
+		view.DrawPolyline(hdc, []view.Point{{px(14), py(3)}, {px(14), py(8)}, {px(19), py(8)}}, stroke, color)
 	case "settings":
 		for _, ly := range []int{7, 12, 17} {
 			view.DrawLine(hdc, px(4), py(ly), px(20), py(ly), stroke, color)
@@ -778,6 +842,17 @@ func drawIcon(hdc windows.Handle, name string, x, y, size int, color uint32) {
 	case "close":
 		view.DrawLine(hdc, px(6), py(6), px(18), py(18), stroke, color)
 		view.DrawLine(hdc, px(18), py(6), px(6), py(18), stroke, color)
+	case "grid":
+		for _, gx := range []int{4, 13} {
+			for _, gy := range []int{4, 13} {
+				view.StrokeRoundRect(hdc, px(gx), py(gy), size*7/24, size*7/24, size/24, stroke, color)
+			}
+		}
+	case "list":
+		for _, ly := range []int{6, 12, 18} {
+			view.FillCircle(hdc, px(5), py(ly), stroke, color)
+			view.DrawLine(hdc, px(9), py(ly), px(20), py(ly), stroke, color)
+		}
 	case "download":
 		view.DrawLine(hdc, px(12), py(4), px(12), py(15), stroke, color)
 		view.DrawPolyline(hdc, []view.Point{{px(7), py(11)}, {px(12), py(16)}, {px(17), py(11)}}, stroke, color)
@@ -792,6 +867,16 @@ func drawIcon(hdc windows.Handle, name string, x, y, size int, color uint32) {
 		view.StrokeCircle(hdc, px(12), py(12), size*9/24, stroke, color)
 		view.FillCircle(hdc, px(12), py(8), stroke, color)
 		view.DrawLine(hdc, px(12), py(11), px(12), py(17), stroke, color)
+	case "check":
+		view.DrawPolyline(hdc, []view.Point{{px(5), py(12)}, {px(10), py(17)}, {px(19), py(7)}}, stroke, color)
+	case "warning":
+		view.DrawPolyline(hdc, []view.Point{{px(12), py(4)}, {px(21), py(19)}, {px(3), py(19)}, {px(12), py(4)}}, stroke, color)
+		view.DrawLine(hdc, px(12), py(9), px(12), py(14), stroke, color)
+		view.FillCircle(hdc, px(12), py(17), stroke, color)
+	case "error":
+		view.StrokeCircle(hdc, px(12), py(12), size*9/24, stroke, color)
+		view.DrawLine(hdc, px(8), py(8), px(16), py(16), stroke, color)
+		view.DrawLine(hdc, px(16), py(8), px(8), py(16), stroke, color)
 	case "history":
 		view.StrokeCircle(hdc, px(12), py(12), size*9/24, stroke, color)
 		view.DrawLine(hdc, px(12), py(7), px(12), py(12), stroke, color)
@@ -1366,7 +1451,8 @@ func (b *flatButton) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 		}
 	}
 	if b.text != "" {
-		view.DrawTextLeft(hdc, x, 0, textW+4, h, size, b.text, uint32(text))
+		// 宽度不足时按控件实际可用宽度省略，避免长设备名溢出按钮。
+		view.DrawTextLeft(hdc, x, 0, w-x-4, h, size, b.text, uint32(text))
 	}
 	return nil
 }
