@@ -55,8 +55,8 @@ const (
 	CtrlSetDisplay    uint8 = 16 // viewer → agent，index(1)：切换采集显示器
 	CtrlSetPerms      uint8 = 17 // viewer → agent，bits(1)：运行时收回/恢复会话权限
 	CtrlSetRate       uint8 = 18 // viewer → agent，KB/s(4)：文件传输限速，0 表示不限
-	CtrlDirectOffer   uint8 = 19 // viewer → 无人值守受控端，JSON DirectOffer：直连会话参数
-	CtrlDirectResult  uint8 = 20 // 无人值守受控端 → viewer，JSON DirectResult：是否已拉起会话
+	CtrlDirectOffer   uint8 = 19 // viewer → 被连接端设备端口，JSON DirectOffer：直连会话参数
+	CtrlDirectResult  uint8 = 20 // 被连接端 → viewer，JSON DirectResult：是否已拉起会话
 	CtrlSetPrivacy    uint8 = 21 // viewer → agent，on(1)：开启/关闭目标机隐私屏
 	CtrlPrivacyResult uint8 = 22 // agent → viewer，JSON PrivacyResult：隐私屏开关结果
 	CtrlTool          uint8 = 23 // viewer → agent，JSON ToolRequest：远程工具箱操作
@@ -70,7 +70,7 @@ const (
 	CtrlDynClose  uint8 = 33 // 双向，JSON DynReply：关闭通道
 )
 
-// DefaultControlPort 无人值守受控端默认控制端口（直连入口，与主控端监听端口区分）。
+// DefaultControlPort 被连接端默认设备端口（直连入口，与主动连接方的回连端口区分）。
 const DefaultControlPort = 48733
 
 // video 通道消息类型
@@ -175,8 +175,13 @@ type ClipFiles struct {
 }
 
 // cursor 通道消息类型
+//
+//	CursorPos : x(2) y(2) visible(1) flags(1，可选)
 const (
-	CursorPos uint8 = 1 // x(2) y(2) visible(1)
+	CursorPos uint8 = 1
+
+	// CursorFlagEcho 该位置变化由主控端下发的鼠标注入引起，不是目标机本地操作。
+	CursorFlagEcho uint8 = 1
 )
 
 // audio 通道消息类型

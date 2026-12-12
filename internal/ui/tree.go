@@ -235,7 +235,7 @@ func deviceMatches(d devmgr.Device, filter string) bool {
 
 func deviceText(d devmgr.Device) string {
 	status := i18n.T("status." + d.Status)
-	// 已配置配对密码的设备加「直连」标识，与需要推送受控端的设备区分。
+	// 已配置配对密码的设备加「直连」标识，与需要下载受控端的设备区分。
 	tag := ""
 	if d.ConnectKeyEnc != "" {
 		tag = "[" + i18n.T("connect.mode.direct") + "] "

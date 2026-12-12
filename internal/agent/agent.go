@@ -1,5 +1,6 @@
-// FarDesk 受控端 agent：采集屏幕 → 分块编码 → 反向连接主控端推流，
+// 被连接端的会话 agent：采集屏幕 → 分块编码 → 反向连接主控端推流，
 // 并通过 SendInput 注入主控端下发的键鼠事件、同步文本剪贴板。
+// 该进程由本机 FarDesk 主界面在收到连接后拉起，用户不会直接启动它。
 package agent
 
 import (
@@ -24,8 +25,8 @@ import (
 	"time"
 
 	"fardesk/internal/adapt"
-	"fardesk/internal/agentcfg"
 	"fardesk/internal/audio"
+	"fardesk/internal/build"
 	"fardesk/internal/capture"
 	"fardesk/internal/clipboard"
 	"fardesk/internal/dvc"
@@ -38,6 +39,10 @@ import (
 )
 
 const agentVersion = "1.1.0"
+
+// cursorEchoTolerance 判断光标是否停在本机刚注入的位置（图像像素）。
+// 推流画面被缩放时，屏幕坐标换算回图像坐标会有 1~2 px 误差，留一点余量。
+const cursorEchoTolerance = 3
 
 // 当前推流画面尺寸（可能已按主控端要求缩放），输入与光标坐标都以此为基准。
 var (
@@ -167,9 +172,8 @@ func (s *agentStats) sample() statsSample {
 	}
 }
 
-// IsAgentMode 判断本次启动是否应以受控端身份运行。
-// 单 exe 分发后由主控端入口在创建界面前调用：带部署参数，或下载版尾部
-// 带有会话配置时都按受控端处理；否则打开主控端界面。
+// IsAgentMode 判断本次启动是否为「被连接端会话进程」。
+// 会话进程由本机主界面在收到连接后用固定参数拉起，普通双击启动一律进入主界面。
 func IsAgentMode(args []string) bool {
 	for _, a := range args {
 		name := strings.ToLower(strings.TrimLeft(a, "-/"))
@@ -177,15 +181,9 @@ func IsAgentMode(args []string) bool {
 			name = name[:i]
 		}
 		switch name {
-		case "c", "pass", "key", "headless", "resident", "install", "uninstall", "ui", "noelevate", "listen", "unattended":
+		case "c", "pass", "key", "noelevate", "approve", "retry":
 			return true
 		}
-	}
-	if len(args) == 0 {
-		// 引导版（仅带 bootstrap 标记、无会话参数）按主控端界面启动，
-		// 由界面在启动后自动打开「本机无人值守」，让目标机设置配对密码。
-		cfg, ok := agentcfg.FromSelf()
-		return ok && cfg.Server != ""
 	}
 	return false
 }
@@ -211,6 +209,9 @@ func run() {
 			log.Printf("agent panic: %v\n%s", r, debug.Stack())
 		}
 	}()
+	// 隐私屏包含进程级的置顶窗口与键鼠钩子，会话一结束就必须撤掉；
+	// 否则断线重连或退出后目标机会停在黑屏且本地键鼠被锁死。
+	defer SetPrivacyScreen(false)
 	if sid, err := currentSession(); err == nil {
 		log.Printf("agent %s 启动于会话 %d（%s，窗口站 %s）", agentVersion, sid,
 			sessionStateText(wtsConnectState(sid)), windowStation())
@@ -226,66 +227,18 @@ func run() {
 	}
 
 	var (
-		server    = flag.String("c", "127.0.0.1:48731", "主控端地址 host:port")
-		pass      = flag.String("pass", "", "连接密码（默认取 FARDESK_PASS 环境变量）")
-		mode      = flag.String("mode", "auto", "传输协议：auto / tcp / udp / quic（auto 依次尝试 QUIC → UDP → TCP）")
-		fps       = flag.Int("fps", 30, "采集帧率 (30/60)")
-		quality   = flag.Int("quality", 90, "JPEG 质量 (50-95)")
-		tile      = flag.Int("tile", 32, "脏块尺寸")
-		keyFile   = flag.String("key", "", "连接密码文件（由主控端下发，读取后立即删除）")
-		install   = flag.Bool("install", false, "安装为登录自启动（复制到安装目录并写入启动项）")
-		uninstall = flag.Bool("uninstall", false, "移除登录自启动")
-		installD  = flag.String("dir", "", "安装目录（默认 D:\\app\\FarDesk，不可用时回退用户目录）")
-		ui        = flag.Bool("ui", false, "显示受控端界面")
-		headless  = flag.Bool("headless", false, "无界面运行（由界面或主控端拉起）")
-		resident  = flag.Bool("resident", false, "常驻模式：使用固定配对密码校验（登录自启动安装时写入）")
-		approve   = flag.String("approve", "ask", "连接审批：ask 每次询问 / always 始终允许 / deny 拒绝")
-		_         = flag.Bool("noelevate", false, "不再请求管理员权限（由服务/计划任务拉起时使用）")
-		listen    = flag.Bool("listen", false, "无人值守监听模式：校验固定配对密码并接受主控端直连")
-		unatt     = flag.String("unattended", "", "无人值守配置操作：install / uninstall")
-		pairKeyF  = flag.String("pairkey", "", "无人值守配对密码（install 时写入）")
-		ctlPort   = flag.Int("port", 0, "无人值守控制端口（install 时写入，默认 48733）")
-		retryMax  = flag.Int("retry", 0, "连接主控端失败的最大尝试次数，0 表示一直重试")
+		server   = flag.String("c", "127.0.0.1:48731", "主控端地址 host:port")
+		pass     = flag.String("pass", "", "连接密码（默认取 FARDESK_PASS 环境变量）")
+		mode     = flag.String("mode", "auto", "传输协议：auto / tcp / udp / quic（auto 依次尝试 QUIC → UDP → TCP）")
+		fps      = flag.Int("fps", 30, "采集帧率 (30/60)")
+		quality  = flag.Int("quality", 90, "JPEG 质量 (50-95)")
+		tile     = flag.Int("tile", 128, "脏块尺寸")
+		keyFile  = flag.String("key", "", "连接密码文件（由主控端下发，读取后立即删除）")
+		approve  = flag.String("approve", "ask", "连接审批：ask 每次询问 / always 始终允许 / deny 拒绝")
+		_        = flag.Bool("noelevate", false, "不再请求管理员权限（由本机主界面拉起时使用）")
+		retryMax = flag.Int("retry", 0, "连接主控端失败的最大尝试次数，0 表示一直重试")
 	)
 	flag.Parse()
-
-	// 界面通过 UAC 拉起的配置进程：只做安装/卸载，随后立即退出。
-	if strings.TrimSpace(*unatt) != "" {
-		code := 0
-		switch strings.ToLower(strings.TrimSpace(*unatt)) {
-		case "install", "on":
-			if err := InstallUnattended(*pairKeyF, *ctlPort); err != nil {
-				log.Printf("开启无人值守失败: %v", err)
-				code = 1
-			}
-		case "uninstall", "off":
-			if err := UninstallUnattended(); err != nil {
-				log.Printf("关闭无人值守失败: %v", err)
-				code = 1
-			}
-		default:
-			log.Printf("未知的无人值守操作 %q", *unatt)
-			code = 1
-		}
-		os.Exit(code)
-	}
-	// 无人值守监听由开机任务的 SYSTEM 进程常驻运行，不需要进入控制台会话。
-	if *listen {
-		serveUnattended(*pass)
-		return
-	}
-
-	// 双击下载到的 agent.exe（无命令行参数）或显式 -ui 时显示受控端界面；
-	// 主控端推送/服务启动都带参数，仍按无界面模式运行。
-	if *ui || (len(os.Args) == 1 && !*headless) {
-		cfg, ok := agentcfg.FromSelf()
-		if *pass != "" && *server != "127.0.0.1:48731" {
-			cfg = agentcfg.Config{Server: *server, Password: *pass, Mode: *mode, FPS: *fps, Quality: *quality}
-			ok = true
-		}
-		runAgentUI(cfg, ok)
-		return
-	}
 
 	if *pass == "" {
 		*pass = os.Getenv("FARDESK_PASS")
@@ -300,21 +253,6 @@ func run() {
 		log.Fatalf("缺少连接密码：请通过 -pass、-key 或 FARDESK_PASS 提供")
 	}
 
-	if *uninstall {
-		if err := uninstallAutostart(); err != nil {
-			log.Fatalf("移除登录自启动失败: %v", err)
-		}
-		log.Printf("已移除登录自启动")
-		return
-	}
-	if *install {
-		vbs, err := installAutostart(*server, *pass, *mode, *fps, *quality, *installD)
-		if err != nil {
-			log.Fatalf("安装登录自启动失败: %v", err)
-		}
-		log.Printf("已安装登录自启动：%s", vbs)
-		return
-	}
 	// 由临时服务（SYSTEM / Session 0）启动时，先把断开的会话接回控制台，
 	// 再提升到已登录用户的交互式会话。
 	reconnectDisconnectedSessions()
@@ -347,23 +285,17 @@ func run() {
 
 	capture.InitDPI()
 
-	// 连接主控端并完成握手。自启动安装后主控端可能尚未进入连接状态，
-	// 失败时持续退避重试，直到用户在主控端点“连接”。
+	// 连接主控端并完成握手。主界面拉起会话进程时对方已在等待，失败时退避重试，
+	// 覆盖对方监听端口尚未就绪或临时拥塞的情况。
 	var conn proto.FrameConn
 	var info *proto.SessionInfo
 	hostname, _ := os.Hostname()
-	code := deviceCode()
-	if code != "" {
-		log.Printf("设备码 %s（主控端连接后可在设备详情核对）", code)
-	}
 	hello := proto.Hello{
-		OS:         fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
-		Hostname:   hostname,
-		Agent:      agentVersion,
-		Transport:  tpMode,
-		Resident:   *resident,
-		DeviceCode: code,
-		Caps:       proto.AgentCaps(),
+		OS:        fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
+		Hostname:  hostname,
+		Agent:     agentVersion + "+" + build.Stamp,
+		Transport: tpMode,
+		Caps:      proto.AgentCaps(),
 	}
 	// 点对点直连（P2P 组网模型）：auto 依次尝试 QUIC → UDP → TCP。
 	order := []string{tpMode}
@@ -621,12 +553,20 @@ func run() {
 			if y < 0 {
 				y = 0
 			}
-			payload := make([]byte, 5)
+			// 位置停在本机刚注入的坐标上，说明这是主控端自己移动的回显；
+			// 主控端据此保持本地预测，不会把光标画回旧位置。
+			var flags byte
+			if ix, iy, ok := input.LastMove(); ok &&
+				absDiff(x, ix) <= cursorEchoTolerance && absDiff(y, iy) <= cursorEchoTolerance {
+				flags |= proto.CursorFlagEcho
+			}
+			payload := make([]byte, 6)
 			binary.BigEndian.PutUint16(payload[0:2], uint16(x))
 			binary.BigEndian.PutUint16(payload[2:4], uint16(y))
 			if visible {
 				payload[4] = 1
 			}
+			payload[5] = flags
 			if err := conn.WriteFrame(&proto.Frame{Chan: proto.ChanCursor, Type: proto.CursorPos, Payload: payload}); err != nil {
 				log.Printf("发送光标失败: %v", err)
 				select {
@@ -813,7 +753,16 @@ func run() {
 
 		case <-frameTicker.C:
 			tick := time.Now()
-			if !lastTick.IsZero() && curFPS > 0 {
+			// 实际帧间隔作为自适应预算：跟不上节奏时 ticker 会跳拍，
+			// 用请求帧率当预算会把「机器本身的编码上限」误判为过载。
+			budget := time.Second / 30
+			if curFPS > 0 {
+				budget = time.Second / time.Duration(curFPS)
+			}
+			if !lastTick.IsZero() {
+				if gap := tick.Sub(lastTick); gap > 0 {
+					budget = gap
+				}
 				if missed := int(tick.Sub(lastTick)/(time.Second/time.Duration(curFPS))) - 1; missed > 0 {
 					st.dropped(missed)
 				}
@@ -960,10 +909,11 @@ func run() {
 					float64(capDur)/float64(time.Millisecond), float64(encDur)/float64(time.Millisecond))
 			}
 
-			// 只用「编码+发送」耗时做自适应：采集等待（静态画面下最长 20ms）
-			// 是空闲时间而非负载，计入会导致画质在静态桌面被误降到最低并来回抖动。
+			// JPEG 编码耗时与像素数成正比，降质量几乎不省时间，只会白白糊画面；
+			// 因此只用「发送耗时 / 实际帧间隔」判断是否网络过载，CPU 跟不上时
+			// ticker 自己跳拍降帧即可。
 			if !paused {
-				adaptCtl.Observe(encDur+writeDur, time.Second/time.Duration(curFPS))
+				adaptCtl.Observe(writeDur, budget)
 				if adaptCtl.FPS() != curFPS {
 					applyFPS(adaptCtl.FPS())
 					log.Printf("自适应调整采集帧率 -> %d fps（JPEG 质量 %d）", curFPS, adaptCtl.Quality())
@@ -1263,6 +1213,14 @@ func displaySignature(list []capture.Display) string {
 		fmt.Fprintf(&b, "%d,%d,%dx%d,%t;", d.Left, d.Top, d.Width, d.Height, d.Primary)
 	}
 	return b.String()
+}
+
+// absDiff 返回两个整数之差的绝对值。
+func absDiff(a, b int) int {
+	if a > b {
+		return a - b
+	}
+	return b - a
 }
 
 // sendDisplays 把显示器列表与当前采集目标发给主控端。

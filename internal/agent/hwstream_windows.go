@@ -59,7 +59,10 @@ func (h *hwStream) modeText() string {
 	return name + " 软编"
 }
 
-// encoderPlan 按主控端解码能力给出候选顺序：硬件 H.264 → 硬件 H.265 → 软件 H.264。
+// encoderPlan 按主控端解码能力给出候选顺序：硬件 H.264 → 硬件 H.265。
+// 不提供软件 H.264 候选：1920x1080 软件编码在无独立显卡的机器（虚拟机、
+// 集显办公机）上只能跑出个位数帧率，画面严重滞后；硬件档全部失败时
+// 直接回退到 JPEG 脏块编码，只编码变化区域，CPU 开销远低于整帧软件编码。
 func encoderPlan(decMask uint8) []encoderChoice {
 	hw := mf.ProbeEncoders()
 	hasHW := func(codec string) bool {
@@ -70,15 +73,12 @@ func encoderPlan(decMask uint8) []encoderChoice {
 		}
 		return false
 	}
-	plan := make([]encoderChoice, 0, 3)
+	plan := make([]encoderChoice, 0, 2)
 	if decMask&1 != 0 && hasHW("h264") {
 		plan = append(plan, encoderChoice{"h264", true})
 	}
 	if decMask&2 != 0 && hasHW("hevc") {
 		plan = append(plan, encoderChoice{"hevc", true})
-	}
-	if decMask&1 != 0 {
-		plan = append(plan, encoderChoice{"h264", false})
 	}
 	return plan
 }

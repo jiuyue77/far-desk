@@ -121,20 +121,57 @@ func getMenuPaintItem(key uintptr) menuPaintItem {
 }
 
 func drawMenuItem(di *win.DRAWITEMSTRUCT, item menuPaintItem) {
-	p := activePalette
 	r := di.RcItem
-	x, y := int(r.Left), int(r.Top)
 	w, h := int(r.Right-r.Left), int(r.Bottom-r.Top)
-	hdc := windows.Handle(di.HDC)
+	if w <= 0 || h <= 0 {
+		return
+	}
+	screen := win.HDC(di.HDC)
+	// 双缓冲：先画到内存位图再整块贴回。菜单项悬停时会连续收到重绘，
+	// 直接在窗口 DC 上「先填底再画内容」会看到一帧底色，表现为来回划鼠标闪烁。
+	mem := win.CreateCompatibleDC(screen)
+	bmp := win.CreateCompatibleBitmap(screen, int32(w), int32(h))
+	if mem == 0 || bmp == 0 {
+		if bmp != 0 {
+			win.DeleteObject(win.HGDIOBJ(bmp))
+		}
+		if mem != 0 {
+			win.DeleteDC(mem)
+		}
+		drawMenuContent(windows.Handle(di.HDC), item, di.ItemState, int(r.Left), int(r.Top), w, h)
+		return
+	}
+	old := win.SelectObject(mem, win.HGDIOBJ(bmp))
+	drawMenuContent(windows.Handle(mem), item, di.ItemState, 0, 0, w, h)
+	// 必须先贴回再恢复旧位图：提前 SelectObject 会把绘制内容连同位图一起换出内存 DC。
+	win.BitBlt(screen, r.Left, r.Top, int32(w), int32(h), mem, 0, 0, win.SRCCOPY)
+	win.SelectObject(mem, old)
+	win.DeleteObject(win.HGDIOBJ(bmp))
+	win.DeleteDC(mem)
+}
+
+// OWNERDRAW 菜单项状态位。lxn/win 里的 ODS_* 常量与 Win32 头文件不一致
+// （其 ODS_SELECTED 实际是 ODS_HOTLIGHT 位），若沿用会让悬停高亮来回跳，
+// 这里按 Win32 定义重新声明。
+const (
+	odsSelected = 0x0001
+	odsGrayed   = 0x0002
+	odsDisabled = 0x0004
+	odsHotlight = 0x0040
+)
+
+// drawMenuContent 在指定 DC 的 (x, y) 处绘制一个菜单项。
+func drawMenuContent(hdc windows.Handle, item menuPaintItem, state uint32, x, y, w, h int) {
+	p := activePalette
 	if item.entry.separator {
 		view.FillRect(hdc, x+walk.IntFrom96DPI(8, item.dpi), y+h/2,
 			w-2*walk.IntFrom96DPI(8, item.dpi), 1, uint32(p.Border))
 		return
 	}
 
-	disabled := di.ItemState&(win.ODS_DISABLED|win.ODS_GRAYED) != 0 || !item.entry.enabled
+	disabled := state&(odsDisabled|odsGrayed) != 0 || !item.entry.enabled
 	fill, text := p.Surface, p.Text
-	if di.ItemState&win.ODS_SELECTED != 0 && !disabled {
+	if state&(odsSelected|odsHotlight) != 0 && !disabled {
 		// 选中行用稍深的 Active 而不是 Hover：深色主题下 Hover 与卡片色几乎重合。
 		fill = p.Active
 	}
@@ -311,6 +348,9 @@ func (a *App) showCommandMenu(index int) {
 	if menu.button == nil {
 		return
 	}
+	// 打开菜单前刷新一次动作状态：会话建立、设备选中都会改变可用性，
+	// 若沿用旧状态，「连接详情」「断开连接」会被画成禁用并静默忽略点击。
+	a.updateActions()
 	// 先立即重绘为展开态，再进入模态菜单循环；TrackPopupMenuEx 返回后恢复。
 	menu.button.setMenuOpen(true)
 	win.UpdateWindow(menu.button.Handle())

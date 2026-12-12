@@ -47,10 +47,12 @@ const (
 	CapsSessionKeep   Caps = 1 << 33 // 断线保持（基础已有）
 	CapsPermRevoke    Caps = 1 << 34 // 会话中收回权限（规划）
 	CapsApproval      Caps = 1 << 35 // 连接审批
-	CapsResident      Caps = 1 << 36 // 常驻模式与固定配对密码
 	CapsTools         Caps = 1 << 37 // 远程工具箱
-	CapsDirect        Caps = 1 << 38 // 无人值守直连
+	CapsDirect        Caps = 1 << 38 // 设备端口直连（设备码 + 配对密码）
 )
+
+// 位 36（原「常驻模式与固定配对密码」）随单一软件改造移除，保留空位不复用，
+// 避免与旧版本的能力位含义冲突。
 
 // 输入 40–47
 const (
@@ -72,23 +74,23 @@ func (c Caps) Supports(bit Caps, agentVersion string, fallback func(string) bool
 	return fallback(agentVersion)
 }
 
-// AgentCaps 本协议版本的受控端能力集（FDP/1 实现现状）。
+// AgentCaps 本协议的会话进程能力集（FDP/1 实现现状）。
 func AgentCaps() Caps {
 	return CapsJPEG | CapsH264 | CapsH265 | CapsHardwareCodec |
 		CapsMultiDisplay | CapsAudio | CapsPrivacy |
 		CapsFile | CapsClipboardText | CapsClipboardFiles | CapsClipboardImage |
 		CapsDynamicChannel | CapsMediaStream |
-		CapsApproval | CapsResident | CapsTools | CapsDirect |
+		CapsApproval | CapsTools | CapsDirect |
 		CapsInputKeyboard | CapsInputMouse
 }
 
-// ViewerCaps 本协议版本的主控端基础能力集。
-// 编码位由主控端按本机解码器另行补充，避免声明无法解码的码流。
+// ViewerCaps 主动连接方的基础能力集。
+// 编码位由本机按解码器另行补充，避免声明无法解码的码流。
 func ViewerCaps() Caps {
 	return CapsJPEG |
 		CapsMultiDisplay | CapsAudio | CapsPrivacy |
 		CapsFile | CapsClipboardText | CapsClipboardFiles | CapsClipboardImage |
 		CapsDynamicChannel | CapsMediaStream |
-		CapsResident | CapsTools | CapsDirect |
+		CapsTools | CapsDirect |
 		CapsInputKeyboard | CapsInputMouse
 }

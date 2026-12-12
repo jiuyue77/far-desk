@@ -1,10 +1,11 @@
 //go:build windows
 
-// Package ui FarDesk 主控端 Walk 图形界面（M4）。
+// Package ui FarDesk Walk 图形界面（M4）。
 //
-// 结构：主窗口 = 菜单 + 工具栏 + 左侧设备树 + 右侧远程画面 + 状态栏。
-// 连接流程：选择设备 → 校验/输入管理员凭据 → 生成会话密码 → 推送并启动 agent
-// → 等待反向回连 → 建立会话；断开后按设置清理远端 agent。
+// 只有一个软件：同一份 FarDesk 既能主动连接别人，也能被别人连接，不区分角色。
+// 主窗口 = 菜单 + 工具栏 + 本机设备码 + 设备树 + 会话窗口 + 状态栏。
+// 连接流程：输入对方设备码与配对密码 → 局域网广播解析地址 → 直连对方设备端口
+// → 对方拉起会话进程反向回连 → 建立会话；对方没运行 FarDesk 时给出下载地址。
 package ui
 
 import (
@@ -16,6 +17,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -26,22 +28,23 @@ import (
 	"github.com/lxn/win"
 
 	"fardesk/internal/agent"
-	"fardesk/internal/agentcfg"
 	"fardesk/internal/audit"
 	"fardesk/internal/clipboard"
 	"fardesk/internal/deploy"
 	"fardesk/internal/devmgr"
+	"fardesk/internal/discovery"
 	"fardesk/internal/filectl"
 	"fardesk/internal/i18n"
 	"fardesk/internal/proto"
 	"fardesk/internal/session"
+	"fardesk/internal/startup"
 	"fardesk/internal/store"
 	"fardesk/internal/transport"
 	"fardesk/internal/winui"
 	"fardesk/internal/xfer"
 )
 
-// Version 主控端版本
+// Version 程序版本
 const Version = "1.1.0"
 
 // tbButton 按钮条中的按钮与其对应菜单动作。
@@ -64,6 +67,9 @@ type App struct {
 	cmdbar      *walk.Composite
 	bar         *walk.Composite
 	icon        *walk.Icon
+	tray        *walk.NotifyIcon
+	trayShow    *walk.Action
+	trayExit    *walk.Action
 	brand       *brandWidget
 	pill        *statusPill
 	search      *walk.LineEdit
@@ -79,13 +85,21 @@ type App struct {
 	treeView    *walk.TreeView
 	treeScroll  *thinScrollbar
 	status      *statusText
-	info        *walk.Label
-	quality     *walk.Label
 	settingsBtn *flatButton
 	localBtn    *flatButton
+	codeChip    *flatButton
+
+	// 本机身份：设备码与设备端口会被广播应答协程读取，读写统一走 deviceMu。
+	deviceMu   sync.Mutex
+	deviceCode string
+	devicePort int
+	direct     *agent.DirectServer
+	responder  *discovery.Responder
+	// firewallAsked 本次运行是否已请求过放行端口，避免用户拒绝后反复弹 UAC。
+	firewallAsked bool
 
 	actAddDevice   *walk.Action
-	actAddPair     *walk.Action
+	actConnectBy   *walk.Action
 	actAddGroup    *walk.Action
 	actImport      *walk.Action
 	actExport      *walk.Action
@@ -118,7 +132,6 @@ type App struct {
 	udpLn                        *transport.UDPListener
 	dataLn                       *transport.TCPListener
 	share                        *deploy.Share
-
 	// 远程会话独立窗口：仅在有会话时显示，主窗口只保留设备列表
 	sessWin              *walk.MainWindow
 	tabStrip             *walk.Composite
@@ -136,7 +149,6 @@ type App struct {
 	btnFullscreen        *flatButton
 	btnSessionSettings   *flatButton
 	btnSessionFiles      *flatButton
-	btnRecord            *flatButton
 	btnSessionMore       *flatButton
 	btnCancelXfer        *flatButton
 	btnSessionDisconnect *flatButton
@@ -159,8 +171,8 @@ type App struct {
 
 	stopProbe chan struct{}
 	closing   atomic.Bool
-	// bootstrap 引导版启动：自动打开本机无人值守，供目标机设置配对密码
-	bootstrap bool
+	// quitting 用户已确认退出：关闭主窗口时不再询问，直接走退出流程。
+	quitting atomic.Bool
 	// auth 按来源 IP 限制会话密码暴力破解
 	auth authLimiter
 
@@ -178,14 +190,28 @@ type App struct {
 	xferBusy atomic.Bool
 }
 
-// Run 启动主控端 GUI，阻塞直到主窗口关闭。
+// Run 启动 FarDesk 界面，阻塞直到主窗口关闭。
 func Run() error {
 	settings := store.LoadSettings()
+	// 本机身份只此一份：设备码给对方输入，配对密码是连接本机时校验的口令。
+	// 缺失时生成并保存，避免每次启动变化导致对方记下的信息失效。
+	changed := false
+	if settings.DeviceCode == "" {
+		settings.DeviceCode = store.NewDeviceCode()
+		changed = true
+	}
 	if settings.PairKey == "" {
-		// 固定配对密码：手动安装的常驻 agent 每次都用它回连，避免每次生成新密码。
-		settings.PairKey = randomPassword()
+		settings.PairKey = agent.NewPairKey()
+		changed = true
+	}
+	// 密码统一大写存储：连接方输入后同样按大写比较，否则大小写差异会导致校验失败。
+	if key, ok := agent.NormalizePairKey(settings.PairKey); ok && key != settings.PairKey {
+		settings.PairKey = key
+		changed = true
+	}
+	if changed {
 		if err := store.SaveSettings(settings); err != nil {
-			log.Printf("保存配对密码失败: %v", err)
+			log.Printf("保存本机设备码与配对密码失败: %v", err)
 		}
 	}
 	i18n.SetLang(settings.Language)
@@ -195,12 +221,7 @@ func Run() error {
 	// 清理上次运行遗留的剪贴板暂存文件。
 	xfer.CleanupStaging(24 * time.Hour)
 
-	app := &App{settings: settings}
-	// 引导版：下载地址 /d 未带会话参数时下发，启动后直接打开「本机无人值守」，
-	// 让目标机用户设置配对密码，主控端再用配对码添加该设备。
-	if cfg, ok := agentcfg.FromSelf(); ok && cfg.Bootstrap && cfg.Server == "" {
-		app.bootstrap = true
-	}
+	app := &App{settings: settings, deviceCode: settings.DeviceCode, devicePort: settings.DevicePort}
 	m, err := devmgr.Load()
 	if err != nil {
 		return err
@@ -213,10 +234,19 @@ func Run() error {
 	if err := app.initNetwork(); err != nil {
 		return err
 	}
-	// 内网下载服务：自动推送失败时，供目标机浏览器下载带参数的 agent.exe。
-	app.share = deploy.NewShare()
+	// 内网下载服务：对方还没有 FarDesk 时，用浏览器下载同一个程序。
+	app.share = deploy.NewShare(Version)
 	if err := app.buildWindow(); err != nil {
 		return err
+	}
+	// 托盘图标常驻：窗口最小化后仍可从这里恢复，退出也走托盘菜单。
+	if err := app.startTray(); err != nil {
+		log.Printf("创建托盘图标失败: %v", err)
+	}
+
+	// 登录自启指向当前程序路径，换目录后再次启动会自动纠正。
+	if err := startup.Set(settings.AutoStart); err != nil {
+		log.Printf("设置登录自启失败: %v", err)
 	}
 
 	app.startAccept()
@@ -228,6 +258,14 @@ func Run() error {
 
 	app.mw.Show()
 	app.buildChrome()
+	app.refreshCodeChip()
+	// 设备端口监听与局域网发现放在界面就绪之后：启动失败或端口被占用时
+	// 能在状态栏直接告诉用户，而不是只留一行日志。
+	if err := app.startDirect(); err != nil {
+		log.Printf("设备端口监听失败: %v", err)
+		app.setStatus(i18n.T("local.listenFail", "err", err.Error()))
+	}
+	app.startDiscovery()
 	// 首个可聚焦控件默认是命令栏「文件」按钮，会把焦点框画成一个常驻描边；
 	// 启动后把焦点交给搜索框，既不画描边也方便直接输入过滤。
 	if app.search != nil {
@@ -236,15 +274,6 @@ func Run() error {
 	app.applyTheme(settings.Theme)
 	app.updateActions()
 	app.startShare()
-	if app.bootstrap {
-		app.setStatus(i18n.T("share.bootstrap"))
-		time.AfterFunc(400*time.Millisecond, func() {
-			if app.closing.Load() {
-				return
-			}
-			app.mw.Synchronize(app.openLocal)
-		})
-	}
 
 	app.mw.Run()
 	app.shutdown()
@@ -366,6 +395,13 @@ func (a *App) buildWindow() error {
 	}
 	_ = a.brand.SetMinMaxSize(walk.Size{Width: 120, Height: 32}, walk.Size{Width: 120, Height: 32})
 
+	// 本机设备码常驻顶栏：对方输入它即可找到本机，点击复制后发给对方。
+	if a.codeChip, err = newFlatButtonSized(top, i18n.T("top.deviceCode", "code", store.GroupDeviceCode(a.deviceCode)),
+		false, 158, 32, a.copyDeviceCode); err != nil {
+		return err
+	}
+	_ = a.codeChip.SetToolTipText(i18n.T("top.deviceCode.tip"))
+
 	if a.pill, err = newStatusPill(top); err != nil {
 		return err
 	}
@@ -472,7 +508,8 @@ func (a *App) buildWindow() error {
 		return err
 	}
 
-	// 底部信息栏：整行一个 Composite，内部三段文字（左状态 / 中指标 / 右质量）。
+	// 底部状态栏：只显示操作状态。连接详情与画质由会话窗口底部展示，
+	// 主窗口不再重复一行相同的指标。
 	footer, err := walk.NewComposite(content)
 	if err != nil {
 		return err
@@ -487,23 +524,6 @@ func (a *App) buildWindow() error {
 	}
 	// 状态文字用自绘控件：Walk 的左对齐 static 不会增长，长状态会被截断成省略号。
 	if a.status, err = newStatusText(footer); err != nil {
-		return err
-	}
-	if a.info, err = walk.NewLabel(footer); err != nil {
-		return err
-	}
-	a.info.SetName("link")
-	if a.quality, err = walk.NewLabel(footer); err != nil {
-		return err
-	}
-	// 中间段只展示关键指标，点击后弹出完整连接详情。
-	_ = a.info.SetToolTipText(i18n.T("status.infoTooltip"))
-	makeLabelClickable(a.info, func() {
-		if s := a.activeSession(); s != nil && !s.detailsSnapshot().Started.IsZero() {
-			a.openDetails()
-		}
-	})
-	if err := a.quality.SetTextAlignment(walk.AlignFar); err != nil {
 		return err
 	}
 	a.setStatus(i18n.T("app.listening", "port", fmt.Sprint(a.settings.ListenPort), "dataPort", fmt.Sprint(a.settings.DataPort)))
@@ -530,8 +550,16 @@ func (a *App) buildWindow() error {
 	_ = mw.SetMinMaxSize(walk.Size{Width: 680, Height: 500}, walk.Size{})
 
 	mw.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
-		a.closing.Store(true)
-		a.disconnectAll()
+		// 点窗口关闭按钮时先问清楚：收进托盘继续后台运行，还是退出程序。
+		// Walk 在 WM_CLOSE 里固定把关闭原因重置为 Unknown，无法据此区分
+		// 用户关闭与系统关机，所以只认「已确认退出」这个唯一来源。
+		if a.quitting.Load() || a.closing.Load() {
+			a.closing.Store(true)
+			a.disconnectAll()
+			return
+		}
+		*canceled = true
+		a.askCloseAction()
 	})
 	if err := a.buildSessionWindow(); err != nil {
 		return err
@@ -646,7 +674,8 @@ func (a *App) buildSessionWindow() error {
 	}
 	_ = a.btnQualityUp.SetToolTipText(i18n.T("session.quality.up.tip"))
 
-	// 声音、文件、设置、录制与更多操作改为图标按钮，常驻项只保留高频动作。
+	// 声音、文件、设置与更多操作改为图标按钮，常驻项只保留高频动作；
+	// 录制等低频动作收进「更多」菜单。
 	audioTip := i18n.T("session.audio.off")
 	if a.settings.AudioEnabled {
 		audioTip = i18n.T("session.audio.on")
@@ -664,10 +693,6 @@ func (a *App) buildSessionWindow() error {
 	}
 	if a.btnSessionSettings, err = newOverlayIconButton(sessBar, "settings", 32, 32,
 		i18n.T("session.settings"), a.openSessionSettings); err != nil {
-		return err
-	}
-	if a.btnRecord, err = newOverlayIconButton(sessBar, "record", 32, 32,
-		i18n.T("session.record.tip"), a.toggleSessionRecording); err != nil {
 		return err
 	}
 	if a.btnSessionMore, err = newOverlayIconButton(sessBar, "more", 32, 32,
@@ -886,6 +911,8 @@ func (a *App) removeSession(s *sessionView) {
 	if s.audio != nil {
 		s.audio.Close()
 	}
+	// 使标签悬停检测失效：否则 220ms 轮询会在控件释放后继续访问已置空的按钮。
+	s.tabHoverGen.Add(1)
 	if s.tabBtn != nil {
 		s.tabBtn.Dispose()
 		s.tabBtn = nil
@@ -894,11 +921,15 @@ func (a *App) removeSession(s *sessionView) {
 		s.tabClose.Dispose()
 		s.tabClose = nil
 	}
+	// 画面控件持有客户区大小的缩放帧缓存，随会话控件一起释放。
+	if s.remote != nil {
+		s.remote.releaseCache()
+		s.remote = nil
+	}
 	if s.video != nil {
 		s.video.Dispose()
 		s.video = nil
 	}
-	s.remote = nil
 
 	if active != nil {
 		if wasActive {
@@ -993,17 +1024,11 @@ func (a *App) setSessionInfo(s string) {
 	if a.sessInfo != nil {
 		a.sessInfo.SetText(s)
 	}
-	if a.info != nil {
-		a.info.SetText(s)
-	}
 }
 
 func (a *App) setSessionQuality(s string) {
 	if a.sessQuality != nil {
 		_ = a.sessQuality.SetText(s)
-	}
-	if a.quality != nil {
-		_ = a.quality.SetText(s)
 	}
 }
 
@@ -1119,7 +1144,11 @@ func (a *App) trackTabHover(s *sessionView) {
 		if s.tabHoverGen.Load() != gen || a.closing.Load() {
 			return
 		}
-		if inside(s.tabBtn) || (s.tabClose != nil && s.tabClose.Visible() && inside(s.tabClose)) {
+		// 会话被关闭后 tabBtn/tabClose 会被置空；nil 的 *flatButton 转成 walk.Window
+		// 后接口本身不为 nil，直接调 Handle() 会触发空指针导致整个程序崩溃。
+		btn, closeBtn := s.tabBtn, s.tabClose
+		if (btn != nil && inside(btn)) ||
+			(closeBtn != nil && closeBtn.Visible() && inside(closeBtn)) {
 			time.AfterFunc(220*time.Millisecond, func() { a.ui(check) })
 			return
 		}
@@ -1196,9 +1225,8 @@ func (a *App) showTabMenu(s *sessionView) {
 	if a.sessWin == nil || s == nil {
 		return
 	}
-	reachable := s.user != "" || s.pass != ""
 	cmd := a.popupMenu([]menuEntry{
-		{id: 1, text: i18n.T("session.reconnect"), enabled: reachable && !s.connecting, icon: "refresh"},
+		{id: 1, text: i18n.T("session.reconnect"), enabled: !s.connecting, icon: "refresh"},
 		{id: 2, text: i18n.T("session.tab.close"), enabled: true, icon: "close", danger: true},
 	})
 	switch cmd {
@@ -1506,8 +1534,8 @@ func (a *App) buildMenu() {
 
 	a.actAddDevice = newAction("menu.file.addDevice", a.addDevice)
 	add(&fileEntries, a.actAddDevice, "Ctrl+N", "plus")
-	a.actAddPair = newAction("menu.file.addPair", a.addPairDevice)
-	add(&fileEntries, a.actAddPair, "", "link")
+	a.actConnectBy = newAction("menu.file.connectBy", a.connectByCode)
+	add(&fileEntries, a.actConnectBy, "Ctrl+K", "link")
 	a.actAddGroup = newAction("menu.file.addGroup", a.addGroup)
 	add(&fileEntries, a.actAddGroup, "Ctrl+Shift+N", "folder")
 	separator(&fileEntries)
@@ -1564,6 +1592,7 @@ func (a *App) buildMenu() {
 	}{
 		{actSearch, walk.Shortcut{Modifiers: walk.ModControl, Key: walk.KeyF}},
 		{a.actAddDevice, walk.Shortcut{Modifiers: walk.ModControl, Key: walk.KeyN}},
+		{a.actConnectBy, walk.Shortcut{Modifiers: walk.ModControl, Key: walk.KeyK}},
 		{a.actAddGroup, walk.Shortcut{Modifiers: walk.ModControl | walk.ModShift, Key: walk.KeyN}},
 		{a.actProbe, walk.Shortcut{Key: walk.KeyF5}},
 	}
@@ -1625,6 +1654,15 @@ func (a *App) retranslate() {
 	if a.brand != nil {
 		a.brand.Invalidate()
 	}
+	if a.tray != nil {
+		if a.trayShow != nil {
+			a.trayShow.SetText(i18n.T("tray.show"))
+		}
+		if a.trayExit != nil {
+			a.trayExit.SetText(i18n.T("tray.exit"))
+		}
+		_ = a.tray.SetToolTip(i18n.T("tray.tip", "version", Version))
+	}
 	if a.pill != nil {
 		_ = a.pill.SetToolTipText(i18n.T("app.listening",
 			"port", fmt.Sprint(a.settings.ListenPort),
@@ -1662,9 +1700,6 @@ func (a *App) retranslate() {
 			a.btnFullscreen.SetText(i18n.T("session.fullscreen"))
 		}
 		_ = a.btnFullscreen.SetToolTipText(i18n.T("session.fullscreen.tip"))
-	}
-	if a.btnRecord != nil {
-		_ = a.btnRecord.SetToolTipText(i18n.T("session.record.tip"))
 	}
 	if a.btnAudio != nil {
 		// 图标与提示由 refreshSessionBar 按当前声音状态刷新。
@@ -1726,8 +1761,8 @@ func (a *App) buildButtonBar() {
 		act     *walk.Action
 	}{
 		{"tb.addGroup", "folder", false, a.addGroup, a.actAddGroup},
-		{"tb.addDevice", "plus", true, a.addDevice, a.actAddDevice},
-		{"tb.addPair", "link", false, a.addPairDevice, a.actAddPair},
+		{"tb.connectBy", "link", true, a.connectByCode, a.actConnectBy},
+		{"tb.addDevice", "plus", false, a.addDevice, a.actAddDevice},
 	}
 	for _, op := range ops {
 		btn, err := newFlatButtonIconSized(a.bar, i18n.T(op.key), op.icon, op.primary, 96, 32, op.fn)
@@ -1752,10 +1787,15 @@ func (a *App) adaptTopbar() {
 	}
 	width := walk.IntTo96DPI(int(a.mw.ClientBoundsPixels().Width), a.mw.DPI())
 	// 阈值高于当前布局最小宽度：先隐藏搜索框释放宽度，窗口才能继续缩窄；
-	// 最小宽度处再隐藏在线胶囊，保证剩下的品牌与操作按钮不被裁切。
+	// 最小宽度处再依次隐藏在线胶囊与设备码，保证品牌与操作按钮不被裁切。
 	showPill := width >= 700
 	showSearch := width >= 850
+	showCode := width >= 620
 	changed := false
+	if a.codeChip != nil && a.codeChip.Visible() != showCode {
+		a.codeChip.SetVisible(showCode)
+		changed = true
+	}
 	if a.pill.Visible() != showPill {
 		a.pill.SetVisible(showPill)
 		changed = true
@@ -1804,11 +1844,7 @@ func (a *App) startHealth() {
 				if s != active {
 					continue
 				}
-				if last := s.lastFrame.Load(); last > 0 && time.Since(time.Unix(0, last)) > 3*time.Second {
-					text = i18n.T("status.stalled")
-				} else {
-					text = qualityText(s.detailsSnapshot())
-				}
+				text = qualityText(s.detailsSnapshot())
 			}
 			t := text
 			a.ui(func() {
@@ -1891,11 +1927,8 @@ func (a *App) acceptConn(c proto.FrameConn) {
 		_ = c.Close()
 		return
 	}
-	// 常驻 agent 用固定配对密码，推送/下载的 agent 用本会话临时密码。
-	password := a.settings.PairKey
-	if !hello.Resident {
-		password = sv.sessPassword()
-	}
+	// 会话进程由本机拉起的对方在连回时携带一次性会话密码，逐会话校验。
+	password := sv.sessPassword()
 	cfg := proto.SessionInfo{
 		DataPort: a.dataHub.Port(),
 		Perm:     sv.permSnapshot(),
@@ -1928,15 +1961,8 @@ func (a *App) acceptConn(c proto.FrameConn) {
 	if err := proto.ServerHandshake(c, password, cfg); err != nil {
 		dropMedia()
 		a.auth.fail(ip)
-		detail := err.Error()
-		// 旧 agent 没有 resident 标记与能力位，常驻模式只会用固定密码回连，
-		// 这里给出明确升级提示，避免用户误判为密码错误。
-		if !hello.Resident && !hello.Caps.Supports(proto.CapsResident, hello.Agent, proto.SupportResident) {
-			detail += "（agent 版本 " + hello.Agent + " 过旧，常驻模式需 0.9.2+）"
-			a.notifyAgentTooOld(sv, hello.Agent)
-		}
 		_ = audit.Append(audit.Event{
-			Type: "authFail", IP: ip, Hostname: hello.Hostname, Detail: detail,
+			Type: "authFail", IP: ip, Hostname: hello.Hostname, Detail: err.Error(),
 		})
 		log.Printf("握手失败（%s）: %v", c.RemoteAddr(), err)
 		_ = c.Close()
@@ -1954,15 +1980,6 @@ func (a *App) acceptConn(c proto.FrameConn) {
 			log.Printf("会话结束（%s）: %v", sv.name(), err)
 		}
 	}()
-}
-
-// notifyAgentTooOld 在会话信息栏提示旧版 agent 无法完成常驻模式认证。
-func (a *App) notifyAgentTooOld(sv *sessionView, ver string) {
-	a.ui(func() {
-		if a.activeSession() == sv {
-			a.setStatus(i18n.T("status.agentTooOld", "ver", ver))
-		}
-	})
 }
 
 // hasSession 会话是否仍在标签列表中（握手期间用户可能已关闭标签）。
@@ -2185,6 +2202,9 @@ func (a *App) probeNow() {
 
 func (a *App) shutdown() {
 	a.closing.Store(true)
+	if a.tray != nil {
+		_ = a.tray.Dispose()
+	}
 	if a.treeScroll != nil {
 		a.treeScroll.stopPolling()
 	}
@@ -2215,6 +2235,12 @@ func (a *App) shutdown() {
 	}
 	if a.share != nil {
 		a.share.Close()
+	}
+	if a.direct != nil {
+		a.direct.Close()
+	}
+	if a.responder != nil {
+		_ = a.responder.Close()
 	}
 	devmgr.CloseICMP()
 }
@@ -2462,7 +2488,7 @@ func (a *App) togglePrivacy() {
 	a.refreshSessionBar()
 }
 
-// showSessionMoreMenu 弹出会话工具条的「更多」菜单：工具箱与隐私屏等低频操作收进菜单，
+// showSessionMoreMenu 弹出会话工具条的「更多」菜单：工具箱、隐私屏与录制等低频操作收进菜单，
 // 避免工具条常驻一排长文字按钮。
 func (a *App) showSessionMoreMenu() {
 	s := a.activeSession()
@@ -2479,14 +2505,21 @@ func (a *App) showSessionMoreMenu() {
 	if s != nil && s.privacyOn.Load() {
 		privacyText = i18n.T("session.privacy.on")
 	}
+	recordText, recordIcon := i18n.T("session.record"), "record"
+	if s != nil && s.isRecording() {
+		recordText, recordIcon = i18n.T("session.record.stop"), "stop"
+	}
 	id := popupMenuAt(a.sessWin, []menuEntry{
 		{text: i18n.T("session.toolbox"), icon: "grid", enabled: toolboxEnabled, run: a.openToolbox},
 		{text: privacyText, icon: "lock", enabled: privacyEnabled, run: a.togglePrivacy},
+		{text: recordText, icon: recordIcon, enabled: active, run: a.toggleSessionRecording},
 	}, a.btnSessionMore)
 	if id == 1 && toolboxEnabled {
 		a.openToolbox()
 	} else if id == 2 && privacyEnabled {
 		a.togglePrivacy()
+	} else if id == 3 && active {
+		a.toggleSessionRecording()
 	}
 }
 
@@ -2499,7 +2532,7 @@ func (a *App) refreshSessionBar() {
 	active := s != nil && s.viewer.IsActive()
 	a.btnQualityDown.SetActive(active)
 	a.btnQualityUp.SetActive(active)
-	// 声音/录制用图标表达状态：静音显示叉号，录制中显示停止方块。
+	// 声音用图标表达状态：静音显示叉号。
 	if s != nil && s.audioOn.Load() {
 		a.btnAudio.SetIcon("volume")
 		_ = a.btnAudio.SetToolTipText(i18n.T("session.audio.on"))
@@ -2512,14 +2545,6 @@ func (a *App) refreshSessionBar() {
 	a.btnSessionFiles.SetActive(active && s != nil && s.hasPerm(proto.PermFiles) && s.fileChannelSupported())
 	a.btnSessionMore.SetActive(active)
 	a.btnSessionDisconnect.SetActive(active)
-	if a.btnRecord != nil {
-		a.btnRecord.SetActive(active)
-		if s != nil && s.isRecording() {
-			a.btnRecord.SetIcon("stop")
-		} else {
-			a.btnRecord.SetIcon("record")
-		}
-	}
 	if a.btnFullscreen != nil {
 		a.btnFullscreen.SetActive(s != nil)
 		if a.fullscreen {
@@ -2654,6 +2679,47 @@ func (a *App) connectSelected() {
 	a.connectDevice(*dev)
 }
 
+// connectBySavedCode 设备只保存了设备码时，连接前先用局域网广播解析地址；
+// 解析结果写回设备，下次可直接按地址连接。
+func (a *App) connectBySavedCode(target devmgr.Device) {
+	code, valid := store.NormalizeDeviceCode(target.DeviceCode)
+	if !valid {
+		walk.MsgBox(a.mw, i18n.T("common.warning"), i18n.T("device.err.addr"),
+			walk.MsgBoxIconWarning|walk.MsgBoxOK)
+		return
+	}
+	a.setStatus(i18n.T("connect.looking", "code", store.GroupDeviceCode(code)))
+	go func() {
+		found, err := discovery.Lookup(code, 3*time.Second)
+		a.ui(func() {
+			if err != nil {
+				log.Printf("按设备码查找失败: %v", err)
+				a.setStatus(i18n.T("connect.notFound", "code", store.GroupDeviceCode(code)))
+				a.showDownloadHint(i18n.T("connect.notFoundText", "code", store.GroupDeviceCode(code)))
+				return
+			}
+			// 广播只在本机局域网内可达，写回解析结果后后续连接不再依赖广播。
+			lib := a.devices.Snapshot()
+			for i := range lib.Devices {
+				if lib.Devices[i].ID != target.ID {
+					continue
+				}
+				upd := lib.Devices[i]
+				upd.IP = found.IP
+				upd.CtrlPort = found.Port
+				if err := a.devices.UpdateDevice(upd, "", false); err != nil {
+					log.Printf("保存解析到的地址失败: %v", err)
+				}
+				break
+			}
+			target.IP = found.IP
+			target.CtrlPort = found.Port
+			a.refreshTree()
+			a.connectDevice(target)
+		})
+	}()
+}
+
 // connectDevice 用设备自身的凭据发起连接；设备已有会话时切到对应标签。
 func (a *App) connectDevice(target devmgr.Device) {
 	if s := a.sessionOfDevice(target.ID); s != nil {
@@ -2669,57 +2735,47 @@ func (a *App) connectDevice(target devmgr.Device) {
 	if a.sessWin == nil {
 		return
 	}
-	// 无人值守直连不依赖管理员凭据：只有回退推送时才需要，缺失时由 startConnect 里补问。
+	// 只保存了设备码的设备：先广播解析地址，再按普通设备连接。
+	if strings.TrimSpace(target.IP) == "" {
+		a.connectBySavedCode(target)
+		return
+	}
 	// 刚添加的配对码设备调用方已带明文密码，只有空值时才回落到解码后的密文。
 	if k := devmgr.DecodeConnectKey(target); k != "" {
 		target.ConnectKey = k
 	}
-	// 连接前自检：直连可用则静默通过；需要注入临时受控端时先展示自检结论并确认。
+	// 没有记住配对密码的设备：连接前补填一次；勾选记住则保存，否则只本次有效。
+	if target.ConnectKey == "" {
+		pre := connectDialogResult{Code: target.DeviceCode, IP: target.IP, Port: target.CtrlPort}
+		res, ok := showConnectDialog(a.mw, pre, target.CtrlPort)
+		if !ok {
+			a.setStatus(i18n.T("connect.cancel"))
+			return
+		}
+		a.rememberCode(res.Code, res.RememberCode)
+		target.ConnectKey = res.Key
+		if ip := strings.TrimSpace(res.IP); ip != "" {
+			target.IP = ip
+		}
+		target.CtrlPort = res.Port
+		if res.RememberKey && target.ID != "" {
+			if err := a.persistConnectKey(target.ID, res.Key, true); err != nil {
+				log.Printf("保存配对密码失败: %v", err)
+			}
+		}
+	}
+	// 连接前自检：直连可用则静默通过；需要手动运行受控端时先展示结论与下载建议。
 	if !a.farDeskPreflight(target) {
 		a.setStatus(i18n.T("connect.cancel"))
 		return
 	}
-	var user, pass string
-	if target.ConnectKey != "" {
-		user = target.AdminUser
-		if p, err := a.devices.Credential(target); err == nil {
-			pass = p
-		}
-	} else {
-		// 这里必须给外层 pass 赋值；用 := 会遮蔽它，导致推送始终拿到空密码。
-		if p, cerr := a.devices.Credential(target); cerr == nil {
-			pass = p
-		}
-		user = target.AdminUser
-		// 空密码也是有效凭据：设备里标记过 EmptyPassword 就不再重复弹框要密码。
-		hasCred := user != "" && (pass != "" || target.EmptyPassword)
-		if !hasCred {
-			// 先尝试复用本机凭据管理器中 mstsc 保存的凭据，省去重复输入
-			if u, p, ok := deploy.SavedCredential(target.IP); ok {
-				user, pass = u, p
-				hasCred = true
-				a.setStatus(i18n.T("connect.savedCred", "user", user))
-			}
-		}
-		if !hasCred {
-			u, p, ok := showCredentials(a.mw, target.IP, user)
-			if !ok {
-				a.setStatus(i18n.T("connect.cancel"))
-				return
-			}
-			user, pass = u, p
-			if target.SaveCredential {
-				target.AdminUser = user
-				if err := a.devices.UpdateDevice(target, pass, true); err != nil {
-					walk.MsgBox(a.mw, i18n.T("common.warning"), err.Error(), walk.MsgBoxIconWarning|walk.MsgBoxOK)
-				} else {
-					a.refreshTree()
-				}
-			}
-		}
+	// 连接只用配对密码，不再要求或提示管理员凭据。
+	pass := ""
+	if p, err := a.devices.Credential(target); err == nil {
+		pass = p
 	}
 	sv := a.addSession(target)
-	sv.startConnect(user, pass)
+	sv.startConnect(target.AdminUser, pass)
 }
 
 // deviceByID 按 ID 从设备库快照中取设备。
@@ -2760,28 +2816,8 @@ func (a *App) addDevice() {
 	if g := a.currentGroup(); g != nil {
 		groupID = g.ID
 	}
-	dev := devmgr.Device{GroupID: groupID, SaveCredential: a.settings.SaveCredential, CtrlPort: proto.DefaultControlPort}
-	res := showDeviceDialog(a.mw, a.devices.Snapshot(), dev, true, "")
-	if !res.Confirmed {
-		return
-	}
-	added, err := a.devices.AddDevice(res.Device, res.Password)
-	if err != nil {
-		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
-		return
-	}
-	if res.ConnectKey != "" {
-		if err := a.devices.SetConnectKey(added.ID, res.ConnectKey); err != nil {
-			walk.MsgBox(a.mw, i18n.T("common.warning"), err.Error(), walk.MsgBoxIconWarning|walk.MsgBoxOK)
-		}
-	}
-	a.refreshTree()
-}
-
-// addPairDevice 通过配对码添加设备：目标机只需运行 FarDesk 并开启无人值守，
-// 主控端用设备码 + 配对密码直连，不需要管理员凭据。
-func (a *App) addPairDevice() {
-	res := showPairDialog(a.mw, proto.DefaultControlPort)
+	dev := devmgr.Device{GroupID: groupID, CtrlPort: proto.DefaultControlPort}
+	res := showDeviceDialog(a.mw, a.devices.Snapshot(), dev, true)
 	if !res.Confirmed {
 		return
 	}
@@ -2790,15 +2826,145 @@ func (a *App) addPairDevice() {
 		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
 		return
 	}
-	if err := a.devices.SetConnectKey(added.ID, res.PairKey); err != nil {
-		walk.MsgBox(a.mw, i18n.T("common.warning"), err.Error(), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+	if res.RememberKey && res.ConnectKey != "" {
+		if err := a.persistConnectKey(added.ID, res.ConnectKey, true); err != nil {
+			walk.MsgBox(a.mw, i18n.T("common.warning"), err.Error(), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+		}
 	}
 	a.refreshTree()
-	added.ConnectKey = res.PairKey
-	if walk.MsgBox(a.mw, i18n.T("pair.title"), i18n.T("pair.added", "name", added.Name),
-		walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) == walk.DlgCmdYes {
-		a.connectDevice(added)
+}
+
+// connectByCode 输入对方设备码与配对密码发起连接：先解析地址，再按设备记录连接。
+// 设备码是连接的唯一入口，不需要事先添加设备；连接后自动记住，便于下次双击重连。
+func (a *App) connectByCode() {
+	// 带上次记住的设备码，并按设备码补上已保存的地址与配对密码，
+	// 常见情况下打开窗口直接点「连接」即可。
+	pre := connectDialogResult{RememberCode: true, RememberKey: true, Port: proto.DefaultControlPort}
+	if code, valid := store.NormalizeDeviceCode(a.settings.LastConnectCode); valid {
+		pre.Code = code
+		if dev := a.deviceByCode(code); dev != nil {
+			pre.IP = dev.IP
+			pre.Port = dev.CtrlPort
+			pre.Key = devmgr.DecodeConnectKey(*dev)
+		}
 	}
+	res, ok := showConnectDialog(a.mw, pre, proto.DefaultControlPort)
+	if !ok {
+		return
+	}
+	a.rememberCode(res.Code, res.RememberCode)
+	go a.resolveAndConnect(res)
+}
+
+// rememberCode 按「记住设备码」保存或清除连接窗口默认填入的设备码。
+func (a *App) rememberCode(code string, remember bool) {
+	want := ""
+	if remember {
+		want = code
+	}
+	if a.settings.LastConnectCode == want {
+		return
+	}
+	a.settings.LastConnectCode = want
+	if err := store.SaveSettings(a.settings); err != nil {
+		log.Printf("保存设备码记忆失败: %v", err)
+	}
+}
+
+// resolveAndConnect 按对话框输入解析目标地址并建立会话（后台执行，避免卡住界面）。
+// 地址来源明确：用户填了地址就直接用，否则在同一局域网广播查找设备码。
+func (a *App) resolveAndConnect(res connectDialogResult) {
+	ip, hostname := res.IP, ""
+	port := res.Port
+	if ip == "" {
+		a.ui(func() { a.setStatus(i18n.T("connect.looking", "code", store.GroupDeviceCode(res.Code))) })
+		found, err := discovery.Lookup(res.Code, 3*time.Second)
+		if err != nil {
+			log.Printf("按设备码查找失败: %v", err)
+			a.ui(func() {
+				a.setStatus(i18n.T("connect.notFound", "code", store.GroupDeviceCode(res.Code)))
+				a.showDownloadHint(i18n.T("connect.notFoundText", "code", store.GroupDeviceCode(res.Code)))
+			})
+			return
+		}
+		ip, port, hostname = found.IP, found.Port, found.Hostname
+	}
+	dev, err := a.saveCodeDevice(res, ip, port, hostname)
+	if err != nil {
+		a.ui(func() {
+			walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
+		})
+		return
+	}
+	a.ui(func() { a.refreshTree(); a.connectDevice(dev) })
+}
+
+// persistConnectKey 按「记住配对密码」保存或清除某台设备的配对密码。
+func (a *App) persistConnectKey(id, key string, remember bool) error {
+	if remember && key != "" {
+		return a.devices.SetConnectKey(id, key)
+	}
+	return a.devices.ClearConnectKey(id)
+}
+
+// saveCodeDevice 把本次输入保存为设备记录：同设备码复用原记录，避免重复条目。
+func (a *App) saveCodeDevice(res connectDialogResult, ip string, port int, hostname string) (devmgr.Device, error) {
+	existing := a.deviceByCode(res.Code)
+	if existing != nil {
+		updated := *existing
+		updated.IP = ip
+		updated.CtrlPort = port
+		updated.SaveCredential = res.RememberKey
+		if err := a.devices.UpdateDevice(updated, "", false); err != nil {
+			return devmgr.Device{}, err
+		}
+		if err := a.persistConnectKey(existing.ID, res.Key, res.RememberKey); err != nil {
+			return devmgr.Device{}, err
+		}
+		updated.ConnectKey = res.Key
+		return updated, nil
+	}
+	name := hostname
+	if name == "" {
+		name = store.GroupDeviceCode(res.Code)
+	}
+	dev := devmgr.Device{
+		Name:           name,
+		IP:             ip,
+		DeviceCode:     res.Code,
+		CtrlPort:       port,
+		SaveCredential: res.RememberKey,
+	}
+	added, err := a.devices.AddDevice(dev, "")
+	if err != nil {
+		return devmgr.Device{}, err
+	}
+	if err := a.persistConnectKey(added.ID, res.Key, res.RememberKey); err != nil {
+		return devmgr.Device{}, err
+	}
+	added.ConnectKey = res.Key
+	return added, nil
+}
+
+// deviceByCode 按设备码查找已保存的设备（忽略分组与显示格式）。
+func (a *App) deviceByCode(code string) *devmgr.Device {
+	lib := a.devices.Snapshot()
+	for i := range lib.Devices {
+		if lib.Devices[i].DeviceCode == code {
+			d := lib.Devices[i]
+			return &d
+		}
+	}
+	return nil
+}
+
+// showDownloadHint 提示对方先运行 FarDesk，并给出本机下载页地址。
+func (a *App) showDownloadHint(text string) {
+	url := ""
+	if a.share != nil && a.share.Started() {
+		url = a.share.PageURL(deploy.DefaultRouteIP())
+	}
+	showDownloadDialog(a.mw, url, text)
 }
 
 func (a *App) editDevice() {
@@ -2808,17 +2974,16 @@ func (a *App) editDevice() {
 	}
 	editing := *dev
 	editing.ConnectKey = devmgr.DecodeConnectKey(editing)
-	savedPassword, _ := a.devices.Credential(editing)
-	res := showDeviceDialog(a.mw, a.devices.Snapshot(), editing, false, savedPassword)
+	res := showDeviceDialog(a.mw, a.devices.Snapshot(), editing, false)
 	if !res.Confirmed {
 		return
 	}
-	if err := a.devices.UpdateDevice(res.Device, res.Password, res.PasswordChanged); err != nil {
+	if err := a.devices.UpdateDevice(res.Device, "", false); err != nil {
 		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
 		return
 	}
-	if res.ConnectChanged {
-		if err := a.devices.SetConnectKey(res.Device.ID, res.ConnectKey); err != nil {
+	if res.ConnectChanged || !res.RememberKey {
+		if err := a.persistConnectKey(res.Device.ID, res.ConnectKey, res.RememberKey); err != nil {
 			walk.MsgBox(a.mw, i18n.T("common.warning"), err.Error(), walk.MsgBoxIconWarning|walk.MsgBoxOK)
 		}
 	}
@@ -2967,11 +3132,11 @@ func (a *App) openSettings() {
 	// 下载端口变更后立即重启下载服务，并重新检查防火墙放行。
 	if shareChanged && a.share != nil {
 		a.share.Close()
-		if port, err := a.share.Start(out.SharePort); err != nil {
+		if _, err := a.share.Start(out.SharePort); err != nil {
 			walk.MsgBox(a.mw, i18n.T("common.error"), i18n.T("share.startFail", "err", err.Error()),
 				walk.MsgBoxIconError|walk.MsgBoxOK)
 		} else {
-			go a.ensureShareFirewall(port)
+			go a.ensureFirewall()
 		}
 	}
 	i18n.SetLang(out.Language)
@@ -3016,98 +3181,247 @@ func (a *App) startShare() {
 		return
 	}
 	log.Printf("下载服务已启动：端口 %d", port)
-	go a.ensureShareFirewall(port)
+	go a.ensureFirewall()
 }
 
-// ensureShareFirewall 首次为下载端口放行入站访问（含公用网络）。
-// 规则缺失时弹一次 UAC，成功后不再提示；用户拒绝则本次运行不再重复打扰。
-func (a *App) ensureShareFirewall(port int) {
-	if port <= 0 || deploy.FirewallAllowed(port) {
-		return
-	}
-	if a.settings.FirewallPort == port {
-		return
-	}
-	a.settings.FirewallPort = port
-	if err := store.SaveSettings(a.settings); err != nil {
-		log.Printf("保存防火墙提示状态失败: %v", err)
-	}
-	// 提权进程只做一件事：netsh 添加放行规则，随后立即退出。
-	if err := agent.RunElevated([]string{fmt.Sprintf("-firewall=%d", port)}, 2*time.Minute); err != nil {
-		log.Printf("下载端口 %d 防火墙放行失败: %v", port, err)
-		a.ui(func() { a.setStatus(i18n.T("share.firewallFail", "port", fmt.Sprint(port))) })
-		return
-	}
-	a.ui(func() { a.setStatus(i18n.T("share.firewallOk", "port", fmt.Sprint(port))) })
-}
-
-// downloadAgent 显示受控端下载地址与目标机可直接执行的命令。
+// downloadAgent 显示本程序的下载地址：目标机还没装 FarDesk 时，用它拿到同一份程序。
 func (a *App) downloadAgent() {
 	if a.share == nil || !a.share.Started() {
 		walk.MsgBox(a.mw, i18n.T("share.title"), i18n.T("share.notRunning"),
 			walk.MsgBoxIconWarning|walk.MsgBoxOK)
 		return
 	}
-	showDownloadDialog(a.mw, a.share.URLs(), a.share.Port())
+	// 这里没有具体对象，按默认路由出口给一个地址；会话场景由对方地址决定。
+	showDownloadDialog(a.mw, a.share.PageURL(deploy.DefaultRouteIP()), "")
 }
 
-// openLocal 本机无人值守设置：配对密码、控制端口与开机自启开关。
-// 开启/关闭会写系统计划任务与 ProgramData，需要提权，因此交给提权子进程完成。
+// startDirect 监听设备端口：对方输入本机设备码与配对密码即可连进来。
+// 端口被占用时只提示，不影响本机主动连接别人。
+func (a *App) startDirect() error {
+	srv, err := agent.StartDirect(a.devicePort, a.settings.PairKey, a.deviceCode, func(text string) {
+		a.ui(func() { a.setStatus(text) })
+	})
+	if err != nil {
+		return err
+	}
+	a.direct = srv
+	a.setStatus(i18n.T("status.deviceListening", "port", fmt.Sprint(srv.Port())))
+	return nil
+}
+
+// restartDirect 按最新设备端口与配对密码重建监听。
+func (a *App) restartDirect() {
+	if a.direct != nil {
+		a.direct.Close()
+		a.direct = nil
+	}
+	if err := a.startDirect(); err != nil {
+		log.Printf("设备端口监听失败: %v", err)
+		walk.MsgBox(a.mw, i18n.T("common.error"), i18n.T("local.listenFail", "err", err.Error()),
+			walk.MsgBoxIconError|walk.MsgBoxOK)
+	}
+}
+
+// startDiscovery 应答局域网内对本机设备码的广播查询，让对方的连接对话框
+// 只填设备码就能找到本机地址。端口被占用（同机另一实例）时只记日志。
+func (a *App) startDiscovery() {
+	r, err := discovery.Start(discovery.DefaultPort, func() discovery.Device {
+		a.deviceMu.Lock()
+		code, port := a.deviceCode, a.devicePort
+		a.deviceMu.Unlock()
+		hostname, _ := os.Hostname()
+		return discovery.Device{Code: code, Hostname: hostname, Port: port}
+	})
+	if err != nil {
+		log.Printf("局域网发现服务启动失败（UDP %d）: %v", discovery.DefaultPort, err)
+		return
+	}
+	a.responder = r
+}
+
+// startTray 创建托盘图标：双击图标恢复主窗口，右键菜单提供显示与退出。
+func (a *App) startTray() error {
+	ni, err := walk.NewNotifyIcon(a.mw)
+	if err != nil {
+		return err
+	}
+	a.tray = ni
+	if a.icon != nil {
+		_ = ni.SetIcon(a.icon)
+	}
+	_ = ni.SetToolTip(i18n.T("tray.tip", "version", Version))
+	ni.MessageClicked().Attach(a.showMainWindow)
+
+	show := walk.NewAction()
+	show.SetText(i18n.T("tray.show"))
+	show.Triggered().Attach(a.showMainWindow)
+	exit := walk.NewAction()
+	exit.SetText(i18n.T("tray.exit"))
+	exit.Triggered().Attach(func() {
+		a.quitting.Store(true)
+		a.mw.Close()
+	})
+	ni.ContextMenu().Actions().Add(show)
+	ni.ContextMenu().Actions().Add(exit)
+	a.trayShow, a.trayExit = show, exit
+	return ni.SetVisible(true)
+}
+
+// askCloseAction 关闭主窗口时询问处置方式：最小化到托盘后台运行，或退出程序。
+// 两种结果差别很大（前者会话不断，后者全部断开），必须先让用户明确选择。
+func (a *App) askCloseAction() {
+	dlg, _ := newDialogScaffold(a.mw, i18n.T("close.title"), 420, 220)
+	if dlg == nil {
+		return
+	}
+	card := sectionCard(dlg, "")
+	dimParagraph(card, i18n.T("close.text"), 340)
+	row, err := walk.NewComposite(dlg)
+	if err != nil {
+		dlg.Dispose()
+		return
+	}
+	hb := walk.NewHBoxLayout()
+	hb.SetMargins(walk.Margins{})
+	hb.SetSpacing(10)
+	row.SetLayout(hb)
+	_ = row.SetMinMaxSize(walk.Size{}, walk.Size{Height: 36})
+	_, _ = walk.NewHSpacer(row)
+	toTray, quit := false, false
+	toTrayFn := func() {
+		toTray = true
+		dlg.Accept()
+	}
+	quitFn := func() {
+		quit = true
+		dlg.Accept()
+	}
+	_, _ = newFlatButtonSized(row, i18n.T("close.tray"), false, 118, 36, toTrayFn)
+	_, _ = newFlatButtonSized(row, i18n.T("close.exit"), true, 118, 36, quitFn)
+	// 回车等同「最小化到托盘」；Esc 与直接关掉对话框都表示取消本次关闭。
+	bindDialogKeys(dlg, toTrayFn, func() { dlg.Cancel() })
+	themeAll(dlg, activePalette)
+	dlg.Run()
+	switch {
+	case quit:
+		a.quitting.Store(true)
+		_ = a.mw.Close()
+	case toTray:
+		a.mw.Hide()
+	}
+}
+
+// showMainWindow 把主窗口从最小化或其它窗口之后恢复到前台。
+func (a *App) showMainWindow() {
+	mw := a.mw
+	if mw == nil || a.closing.Load() {
+		return
+	}
+	if win.IsIconic(mw.Handle()) {
+		win.ShowWindow(mw.Handle(), win.SW_RESTORE)
+	} else if !mw.Visible() {
+		mw.Show()
+	}
+	win.SetForegroundWindow(mw.Handle())
+}
+
+// setDeviceIdentity 同步本机设备码与设备端口，广播应答与顶栏显示共用这份值。
+func (a *App) setDeviceIdentity(code string, port int) {
+	a.deviceMu.Lock()
+	a.deviceCode, a.devicePort = code, port
+	a.deviceMu.Unlock()
+	a.settings.DeviceCode = code
+	a.settings.DevicePort = port
+	a.refreshCodeChip()
+}
+
+// refreshCodeChip 刷新顶栏设备码按钮文字，点击即可复制。
+func (a *App) refreshCodeChip() {
+	if a.codeChip == nil {
+		return
+	}
+	a.deviceMu.Lock()
+	code := a.deviceCode
+	a.deviceMu.Unlock()
+	a.codeChip.SetText(i18n.T("top.deviceCode", "code", store.GroupDeviceCode(code)))
+}
+
+// copyDeviceCode 把本机设备码复制到剪贴板，便于发给对方。
+func (a *App) copyDeviceCode() {
+	a.deviceMu.Lock()
+	code := a.deviceCode
+	a.deviceMu.Unlock()
+	if err := clipboard.WriteText(code); err != nil {
+		a.setStatus(i18n.T("top.copyFail"))
+		return
+	}
+	a.setStatus(i18n.T("top.codeCopied", "code", store.GroupDeviceCode(code)))
+}
+
+// openLocal 本机信息：设备码、配对密码、设备端口与登录自启。
+// 这些都是「本机被连接」所需的信息，与主动连接别人无关。
 func (a *App) openLocal() {
-	st := agent.UnattendedStatusOf()
-	enabled, key, port, ok := showLocalDialog(a.mw, st)
+	in := localDialogInput{
+		Code:      a.deviceCode,
+		PairKey:   a.settings.PairKey,
+		Port:      a.devicePort,
+		AutoStart: a.settings.AutoStart,
+	}
+	out, ok := showLocalDialog(a.mw, in)
 	if !ok {
 		return
 	}
-	if !enabled {
-		if !st.Enabled {
-			return
-		}
-		a.setStatus(i18n.T("local.installing"))
-		go func() {
-			err := agent.RunElevated([]string{"-unattended=uninstall"}, 2*time.Minute)
-			a.ui(func() {
-				if err != nil {
-					walk.MsgBox(a.mw, i18n.T("common.error"),
-						i18n.T("local.failed", "err", err.Error()), walk.MsgBoxIconError|walk.MsgBoxOK)
-					return
-				}
-				a.setStatus(i18n.T("local.uninstallOk"))
-				walk.MsgBox(a.mw, i18n.T("common.info"), i18n.T("local.uninstallOk"),
-					walk.MsgBoxIconInformation|walk.MsgBoxOK)
-			})
-		}()
+	portChanged := out.Port != a.settings.DevicePort
+	keyChanged := out.PairKey != a.settings.PairKey
+	a.setDeviceIdentity(a.deviceCode, out.Port)
+	a.settings.PairKey = out.PairKey
+	a.settings.AutoStart = out.AutoStart
+	if err := store.SaveSettings(a.settings); err != nil {
+		walk.MsgBox(a.mw, i18n.T("common.error"), err.Error(), walk.MsgBoxIconError|walk.MsgBoxOK)
+	}
+	if keyChanged || portChanged {
+		a.restartDirect()
+	}
+	if err := startup.Set(out.AutoStart); err != nil {
+		walk.MsgBox(a.mw, i18n.T("common.error"), i18n.T("local.autostartFail", "err", err.Error()),
+			walk.MsgBoxIconError|walk.MsgBoxOK)
+	}
+	a.setStatus(i18n.T("local.saved"))
+}
+
+// ensureFirewall 首次为本机监听端口放行入站访问。
+// 同一条提权里同时放行 TCP 与 UDP：TCP 覆盖会话回连、文件旁路、设备端口与下载页，
+// UDP 覆盖 QUIC 回连、可靠 UDP 与局域网设备码发现，缺一都会表现为「对方连不上」。
+// 用户拒绝后本次运行不再重复打扰。
+func (a *App) ensureFirewall() {
+	if deploy.FirewallAllowed() || a.firewallAsked {
 		return
 	}
-	args := []string{"-unattended=install", "-pairkey=" + key, "-port=" + fmt.Sprint(port)}
-	a.setStatus(i18n.T("local.installing"))
-	go func() {
-		err := agent.RunElevated(args, 2*time.Minute)
-		running := false
-		if err == nil {
-			// 任务刚启动时监听进程可能还没就绪，短暂轮询后再给出结论。
-			for i := 0; i < 12; i++ {
-				if agent.UnattendedStatusOf().Running {
-					running = true
-					break
-				}
-				time.Sleep(300 * time.Millisecond)
-			}
-		}
-		a.ui(func() {
-			if err != nil {
-				walk.MsgBox(a.mw, i18n.T("common.error"),
-					i18n.T("local.failed", "err", err.Error()), walk.MsgBoxIconError|walk.MsgBoxOK)
-				return
-			}
-			msg := i18n.T("local.installOk", "key", key, "port", fmt.Sprint(port))
-			if !running {
-				msg = i18n.T("local.installPending", "key", key, "port", fmt.Sprint(port))
-			}
-			a.setStatus(msg)
-			walk.MsgBox(a.mw, i18n.T("common.info"), msg, walk.MsgBoxIconInformation|walk.MsgBoxOK)
-		})
-	}()
+	a.firewallAsked = true
+	tcpPorts := []string{
+		fmt.Sprint(a.settings.ListenPort),
+		fmt.Sprint(a.settings.DataPort),
+		fmt.Sprint(a.devicePort),
+		fmt.Sprint(a.settings.SharePort),
+	}
+	udpPorts := []string{
+		fmt.Sprint(a.settings.ListenPort),
+		fmt.Sprint(a.settings.ListenPort + transport.UDPPortOffset),
+		fmt.Sprint(discovery.DefaultPort),
+	}
+	// 提权进程只做一件事：netsh 添加放行规则，随后立即退出。
+	args := []string{
+		"-firewall=tcp=" + strings.Join(tcpPorts, ","),
+		"-firewall=udp=" + strings.Join(udpPorts, ","),
+	}
+	if err := agent.RunElevated(args, 2*time.Minute); err != nil {
+		log.Printf("监听端口防火墙放行失败: %v", err)
+		a.ui(func() { a.setStatus(i18n.T("share.firewallFail", "port", strings.Join(tcpPorts, "、"))) })
+		return
+	}
+	a.ui(func() {
+		a.setStatus(i18n.T("share.firewallOk", "port", strings.Join(append(tcpPorts, udpPorts...), "、")))
+	})
 }
 
 func (a *App) openFiles() {
@@ -3125,11 +3439,16 @@ func (a *App) openFiles() {
 		name = s.name()
 	}
 	// 文件面板挂在会话窗口上，避免被远程画面窗口遮挡。
-	var owner walk.Form = a.mw
+	showFiles(a.sessionOwner(), s, name, a.settings.FPS)
+}
+
+// sessionOwner 返回会话期间对话框的宿主窗口：优先会话窗口，
+// 否则挂在主窗口上的对话框会被置于最前的会话窗口挡住，看起来像「点了没反应」。
+func (a *App) sessionOwner() walk.Form {
 	if a.sessWin != nil && a.sessWin.Visible() {
-		owner = a.sessWin
+		return a.sessWin
 	}
-	showFiles(owner, s, name, a.settings.FPS)
+	return a.mw
 }
 
 func (a *App) openDetails() {
@@ -3138,10 +3457,10 @@ func (a *App) openDetails() {
 		return
 	}
 	if s.detailsSnapshot().Started.IsZero() {
-		walk.MsgBox(a.mw, i18n.T("common.info"), i18n.T("connect.noSelection"), walk.MsgBoxIconInformation|walk.MsgBoxOK)
+		walk.MsgBox(a.sessionOwner(), i18n.T("common.info"), i18n.T("connect.noSelection"), walk.MsgBoxIconInformation|walk.MsgBoxOK)
 		return
 	}
-	showDetails(a.mw, func() session.Details {
+	showDetails(a.sessionOwner(), func() session.Details {
 		return s.detailsSnapshot()
 	})
 }
@@ -3151,7 +3470,8 @@ func (a *App) openHistory() {
 }
 
 func (a *App) about() {
-	walk.MsgBox(a.mw, i18n.T("about.title"), i18n.T("about.text", "version", Version), walk.MsgBoxIconInformation|walk.MsgBoxOK)
+	walk.MsgBox(a.mw, i18n.T("about.title")+" FarDesk "+Version,
+		i18n.T("about.text", "version", Version), walk.MsgBoxIconInformation|walk.MsgBoxOK)
 }
 
 func randomPassword() string {

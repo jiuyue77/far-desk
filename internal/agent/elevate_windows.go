@@ -3,20 +3,25 @@
 package agent
 
 import (
+	"errors"
+	"fmt"
 	"log"
 	"os"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-// 单 exe 合并后，主控端入口不再强制管理员权限；只有受控端模式在需要时
-// 才通过 UAC 提权重启自己，避免用户仅仅打开主控端界面就被要求提权。
+// 单 exe 不区分角色：只有运行会话的被连接进程才借助管理员权限注入输入，
+// 打开主界面本身不提权，避免用户仅仅启动 FarDesk 就被要求 UAC。
 const (
 	seeMaskNoCloseProcess = 0x00000040
 	swShowNormal          = 1
+	// waitTimeout WaitForSingleObject 的超时返回值
+	waitTimeout = 0x00000102
 )
 
 type shellExecuteInfo struct {
@@ -103,4 +108,51 @@ func quoteArgs(args []string) string {
 		quoted[i] = syscall.EscapeArg(a)
 	}
 	return strings.Join(quoted, " ")
+}
+
+// RunElevated 以管理员身份运行本程序的指定参数并等待退出码。
+// 用于界面里放行防火墙端口（写防火墙规则需要提权）。
+func RunElevated(args []string, timeout time.Duration) error {
+	if len(args) == 0 {
+		return errors.New("缺少参数")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	verb, _ := windows.UTF16PtrFromString("runas")
+	file, _ := windows.UTF16PtrFromString(exe)
+	params, _ := windows.UTF16PtrFromString(quoteArgs(args))
+	sei := shellExecuteInfo{
+		CbSize:       uint32(unsafe.Sizeof(shellExecuteInfo{})),
+		FMask:        seeMaskNoCloseProcess,
+		LpVerb:       verb,
+		LpFile:       file,
+		LpParameters: params,
+		NShow:        swShowNormal,
+	}
+	r, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
+	if r == 0 {
+		return fmt.Errorf("请求管理员权限失败: %v", callErr.Error())
+	}
+	if sei.HProcess == 0 {
+		return errors.New("未取得管理员进程句柄")
+	}
+	defer windows.CloseHandle(sei.HProcess)
+	ms := uint32(timeout / time.Millisecond)
+	event, werr := windows.WaitForSingleObject(sei.HProcess, ms)
+	if werr != nil {
+		return werr
+	}
+	if event == waitTimeout {
+		return errors.New("等待管理员操作超时")
+	}
+	var code uint32
+	if err := windows.GetExitCodeProcess(sei.HProcess, &code); err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("管理员操作未完成（退出码 %d），详见 viewer.log", code)
+	}
+	return nil
 }

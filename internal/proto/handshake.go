@@ -40,11 +40,6 @@ func SupportMultiDisplay(agentVersion string) bool {
 	return versionAtLeast(agentVersion, 0, 9, 1)
 }
 
-// SupportResident 判断 agent 版本是否支持常驻模式标记（HELLO.resident）与固定配对密码。
-func SupportResident(agentVersion string) bool {
-	return versionAtLeast(agentVersion, 0, 9, 2)
-}
-
 // SupportPrivacy 判断 agent 版本是否支持目标机隐私屏。
 func SupportPrivacy(agentVersion string) bool {
 	return versionAtLeast(agentVersion, 0, 9, 10)
@@ -85,21 +80,17 @@ func versionAtLeast(agentVersion string, major, minor, patch int) bool {
 
 const nonceSize = 32
 
-// Hello 握手首包：agent 上报自身信息
+// Hello 握手首包：连接方或被连接方上报自身信息
 type Hello struct {
 	Proto     int    `json:"proto"`
 	OS        string `json:"os"`
 	Hostname  string `json:"hostname"`
 	Agent     string `json:"agent"`
 	Transport string `json:"transport"`
-	// Resident 由登录自启动/手工安装的常驻 agent 置位，主控端据此用固定配对密码校验
-	Resident bool `json:"resident,omitempty"`
-	// DeviceCode 受控端设备码，主控端记录后用于核对目标机；连接仍按 IP 进行
-	DeviceCode string `json:"deviceCode,omitempty"`
-	// Role 标识本次连接的角色：agent（受控端回连）或 viewer（主控端直连）。
+	// Role 标识本次连接的角色：agent（被连接端回连会话）或 viewer（主动连接方）。
 	// 旧版本不携带，按 agent 处理。
 	Role string `json:"role,omitempty"`
-	// Caps 受控端能力位图；旧版本不携带（0），主控端回退版本门控。
+	// Caps 被连接端能力位图；旧版本不携带（0），连接方回退版本门控。
 	Caps Caps `json:"caps,omitempty"`
 }
 
@@ -112,7 +103,7 @@ type SessionInfo struct {
 	PermSet bool   `json:"permSet,omitempty"`
 	// RateKBps 传输限速（KB/s），0 表示不限速
 	RateKBps int `json:"rateKBps,omitempty"`
-	// 以下字段仅在无人值守直连时由受控端回填，主控端可用于核对目标机。
+	// 以下字段仅在主动连接方直连设备端口时由被连接端回填，用于核对连到的机器。
 	Hostname    string `json:"hostname,omitempty"`
 	OS          string `json:"os,omitempty"`
 	Agent       string `json:"agent,omitempty"`
@@ -127,8 +118,8 @@ type SessionInfo struct {
 	AudioToken string `json:"audioToken,omitempty"`
 }
 
-// DirectOffer 主控端直连无人值守受控端时提交的会话参数。
-// 受控端校验固定配对密码通过后，据此在控制台会话内拉起一个反向回连的 agent。
+// DirectOffer 主动连接方直连对方设备端口时提交的会话参数。
+// 被连接端校验配对密码通过后，据此拉起一个反向回连的会话进程。
 type DirectOffer struct {
 	ViewerAddr string `json:"viewerAddr"`
 	Password   string `json:"password"`
@@ -137,7 +128,7 @@ type DirectOffer struct {
 	Quality    int    `json:"quality,omitempty"`
 }
 
-// DirectResult 无人值守受控端对直连请求的处理结果。
+// DirectResult 被连接端对直连请求的处理结果。
 type DirectResult struct {
 	OK      bool   `json:"ok"`
 	Message string `json:"message,omitempty"`
@@ -200,7 +191,7 @@ func ServerHandshake(c FrameConn, password string, cfg SessionInfo) error {
 	return nil
 }
 
-// ClientHandshake 受控端握手：发送 HELLO，应答挑战，等待 OK，返回会话参数
+// ClientHandshake 主动连接方握手：发送 HELLO，应答挑战，等待 OK，返回对方会话参数
 func ClientHandshake(c FrameConn, hello Hello, password string) (*SessionInfo, error) {
 	hello.Proto = ProtocolVersion
 	payload, err := json.Marshal(hello)
@@ -217,7 +208,7 @@ func ClientHandshake(c FrameConn, hello Hello, password string) (*SessionInfo, e
 	}
 	switch {
 	case f.Chan == ChanCtrl && f.Type == CtrlErr:
-		return nil, fmt.Errorf("主控端拒绝: %s", string(f.Payload))
+		return nil, fmt.Errorf("对方拒绝: %s", string(f.Payload))
 	case f.Chan == ChanCtrl && f.Type == CtrlAuthChallenge:
 	default:
 		return nil, fmt.Errorf("挑战应答非法: chan=%d type=%d", f.Chan, f.Type)
@@ -243,7 +234,7 @@ func ClientHandshake(c FrameConn, hello Hello, password string) (*SessionInfo, e
 		return &info, nil
 	}
 	if f.Chan == ChanCtrl && f.Type == CtrlErr {
-		return nil, fmt.Errorf("主控端拒绝: %s", string(f.Payload))
+		return nil, fmt.Errorf("对方拒绝: %s", string(f.Payload))
 	}
 	return nil, fmt.Errorf("认证结果非法: chan=%d type=%d", f.Chan, f.Type)
 }

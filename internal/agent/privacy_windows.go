@@ -29,7 +29,32 @@ const (
 	wdaExcludeFromCapture = 0x00000011
 	// LWA_ALPHA：分层窗口按 alpha 合成；配合 WS_EX_TRANSPARENT 实现点击穿透。
 	lwaAlpha = 0x00000002
+	// 低级键鼠钩子：只放行主控端 SendInput 注入的事件，挡掉本机物理输入，
+	// 否则现场人员仍能右键/Alt+Tab 弹出菜单盖在遮罩上，隐私形同虚设。
+	whKeyboardLL  = 13
+	whMouseLL     = 14
+	llkhfInjected = 0x00000010
+	llmhfInjected = 0x00000001
+	// privacyTimerID 定时把遮罩重新提到最顶层，压住后弹出的置顶窗口。
+	privacyTimerID = 1
 )
+
+// kbdHookStruct / mouseHookStruct 对应 KBDLLHOOKSTRUCT / MSLLHOOKSTRUCT。
+type kbdHookStruct struct {
+	vkCode    uint32
+	scanCode  uint32
+	flags     uint32
+	time      uint32
+	extraInfo uintptr
+}
+
+type mouseHookStruct struct {
+	pt        struct{ x, y int32 }
+	mouseData uint32
+	flags     uint32
+	time      uint32
+	extraInfo uintptr
+}
 
 var (
 	privacyUser32 = windows.NewLazySystemDLL("user32.dll")
@@ -44,14 +69,22 @@ var (
 	procCreateSolidBrush = privacyGdi32.NewProc("CreateSolidBrush")
 	// procPostThreadMessageW 向隐私屏 UI 线程投递 WM_QUIT，结束其消息循环。
 	procPostThreadMessageW = privacyUser32.NewProc("PostThreadMessageW")
+	// 低级键鼠钩子与重排顶层窗口。
+	procSetWindowsHookExW   = privacyUser32.NewProc("SetWindowsHookExW")
+	procCallNextHookEx      = privacyUser32.NewProc("CallNextHookEx")
+	procUnhookWindowsHookEx = privacyUser32.NewProc("UnhookWindowsHookEx")
 
-	privacyWndProc = syscall.NewCallback(privacyWindowProc)
+	privacyWndProc   = syscall.NewCallback(privacyWindowProc)
+	privacyKbdHook   = syscall.NewCallback(privacyKeyboardHookProc)
+	privacyMouseHook = syscall.NewCallback(privacyMouseHookProc)
 
 	privacyMu     sync.Mutex
 	privacyOn     bool
 	privacyTID    uint32
 	privacyHWNDs  []win.HWND
 	privacyExited chan struct{}
+	// 钩子句柄只在 UI 线程安装与卸载。
+	privacyKbdHookHandle, privacyMouseHookHandle uintptr
 )
 
 // SetPrivacyScreen 开启/关闭目标机隐私屏，返回是否成功与可读原因。
@@ -190,17 +223,86 @@ func createPrivacyWindows() ([]win.HWND, error) {
 		}
 		win.ShowWindow(hwnd, win.SW_SHOW)
 		win.UpdateWindow(hwnd)
+		// 立刻提到顶层最高位置：开启隐私屏时已存在的右键菜单等置顶窗口
+		// 会压在遮罩上面，先抬一次，再由下面的定时器持续保持。
+		win.SetWindowPos(hwnd, win.HWND_TOPMOST, int32(m.Left), int32(m.Top),
+			int32(m.Width), int32(m.Height), win.SWP_NOACTIVATE|win.SWP_SHOWWINDOW)
+		// 每 0.5 秒把遮罩重新提到最顶层：现场弹出的置顶窗口（菜单、提示框）
+		// 会盖在遮罩上，只靠创建时的 TOPMOST 挡不住后来者。
+		win.SetTimer(hwnd, privacyTimerID, 500, 0)
 	}
 	if len(handles) == 0 {
 		return nil, fmt.Errorf("未找到可覆盖的显示器")
 	}
+	installPrivacyInputHooks()
 	return handles, nil
+}
+
+// installPrivacyInputHooks 安装低级键鼠钩子，挡掉本机物理输入。
+// 必须在带消息循环的隐私屏 UI 线程上调用；钩子回调只做标志位判断，不能耗时。
+func installPrivacyInputHooks() {
+	if procSetWindowsHookExW.Find() != nil {
+		return
+	}
+	instance := uintptr(win.GetModuleHandle(nil))
+	if h, _, _ := procSetWindowsHookExW.Call(whKeyboardLL, privacyKbdHook, instance, 0); h != 0 {
+		privacyKbdHookHandle = h
+	}
+	if h, _, _ := procSetWindowsHookExW.Call(whMouseLL, privacyMouseHook, instance, 0); h != 0 {
+		privacyMouseHookHandle = h
+	}
+}
+
+// uninstallPrivacyInputHooks 卸载键鼠钩子，恢复本机输入。
+func uninstallPrivacyInputHooks() {
+	if privacyKbdHookHandle != 0 {
+		_, _, _ = procUnhookWindowsHookEx.Call(privacyKbdHookHandle)
+		privacyKbdHookHandle = 0
+	}
+	if privacyMouseHookHandle != 0 {
+		_, _, _ = procUnhookWindowsHookEx.Call(privacyMouseHookHandle)
+		privacyMouseHookHandle = 0
+	}
+}
+
+// callNextPrivacyHook 把事件交给后续钩子；被吞掉的事件不调用。
+func callNextPrivacyHook(nCode int32, wParam, lParam uintptr) uintptr {
+	r, _, _ := procCallNextHookEx.Call(0, uintptr(nCode), wParam, lParam)
+	return r
+}
+
+// privacyKeyboardHookProc 吞掉物理键盘事件；主控端注入的按键带 INJECTED 标志，正常放行。
+func privacyKeyboardHookProc(nCode int32, wParam, lParam uintptr) uintptr {
+	if nCode < 0 {
+		return callNextPrivacyHook(nCode, wParam, lParam)
+	}
+	if lParam != 0 {
+		if info := (*kbdHookStruct)(unsafe.Pointer(lParam)); info.flags&llkhfInjected != 0 {
+			return callNextPrivacyHook(nCode, wParam, lParam)
+		}
+	}
+	return 1
+}
+
+// privacyMouseHookProc 同键盘钩子：只放行注入的鼠标事件。
+func privacyMouseHookProc(nCode int32, wParam, lParam uintptr) uintptr {
+	if nCode < 0 {
+		return callNextPrivacyHook(nCode, wParam, lParam)
+	}
+	if lParam != 0 {
+		if info := (*mouseHookStruct)(unsafe.Pointer(lParam)); info.flags&llmhfInjected != 0 {
+			return callNextPrivacyHook(nCode, wParam, lParam)
+		}
+	}
+	return 1
 }
 
 // destroyPrivacyWindows 销毁遮罩窗并注销窗口类。
 func destroyPrivacyWindows(handles []win.HWND) {
+	uninstallPrivacyInputHooks()
 	for _, hwnd := range handles {
 		if hwnd != 0 {
+			win.KillTimer(hwnd, privacyTimerID)
 			win.DestroyWindow(hwnd)
 		}
 	}
@@ -227,6 +329,11 @@ func privacyWindowProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintpt
 	switch msg {
 	case win.WM_PAINT:
 		paintPrivacyWindow(hwnd)
+		return 0
+	case win.WM_TIMER:
+		// 重新置顶，压住会话期间后弹出的菜单/提示框等置顶窗口。
+		win.SetWindowPos(hwnd, win.HWND_TOPMOST, 0, 0, 0, 0,
+			win.SWP_NOMOVE|win.SWP_NOSIZE|win.SWP_NOACTIVATE)
 		return 0
 	case win.WM_CLOSE:
 		win.DestroyWindow(hwnd)
@@ -303,7 +410,7 @@ func paintPrivacyWindow(hwnd win.HWND) {
 			}
 			defer win.DeleteObject(win.HGDIOBJ(hintFont))
 			win.SetTextColor(hdc, win.RGB(0xA0, 0xA0, 0xA0))
-			hint := syscall.StringToUTF16("远程会话进行中，本机屏幕内容已隐藏")
+			hint := syscall.StringToUTF16("远程会话进行中，本机屏幕内容已隐藏，键鼠已锁定")
 			hintRect := rc
 			hintRect.Top = rc.Top + height/2 + fontHeight
 			hintRect.Bottom = hintRect.Top + fontHeight

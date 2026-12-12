@@ -3,7 +3,6 @@
 package agent
 
 import (
-	"fmt"
 	"log"
 	"os"
 	"os/exec"
@@ -215,62 +214,6 @@ func spawnSelfInSystemSession(sid uint32, args []string) bool {
 		return false
 	}
 	return startProcessInSession(dup, args, sid)
-}
-
-// spawnAgentInConsoleSession 在控制台（登录界面或已登录用户）会话内拉起一个
-// 会话 agent，供无人值守监听把直连请求转成反向回连。返回实际使用的会话 ID。
-// 目标会话无人登录时同样可用：SYSTEM 进程能进入 Winlogon 桌面。
-func spawnAgentInConsoleSession(extra []string) (uint32, error) {
-	sid := consoleSessionID()
-	if sid == 0 {
-		return 0, fmt.Errorf("未找到可用的控制台会话")
-	}
-	// CreateProcessAsUser 需要这些特权；任务计划以 SYSTEM 启动时默认只有部分启用。
-	enablePrivileges(
-		"SeAssignPrimaryTokenPrivilege",
-		"SeIncreaseQuotaPrivilege",
-		"SeTcbPrivilege",
-		"SeImpersonatePrivilege",
-	)
-	exe, err := os.Executable()
-	if err != nil {
-		return 0, err
-	}
-	args := append([]string{exe}, extra...)
-	if spawnSelfInSystemSession(sid, args) {
-		return sid, nil
-	}
-	var tok windows.Token
-	if err := windows.WTSQueryUserToken(sid, &tok); err != nil {
-		return 0, fmt.Errorf("会话 %d 取用户令牌失败: %v", sid, err)
-	}
-	defer tok.Close()
-	var primary windows.Token
-	if err := windows.DuplicateTokenEx(tok, windows.MAXIMUM_ALLOWED, nil,
-		windows.SecurityImpersonation, windows.TokenPrimary, &primary); err != nil {
-		return 0, fmt.Errorf("会话 %d 复制用户令牌失败: %v", sid, err)
-	}
-	defer primary.Close()
-	if !startProcessInSession(primary, args, sid) {
-		return 0, fmt.Errorf("会话 %d 内启动受控端失败", sid)
-	}
-	return sid, nil
-}
-
-// consoleSessionID 返回控制台会话 ID；没有活动控制台时回退到首个用户会话。
-func consoleSessionID() uint32 {
-	if active := windows.WTSGetActiveConsoleSessionId(); active != 0xFFFFFFFF && active != 0 {
-		return active
-	}
-	for _, s := range enumerateSessions() {
-		if s.ID == 0 || strings.Contains(strings.ToLower(s.Name), "service") {
-			continue
-		}
-		if s.State == 0 || s.State == 1 {
-			return s.ID
-		}
-	}
-	return 0
 }
 
 func currentSession() (uint32, error) {

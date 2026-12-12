@@ -194,13 +194,30 @@ func WriteFiles(paths []string) error {
 	if len(paths) == 0 {
 		return fmt.Errorf("没有可写入剪贴板的文件")
 	}
-	// DROPFILES 头：pFiles=20、pt=(0,0)、fNC=0、fWide=1，后接 UTF-16 路径，
-	// 每项自带结尾 NUL，最后再补一个 NUL 组成双 NUL 结尾。
+	data, err := dropFilesData(paths)
+	if err != nil {
+		return err
+	}
+	formats := []clipFormat{{id: cfHDrop, data: data}}
+	// Preferred DropEffect 只决定资源管理器按复制还是移动处理，缺失时按复制处理；
+	// 它必须和 CF_HDROP 在同一次 OpenClipboard 会话里写入。
+	if p, err := windows.UTF16PtrFromString("Preferred DropEffect"); err == nil {
+		if format, _, _ := procRegisterClipboardFmt.Call(uintptr(unsafe.Pointer(p))); format != 0 {
+			formats = append(formats, clipFormat{id: format, data: []byte{dropeffectCopy, 0, 0, 0}})
+		}
+	}
+	return writeFormats(formats...)
+}
+
+// dropFilesData 构造 CF_HDROP 负载：DROPFILES 头 + UTF-16 路径列表。
+// 头部的 pFiles=20、pt=(0,0)、fNC=0、fWide=1；每项路径自带结尾 NUL，
+// 列表末尾再补一个 NUL 组成双 NUL 结尾。
+func dropFilesData(paths []string) ([]byte, error) {
 	buf := []uint16{20, 0, 0, 0, 0, 0, 0, 0, 1, 0}
 	for _, p := range paths {
 		u, err := windows.UTF16FromString(filepath.Clean(p))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		buf = append(buf, u...)
 	}
@@ -209,21 +226,7 @@ func WriteFiles(paths []string) error {
 	for i, v := range buf {
 		binary.LittleEndian.PutUint16(data[i*2:], v)
 	}
-	if err := writeFormat(cfHDrop, data); err != nil {
-		return err
-	}
-	// Preferred DropEffect 只决定资源管理器按复制还是移动处理，写失败不影响粘贴。
-	if p, err := windows.UTF16PtrFromString("Preferred DropEffect"); err == nil {
-		if format, _, _ := procRegisterClipboardFmt.Call(uintptr(unsafe.Pointer(p))); format != 0 {
-			effect := []byte{dropeffectCopy, 0, 0, 0}
-			if h, err := allocGlobal(effect); err == nil {
-				if r, _, _ := procSetClipboardData.Call(format, h); r == 0 {
-					_, _, _ = procGlobalFree.Call(h)
-				}
-			}
-		}
-	}
-	return nil
+	return data, nil
 }
 
 // ReadImage 读取剪贴板图片并编码为 PNG；仅支持 BI_RGB 的 24/32 位 CF_DIB。
@@ -351,8 +354,24 @@ func dibToImage(raw []byte) (*image.RGBA, bool) {
 	return img, true
 }
 
+// clipFormat 一个待写入的剪贴板格式。
+type clipFormat struct {
+	id   uintptr
+	data []byte
+}
+
 // writeFormat 用 data 替换剪贴板中指定格式的内容。
 func writeFormat(format uintptr, data []byte) error {
+	return writeFormats(clipFormat{id: format, data: data})
+}
+
+// writeFormats 在一次 OpenClipboard 会话里写入多个格式。
+// EmptyClipboard 会清掉此前写入的格式，因此 CF_HDROP 与 Preferred DropEffect
+// 必须在同一会话内一起写；SetClipboardData 也要求剪贴板当前处于打开状态。
+func writeFormats(formats ...clipFormat) error {
+	if len(formats) == 0 {
+		return fmt.Errorf("没有可写入剪贴板的格式")
+	}
 	if !open() {
 		return fmt.Errorf("打开剪贴板失败（可能被其他程序占用）")
 	}
@@ -360,15 +379,17 @@ func writeFormat(format uintptr, data []byte) error {
 	if r, _, e := procEmptyClipboard.Call(); r == 0 {
 		return fmt.Errorf("清空剪贴板失败: %v", e)
 	}
-	h, err := allocGlobal(data)
-	if err != nil {
-		return err
+	for _, f := range formats {
+		h, err := allocGlobal(f.data)
+		if err != nil {
+			return err
+		}
+		if r, _, e := procSetClipboardData.Call(f.id, h); r == 0 {
+			_, _, _ = procGlobalFree.Call(h)
+			return fmt.Errorf("SetClipboardData 失败: %v", e)
+		}
+		// 成功后内存归系统所有，不能再 GlobalFree
 	}
-	if r, _, e := procSetClipboardData.Call(format, h); r == 0 {
-		_, _, _ = procGlobalFree.Call(h)
-		return fmt.Errorf("SetClipboardData 失败: %v", e)
-	}
-	// 成功后内存归系统所有，不能再 GlobalFree
 	return nil
 }
 

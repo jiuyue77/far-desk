@@ -310,48 +310,34 @@ func groupNames(lib devmgr.Library) ([]string, []string) {
 
 // deviceDialogResult 设备对话框的返回值。
 type deviceDialogResult struct {
-	Device          devmgr.Device
-	Password        string
-	PasswordChanged bool
-	ConnectKey      string
-	ConnectChanged  bool
-	Confirmed       bool
+	Device         devmgr.Device
+	ConnectKey     string
+	ConnectChanged bool
+	// RememberKey 勾选「记住配对密码」：不勾选则只本次可用，不在本机留存。
+	RememberKey bool
+	Confirmed   bool
 }
 
-// showDeviceDialog 添加/编辑设备。savedPassword 为已保存的管理员密码，
-// 编辑时回显为掩码，便于用「显示」按钮核对，不必重新输入。
-func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, isNew bool, savedPassword string) deviceDialogResult {
+// showDeviceDialog 添加/编辑设备：连接用的身份只有设备码与配对密码，
+// 地址与端口留空时由设备码在局域网内广播解析。
+func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, isNew bool) deviceDialogResult {
 	res := deviceDialogResult{Device: dev}
 	titleKey := "device.add.title"
 	if !isNew {
 		titleKey = "device.edit.title"
 	}
-	dlg, _ := newDialogScaffold(owner, i18n.T(titleKey), 460, 550)
+	dlg, _ := newDialogScaffold(owner, i18n.T(titleKey), 500, 500)
 	if dlg == nil {
 		return res
 	}
 	card := sectionCard(dlg, "")
+	dimParagraph(card, i18n.T("device.dialog.hint"), 440)
 
-	nameCell, ipCell := fieldPair(card, i18n.T("device.field.name"), i18n.T("device.field.ip"))
+	// 第一行：名称与分组，都是本机侧的整理信息，不影响连接。
+	nameCell, groupCell := fieldPair(card, i18n.T("device.field.name"), i18n.T("device.field.group"))
 	nameEdit, _ := newFieldEdit(nameCell)
 	nameEdit.SetText(dev.Name)
 	nameEdit.SetToolTipText(i18n.T("device.name.auto"))
-	ipEdit, _ := newFieldEdit(ipCell)
-	ipEdit.SetText(dev.IP)
-
-	userCell, passCell := fieldPair(card, i18n.T("device.field.user"), i18n.T("device.field.password"))
-	userEdit, _ := newFieldEdit(userCell)
-	userEdit.SetText(dev.AdminUser)
-	if userEdit.Text() == "" {
-		userEdit.SetText("Administrator")
-	}
-	passEdit, _ := newFieldEdit(passCell)
-	passEdit.SetPasswordMode(true)
-	if savedPassword != "" {
-		passEdit.SetText(savedPassword)
-	}
-
-	groupCell, noteCell := fieldPair(card, i18n.T("device.field.group"), i18n.T("device.field.note"))
 	groupCombo, _ := newFlatSelect(groupCell, nil, 0, nil)
 	names, ids := groupNames(lib)
 	groupCombo.SetItems(names)
@@ -362,19 +348,63 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 		}
 	}
 	groupCombo.SetCurrentIndex(groupIdx)
-	noteEdit, _ := newFieldEdit(noteCell)
-	noteEdit.SetText(dev.Note)
 
-	keyCell, portCell := fieldPair(card, i18n.T("device.field.connectKey"), i18n.T("device.field.ctrlPort"))
+	// 第二行：连接身份。设备码是对方的 9 位数字，配对密码是对方「本机信息」里的口令。
+	codeCell, keyCell := fieldPair(card, i18n.T("device.field.code"), i18n.T("device.field.connectKey"))
+	codeEdit, _ := newFieldEdit(codeCell)
+	codeEdit.SetMaxLength(16)
+	// 旧版本记录的是 8 位字母数字码，与现在的 9 位设备码不是同一身份，
+	// 直接当未填写处理，避免用户一编辑就被格式校验挡住。
+	if norm, valid := store.NormalizeDeviceCode(dev.DeviceCode); valid {
+		codeEdit.SetText(store.GroupDeviceCode(norm))
+	}
+	codeTip := i18n.T("device.code.tip")
+	// 最近一次连接前自检的结论与建议放进悬停提示，避免撑宽/撑高设备对话框。
+	if summary := strings.TrimSpace(dev.LastCheckSummary); summary != "" {
+		codeTip += "\n" + i18n.T("device.lastCheck", "summary", summary)
+		if advice := strings.TrimSpace(dev.LastCheckAdvice); advice != "" {
+			codeTip += "\n" + advice
+		}
+	}
+	_ = codeEdit.SetToolTipText(codeTip)
 	keyEdit, _ := newFieldEdit(keyCell)
+	keyEdit.SetMaxLength(32)
 	keyEdit.SetText(dev.ConnectKey)
+	// 配对密码是本机保存的对方口令，默认掩码显示，避免被旁人看到。
+	keyEdit.SetPasswordMode(true)
 	_ = keyEdit.SetToolTipText(i18n.T("device.field.connectKey.tip"))
+	// 显示密码紧跟对应字段：勾选后明文显示，仅影响本次查看。
+	showChk, _ := newFlatCheck(keyCell, i18n.T("device.field.showPassword"), false, 150, func(on bool) {
+		keyEdit.SetPasswordMode(!on)
+		keyEdit.Invalidate()
+	})
+	if showChk != nil {
+		_ = showChk.SetToolTipText(i18n.T("device.field.showPassword.tip"))
+	}
+
+	// 第三行：地址与端口，留空表示连接前按设备码自动查找。
+	ipCell, portCell := fieldPair(card, i18n.T("device.field.ip"), i18n.T("device.field.ctrlPort"))
+	ipEdit, _ := newFieldEdit(ipCell)
+	ipEdit.SetText(dev.IP)
+	_ = ipEdit.SetToolTipText(i18n.T("device.field.ip.tip"))
 	portEdit, _ := newFieldEdit(portCell)
 	port := dev.CtrlPort
 	if port <= 0 || port > 65535 {
 		port = proto.DefaultControlPort
 	}
 	portEdit.SetText(strconv.Itoa(port))
+	_ = portEdit.SetToolTipText(i18n.T("device.field.ctrlPort.tip"))
+
+	noteEdit, _ := newFieldEdit(fieldStack(card, i18n.T("device.field.note")))
+	noteEdit.SetText(dev.Note)
+
+	// 记住配对密码：决定密码是否留在本机配置里。
+	// 新设备默认记住；已有密码的设备沿用原选择，取消勾选即不再保存。
+	remember := isNew || dev.SaveCredential || dev.ConnectKey != ""
+	rememberChk, _ := newFlatCheck(card, i18n.T("device.field.rememberKey"), remember, 380, nil)
+	if rememberChk != nil {
+		_ = rememberChk.SetToolTipText(i18n.T("device.field.rememberKey.tip"))
+	}
 
 	// 校验错误就地显示在表单内，避免弹窗打断输入。
 	errLabel, _ := walk.NewLabel(card)
@@ -389,59 +419,47 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 			errLabel.SetVisible(true)
 		}
 	}
-	ipEdit.TextChanged().Attach(func() {
+	clearErr := func() {
 		if errLabel != nil {
 			errLabel.SetVisible(false)
 		}
-	})
-
-	codeEdit, _ := newFieldEdit(fieldStack(card, i18n.T("device.field.code")))
-	codeUnset := dev.DeviceCode == ""
-	codeText := dev.DeviceCode
-	if codeUnset {
-		codeText = i18n.T("device.code.unset")
 	}
-	codeEdit.SetText(codeText)
-	_ = codeEdit.SetReadOnly(true)
-	codeTip := i18n.T("device.code.tip")
-	// 最近一次连接前自检的结论与建议放进悬停提示，避免撑宽/撑高设备对话框。
-	if summary := strings.TrimSpace(dev.LastCheckSummary); summary != "" {
-		codeTip += "\n" + i18n.T("device.lastCheck", "summary", summary)
-		if advice := strings.TrimSpace(dev.LastCheckAdvice); advice != "" {
-			codeTip += "\n" + advice
-		}
-	}
-	_ = codeEdit.SetToolTipText(codeTip)
-
-	saveChk, _ := newFlatCheck(card, i18n.T("device.field.saveCredential"), dev.SaveCredential, 300, nil)
-	showChk, _ := newFlatCheck(card, i18n.T("device.field.showPassword"), false, 300, func(on bool) {
-		passEdit.SetPasswordMode(!on)
-		passEdit.Invalidate()
-	})
-	if showChk != nil {
-		_ = showChk.SetToolTipText(i18n.T("device.field.showPassword.tip"))
-	}
+	ipEdit.TextChanged().Attach(clearErr)
+	codeEdit.TextChanged().Attach(clearErr)
+	keyEdit.TextChanged().Attach(clearErr)
 
 	result := dev
-	password := ""
-	passwordChanged := false
+	connectKey := dev.ConnectKey
+	rememberKey := remember
 	confirmed := false
 
 	dialogButtons(dlg, i18n.T("common.ok"), i18n.T("common.cancel"), func() {
 		ip := strings.TrimSpace(ipEdit.Text())
-		if ip == "" {
-			showErr(i18n.T("device.err.ip"))
-			_ = ipEdit.SetFocus()
+		rawCode := strings.TrimSpace(codeEdit.Text())
+		code, codeValid := store.NormalizeDeviceCode(rawCode)
+		if !codeValid && rawCode != "" {
+			showErr(i18n.T("connect.err.code"))
+			_ = codeEdit.SetFocus()
 			return
 		}
-		if errLabel != nil {
-			errLabel.SetVisible(false)
+		// 设备码与地址至少填一项：只填设备码时，连接前会在局域网内广播查找地址。
+		if ip == "" && code == "" {
+			showErr(i18n.T("device.err.addr"))
+			_ = codeEdit.SetFocus()
+			return
 		}
+		// 配对密码可留空（表示未配置）；填写时按统一规则规范化并校验。
+		key, keyValid := agent.NormalizePairKey(keyEdit.Text())
+		if !keyValid && strings.TrimSpace(keyEdit.Text()) != "" {
+			showErr(i18n.T("connect.err.key"))
+			_ = keyEdit.SetFocus()
+			return
+		}
+		clearErr()
 		result.Name = strings.TrimSpace(nameEdit.Text())
 		result.IP = ip
-		result.AdminUser = strings.TrimSpace(userEdit.Text())
+		result.DeviceCode = code
 		result.Note = strings.TrimSpace(noteEdit.Text())
-		result.SaveCredential = saveChk.Checked()
 		if idx := groupCombo.CurrentIndex(); idx >= 0 && idx < len(ids) {
 			result.GroupID = ids[idx]
 		}
@@ -449,118 +467,187 @@ func showDeviceDialog(owner walk.Form, lib devmgr.Library, dev devmgr.Device, is
 		if result.CtrlPort <= 0 || result.CtrlPort > 65535 {
 			result.CtrlPort = proto.DefaultControlPort
 		}
-		password = passEdit.Text()
-		passwordChanged = password != ""
-		if !result.SaveCredential {
-			passwordChanged = true
-		}
+		rememberKey = rememberChk.Checked()
+		// SaveCredential 与「记住配对密码」同义：不记住时连密码密文一起清掉。
+		result.SaveCredential = rememberKey
+		connectKey = key
 		confirmed = true
 		dlg.Accept()
 	})
 
 	themeAll(dlg, activePalette)
-	// 主题会统一重置输入框文字色：未获取到设备码时改回次要色，与真实设备码区分。
-	if codeUnset {
-		codeEdit.SetTextColor(activePalette.Dim)
-	}
 	dlg.Run()
+	// Accept 会销毁对话框，所有输入值必须在确定回调内读取，此处只用已取出的副本。
 	res.Device = result
-	res.Password = password
-	res.PasswordChanged = passwordChanged
-	res.ConnectKey = strings.ToUpper(strings.TrimSpace(keyEdit.Text()))
-	res.ConnectChanged = res.ConnectKey != dev.ConnectKey
+	res.ConnectKey = connectKey
+	res.ConnectChanged = connectKey != dev.ConnectKey
+	res.RememberKey = rememberKey
 	res.Confirmed = confirmed
 	return res
 }
 
-// pairDialogResult 配对码添加设备的返回值。
-type pairDialogResult struct {
-	Device    devmgr.Device
-	PairKey   string
-	Confirmed bool
+// connectDialogResult 连接对话框的输入：设备码与配对密码，地址可选。
+type connectDialogResult struct {
+	Code string
+	Key  string
+	IP   string
+	Port int
+	// RememberCode 记住设备码，下次打开连接窗口自动填入；不勾选则只本次有效。
+	RememberCode bool
+	// RememberKey 记住配对密码，便于下次直接连接；不勾选则只本次有效。
+	RememberKey bool
 }
 
-// showPairDialog 通过配对码添加设备：设备码 + 配对密码 + 局域网地址。
-// 这是方式一（自研远控）的主入口，连接只用配对密码鉴权，不需要管理员账号。
-func showPairDialog(owner walk.Form, defaultPort int) pairDialogResult {
-	res := pairDialogResult{}
-	dlg, _ := newDialogScaffold(owner, i18n.T("pair.title"), 520, 450)
+// showConnectDialog 按设备码连接对方：设备码与配对密码是唯一必填项，
+// 地址留空时在同一局域网广播查找，跨网段或网络策略拦截广播时手工填写。
+// pre 用于从设备列表补填配对密码：带入该设备的设备码、地址与端口。
+func showConnectDialog(owner walk.Form, pre connectDialogResult, defaultPort int) (connectDialogResult, bool) {
+	res := connectDialogResult{RememberCode: true, RememberKey: true}
+	dlg, _ := newDialogScaffold(owner, i18n.T("connect.dialog.title"), 520, 470)
 	if dlg == nil {
-		return res
+		return res, false
 	}
-	// 提示文案较长，按对话框可用宽度折行，避免把 520 宽的对话框撑开。
-	dimParagraph(dlg, i18n.T("pair.hint"), 480)
+	dimParagraph(dlg, i18n.T("connect.dialog.hint"), 480)
 
 	card := sectionCard(dlg, "")
-	nameCell, codeCell := fieldPair(card, i18n.T("pair.field.name"), i18n.T("pair.field.code"))
-	nameEdit, _ := newFieldEdit(nameCell)
-	nameEdit.SetToolTipText(i18n.T("pair.name.tip"))
-	codeEdit, _ := newFieldEdit(codeCell)
-	codeEdit.SetToolTipText(i18n.T("pair.code.tip"))
+	codeEdit, _ := newFieldEdit(fieldStack(card, i18n.T("connect.field.code")))
+	codeEdit.SetMaxLength(16)
+	_ = codeEdit.SetToolTipText(i18n.T("connect.field.code.tip"))
+	if norm, valid := store.NormalizeDeviceCode(pre.Code); valid {
+		codeEdit.SetText(store.GroupDeviceCode(norm))
+	}
+	keyCell := fieldStack(card, i18n.T("connect.field.key"))
+	keyEdit, _ := newFieldEdit(keyCell)
+	keyEdit.SetMaxLength(32)
+	keyEdit.SetText(pre.Key)
+	// 配对密码默认掩码，勾选「显示密码」后才明文显示。
+	keyEdit.SetPasswordMode(true)
+	_ = keyEdit.SetToolTipText(i18n.T("connect.field.key.tip"))
+	// 显示密码紧跟对应字段，仅影响本次查看。
+	showChk, _ := newFlatCheck(keyCell, i18n.T("device.field.showPassword"), false, 150, func(on bool) {
+		keyEdit.SetPasswordMode(!on)
+		keyEdit.Invalidate()
+	})
+	if showChk != nil {
+		_ = showChk.SetToolTipText(i18n.T("device.field.showPassword.tip"))
+	}
 
-	ipCell, portCell := fieldPair(card, i18n.T("pair.field.ip"), i18n.T("pair.field.port"))
+	ipCell, portCell := fieldPair(card, i18n.T("connect.field.ip"), i18n.T("connect.field.port"))
 	ipEdit, _ := newFieldEdit(ipCell)
+	ipEdit.SetText(pre.IP)
+	ipEdit.SetToolTipText(i18n.T("connect.field.ip.tip"))
 	portEdit, _ := newFieldEdit(portCell)
 	if defaultPort <= 0 || defaultPort > 65535 {
 		defaultPort = proto.DefaultControlPort
 	}
+	if pre.Port > 0 && pre.Port <= 65535 {
+		defaultPort = pre.Port
+	}
 	portEdit.SetText(strconv.Itoa(defaultPort))
 
-	keyEdit, _ := newFieldEdit(fieldStack(card, i18n.T("pair.field.key")))
-	_ = keyEdit.SetToolTipText(i18n.T("pair.key.tip"))
+	// 记住设备码与配对密码：分别决定两项输入是否留存在本机。
+	optRow, _ := walk.NewComposite(card)
+	optBox := walk.NewHBoxLayout()
+	optBox.SetMargins(walk.Margins{})
+	optBox.SetSpacing(18)
+	optRow.SetLayout(optBox)
+	rememberCodeChk, _ := newFlatCheck(optRow, i18n.T("device.field.rememberCode"), true, 160, nil)
+	if rememberCodeChk != nil {
+		_ = rememberCodeChk.SetToolTipText(i18n.T("device.field.rememberCode.tip"))
+	}
+	rememberChk, _ := newFlatCheck(optRow, i18n.T("device.field.rememberKey"), true, 260, nil)
+	if rememberChk != nil {
+		_ = rememberChk.SetToolTipText(i18n.T("device.field.rememberKey.tip"))
+	}
 
-	dimParagraph(dlg, i18n.T("pair.key.tip"), 480)
-	dimParagraph(dlg, i18n.T("pair.nat.tip"), 480)
+	errLabel, _ := walk.NewLabel(card)
+	if errLabel != nil {
+		errLabel.SetName("error")
+		errLabel.SetVisible(false)
+		_ = errLabel.SetMinMaxSize(walk.Size{Height: 28}, walk.Size{})
+	}
+	showErr := func(msg string) {
+		if errLabel != nil {
+			errLabel.SetText(msg)
+			errLabel.SetVisible(true)
+		}
+	}
+	clearErr := func() {
+		if errLabel != nil {
+			errLabel.SetVisible(false)
+		}
+	}
+	codeEdit.TextChanged().Attach(clearErr)
+	keyEdit.TextChanged().Attach(clearErr)
 
 	confirmed := false
-	dialogButtons(dlg, i18n.T("common.ok"), i18n.T("common.cancel"), func() {
-		ip := strings.TrimSpace(ipEdit.Text())
-		if ip == "" {
-			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("pair.err.ip"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+	dialogButtons(dlg, i18n.T("common.connect"), i18n.T("common.cancel"), func() {
+		code, valid := store.NormalizeDeviceCode(codeEdit.Text())
+		if !valid {
+			showErr(i18n.T("connect.err.code"))
+			_ = codeEdit.SetFocus()
 			return
 		}
-		key, valid := agent.NormalizePairKey(keyEdit.Text())
-		if !valid {
-			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("pair.err.key"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+		key, keyValid := agent.NormalizePairKey(keyEdit.Text())
+		if !keyValid {
+			showErr(i18n.T("connect.err.key"))
+			_ = keyEdit.SetFocus()
 			return
 		}
 		port, _ := strconv.Atoi(strings.TrimSpace(portEdit.Text()))
 		if port <= 0 || port > 65535 {
-			port = proto.DefaultControlPort
+			port = defaultPort
 		}
-		code := strings.ToUpper(strings.TrimSpace(codeEdit.Text()))
-		name := strings.TrimSpace(nameEdit.Text())
-		if name == "" {
-			name = code
-		}
-		res.Device = devmgr.Device{
-			Name:       name,
-			IP:         ip,
-			DeviceCode: code,
-			CtrlPort:   port,
-		}
-		res.PairKey = key
+		res.Code = code
+		res.Key = key
+		res.IP = strings.TrimSpace(ipEdit.Text())
+		res.Port = port
+		res.RememberCode = rememberCodeChk.Checked()
+		res.RememberKey = rememberChk.Checked()
+		clearErr()
 		confirmed = true
 		dlg.Accept()
 	})
 	themeAll(dlg, activePalette)
+	// 打开即把焦点放到设备码上，用户可以直接输入或粘贴。
+	dlg.Starting().Attach(func() {
+		time.AfterFunc(80*time.Millisecond, func() {
+			if dlg.IsDisposed() {
+				return
+			}
+			dlg.Synchronize(func() { codeEdit.SetFocus() })
+		})
+	})
 	dlg.Run()
-	res.Confirmed = confirmed
-	return res
+	return res, confirmed
 }
 
-// showLocalDialog 本机无人值守设置：设备码、配对密码、控制端口与开机自启开关。
-func showLocalDialog(owner walk.Form, st agent.UnattendedStatus) (enabled bool, pairKey string, port int, ok bool) {
-	enabled, pairKey, port = st.Enabled, st.PairKey, st.Port
-	dlg, _ := newDialogScaffold(owner, i18n.T("local.title"), 560, 420)
+// localDialogInput 本机对话框的初始值。
+type localDialogInput struct {
+	Code      string // 本机设备码（只读展示）
+	PairKey   string // 本机配对密码
+	Port      int    // 设备端口
+	AutoStart bool   // 登录自启
+}
+
+// localDialogResult 本机对话框的修改结果；设备码不可改，因此不在结果里。
+type localDialogResult struct {
+	PairKey   string
+	Port      int
+	AutoStart bool
+}
+
+// showLocalDialog 本机信息：对方连接本机需要的设备码与配对密码，以及监听端口和登录自启。
+// 这里的信息只描述「本机如何被连接」，与主动连接别人无关。
+func showLocalDialog(owner walk.Form, in localDialogInput) (localDialogResult, bool) {
+	out := localDialogResult{PairKey: in.PairKey, Port: in.Port, AutoStart: in.AutoStart}
+	dlg, _ := newDialogScaffold(owner, i18n.T("local.title"), 560, 440)
 	if dlg == nil {
-		return enabled, pairKey, port, false
+		return out, false
 	}
 	card := sectionCard(dlg, "")
-	// 三行统一为「标题在上、字段吃满、右侧固定宽度操作位」。
-	// 上一版设备码用行内标签、其余用上方标题，且控制端口没有操作位，
-	// 造成三行左右边界参差、随机生成下拉被挤窄。
-	const actionWidth = 96
+	// 各行统一为「标题在上、字段吃满、右侧固定宽度操作位」，让三行的左右边界对齐。
+	const actionWidth = 84
 	fieldRow := func(cell walk.Container) (*walk.Composite, *walk.BoxLayout) {
 		row, _ := walk.NewComposite(cell)
 		hb := walk.NewHBoxLayout()
@@ -576,30 +663,33 @@ func showLocalDialog(owner walk.Form, st agent.UnattendedStatus) (enabled bool, 
 			_ = box.SetStretchFactor(frame, 1000)
 		}
 	}
-
-	// 设备码：只读 + 复制。
-	codeRow, codeBox := fieldRow(fieldStack(card, i18n.T("local.code")))
-	code := agent.DeviceCode()
-	codeEdit, _ := newFieldEdit(codeRow)
-	codeEdit.SetText(code)
-	codeEdit.SetReadOnly(true)
-	stretchField(codeBox, codeEdit)
-	var copyBtn *flatButton
-	copyBtn, _ = newFlatButtonSized(codeRow, i18n.T("connect.manual.copy"), false, actionWidth, 26, func() {
-		if clipboard.WriteText(code) != nil {
-			return
-		}
-		copyBtn.SetText(i18n.T("connect.manual.copied"))
-		time.AfterFunc(1500*time.Millisecond, func() {
-			if copyBtn.IsDisposed() {
+	copyButton := func(row walk.Container, text string) *flatButton {
+		var btn *flatButton
+		btn, _ = newFlatButtonSized(row, i18n.T("connect.manual.copy"), false, actionWidth, 26, func() {
+			if clipboard.WriteText(text) != nil {
 				return
 			}
-			copyBtn.Synchronize(func() { copyBtn.SetText(i18n.T("connect.manual.copy")) })
+			btn.SetText(i18n.T("connect.manual.copied"))
+			time.AfterFunc(1500*time.Millisecond, func() {
+				if btn.IsDisposed() {
+					return
+				}
+				btn.Synchronize(func() { btn.SetText(i18n.T("connect.manual.copy")) })
+			})
 		})
-	})
+		return btn
+	}
 
-	// 配对密码改用「随机生成 / 自定义」下拉：随机模式输入框只读并自动生成，
-	// 自定义模式才允许手工输入，避免误改输入框导致已配对的主控端连不上。
+	// 设备码：只读 + 复制；对方在连接对话框里输入它。
+	codeRow, codeBox := fieldRow(fieldStack(card, i18n.T("local.code")))
+	codeEdit, _ := newFieldEdit(codeRow)
+	codeEdit.SetText(store.GroupDeviceCode(in.Code))
+	codeEdit.SetReadOnly(true)
+	stretchField(codeBox, codeEdit)
+	copyButton(codeRow, in.Code)
+
+	// 配对密码：随机生成 / 自定义两种模式。随机模式输入框只读并自动生成，
+	// 自定义模式才允许手工输入，避免误改输入框导致已配对的对方连不上。
 	keyRow, keyBox := fieldRow(fieldStack(card, i18n.T("local.pairKey")))
 	modeSel, _ := newFlatSelect(keyRow,
 		[]string{i18n.T("local.pairKey.random"), i18n.T("local.pairKey.custom")}, 0, nil)
@@ -610,8 +700,9 @@ func showLocalDialog(owner walk.Form, st agent.UnattendedStatus) (enabled bool, 
 	regenBtn, _ := newFlatButtonSized(keyRow, i18n.T("local.pairKey.regen"), false, actionWidth, 26, func() {
 		keyEdit.SetText(agent.NewPairKey())
 	})
+	// 已有密码默认按自定义展示：既能继续使用，也可以切到随机生成重新生成。
 	modeIdx := 1
-	keyText := st.PairKey
+	keyText := in.PairKey
 	if keyText == "" {
 		modeIdx = 0
 		keyText = agent.NewPairKey()
@@ -633,57 +724,68 @@ func showLocalDialog(owner walk.Form, st agent.UnattendedStatus) (enabled bool, 
 	modeSel.SetOnChange(func(int) { applyKeyMode(true) })
 	applyKeyMode(false)
 
-	// 控制端口：右侧用等宽占位，字段宽度与上方两行严格一致。
+	// 设备端口：右侧用等宽占位，字段宽度与上方两行一致。
 	portRow, portBox := fieldRow(fieldStack(card, i18n.T("local.port")))
 	portEdit, _ := newFieldEdit(portRow)
 	stretchField(portBox, portEdit)
+	port := in.Port
+	if port <= 0 || port > 65535 {
+		port = proto.DefaultControlPort
+	}
+	portEdit.SetText(strconv.Itoa(port))
+	_ = portEdit.SetToolTipText(i18n.T("local.port.tip"))
 	if sp, err := walk.NewHSpacer(portRow); err == nil {
 		_ = sp.SetMinMaxSize(walk.Size{Width: actionWidth}, walk.Size{Width: actionWidth})
 	}
-	p := st.Port
-	if p <= 0 || p > 65535 {
-		p = proto.DefaultControlPort
-	}
-	portEdit.SetText(strconv.Itoa(p))
 
-	enableChk, _ := newFlatCheck(card, i18n.T("local.enable"), st.Enabled, 380, nil)
+	autoChk, _ := newFlatCheck(card, i18n.T("local.enable"), in.AutoStart, 380, nil)
 
-	statusText := i18n.T("local.status.off")
-	switch {
-	case st.Enabled && st.Running:
-		statusText = i18n.T("local.status.on", "port", strconv.Itoa(st.Port))
-	case st.Enabled:
-		statusText = i18n.T("local.status.pending", "port", strconv.Itoa(st.Port))
+	errLabel, _ := walk.NewLabel(card)
+	if errLabel != nil {
+		errLabel.SetName("error")
+		errLabel.SetVisible(false)
+		_ = errLabel.SetMinMaxSize(walk.Size{Height: 28}, walk.Size{})
 	}
-	if lbl, err := walk.NewLabel(card); err == nil {
-		lbl.SetName("dim")
-		lbl.SetText(statusText)
+	showErr := func(msg string) {
+		if errLabel != nil {
+			errLabel.SetText(msg)
+			errLabel.SetVisible(true)
+		}
 	}
+	keyEdit.TextChanged().Attach(func() {
+		if errLabel != nil {
+			errLabel.SetVisible(false)
+		}
+	})
 	// 长提示按对话框宽度预折行，避免单行把窗口撑宽。
 	for _, key := range []string{"local.hint1", "local.hint2"} {
 		dimParagraph(dlg, i18n.T(key), 500)
 	}
 
+	ok := false
 	dialogButtons(dlg, i18n.T("common.ok"), i18n.T("common.cancel"), func() {
-		key := strings.ToUpper(strings.TrimSpace(keyEdit.Text()))
-		if enableChk.Checked() {
-			if _, valid := agent.NormalizePairKey(key); !valid {
-				walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("local.err.key"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
-				return
-			}
+		key, valid := agent.NormalizePairKey(keyEdit.Text())
+		if !valid {
+			showErr(i18n.T("local.err.key"))
+			_ = keyEdit.SetFocus()
+			return
 		}
 		portNum, _ := strconv.Atoi(strings.TrimSpace(portEdit.Text()))
 		if portNum <= 0 || portNum > 65535 {
-			portNum = proto.DefaultControlPort
+			showErr(i18n.T("local.err.port"))
+			_ = portEdit.SetFocus()
+			return
 		}
-		enabled, pairKey, port = enableChk.Checked(), key, portNum
+		out.PairKey = key
+		out.Port = portNum
+		out.AutoStart = autoChk.Checked()
 		ok = true
 		dlg.Accept()
 	})
 
 	themeAll(dlg, activePalette)
 	dlg.Run()
-	return enabled, pairKey, port, ok
+	return out, ok
 }
 
 // showGroupDialog 添加/重命名分组。
@@ -726,46 +828,6 @@ func showGroupDialog(owner walk.Form, title, name string, lib devmgr.Library, pa
 	themeAll(dlg, activePalette)
 	dlg.Run()
 	return outName, outParent, confirmed
-}
-
-// showCredentials 管理员凭据输入。
-func showCredentials(owner walk.Form, ip, user string) (string, string, bool) {
-	dlg, _ := newDialogScaffold(owner, i18n.T("connect.credentials.title"), 460, 260)
-	if dlg == nil {
-		return "", "", false
-	}
-	card := sectionCard(dlg, "")
-
-	if hint, err := walk.NewLabel(card); err == nil {
-		hint.SetName("dim")
-		hint.SetText(i18n.T("connect.credentials.text", "ip", ip))
-	}
-
-	userCell, passCell := fieldPair(card, i18n.T("device.field.user"), i18n.T("device.field.password"))
-	userEdit, _ := newFieldEdit(userCell)
-	if user == "" {
-		user = "Administrator"
-	}
-	userEdit.SetText(user)
-	passEdit, _ := newFieldEdit(passCell)
-	passEdit.SetPasswordMode(true)
-	_ = passEdit.SetToolTipText(i18n.T("connect.emptyPasswordHint"))
-
-	outUser, outPass := "", ""
-	confirmed := false
-	dialogButtons(dlg, i18n.T("common.ok"), i18n.T("common.cancel"), func() {
-		outUser = strings.TrimSpace(userEdit.Text())
-		outPass = passEdit.Text()
-		if outUser == "" {
-			walk.MsgBox(dlg, i18n.T("common.warning"), i18n.T("connect.needUser"), walk.MsgBoxIconWarning|walk.MsgBoxOK)
-			return
-		}
-		confirmed = true
-		dlg.Accept()
-	})
-	themeAll(dlg, activePalette)
-	dlg.Run()
-	return outUser, outPass, confirmed
 }
 
 // showSettings 设置对话框。
@@ -848,7 +910,6 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	themeCombo.SetCurrentIndex(themeModeIndex(in.Theme))
 
 	saveChk, _ := newFlatCheck(general, i18n.T("settings.saveCredential"), in.SaveCredential, 380, nil)
-	cleanChk, _ := newFlatCheck(general, i18n.T("settings.autoCleanup"), in.AutoCleanup, 380, nil)
 
 	// 连接
 	listenCell, dataCell := fieldPair(conn, i18n.T("settings.listenPort"), i18n.T("settings.dataPort"))
@@ -857,7 +918,7 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	dataEdit, _ := newFieldEdit(dataCell)
 	dataEdit.SetText(strconv.Itoa(in.DataPort))
 
-	// 受控端下载服务端口：目标机用浏览器访问 http://IP:端口/d 获取程序。
+	// 下载服务端口：目标机用浏览器访问 http://本机IP:端口 获取程序。
 	shareEdit, _ := newFieldEdit(fieldStack(conn, i18n.T("settings.sharePort")))
 	shareEdit.SetText(strconv.Itoa(in.SharePort))
 	shareEdit.SetToolTipText(i18n.T("settings.sharePort.tip"))
@@ -886,11 +947,7 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 	transportCombo.SetCurrentIndex(transportIdx)
 	transportCombo.SetToolTipText(i18n.T("settings.transport.tip"))
 
-	// 安全与传输：连接审批、受控端安装目录、传输限速、同名冲突策略。
-	approvalChk, _ := newFlatCheck(conn, i18n.T("settings.approval"), in.ApprovalRequired, 380, nil)
-	installEdit, _ := newFieldEdit(fieldStack(conn, i18n.T("settings.installDir")))
-	installEdit.SetText(in.InstallDir)
-	installEdit.SetToolTipText(i18n.T("settings.installDir.tip"))
+	// 传输与文件策略：传输限速、同名冲突策略。
 	rateCell, conflictCell := fieldPair(conn, i18n.T("settings.rateLimit"), i18n.T("settings.conflict"))
 	rateEdit, _ := newFieldEdit(rateCell)
 	rateEdit.SetText(strconv.Itoa(in.RateKBps))
@@ -909,6 +966,9 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 		}
 	}
 	conflictCombo.SetCurrentIndex(conflictIdx)
+
+	// 同一程序兼具主控端与受控端，端口只按本机配置一次，用一句说明消除角色歧义。
+	dimParagraph(conn, i18n.T("settings.connection.tip"), 500)
 
 	// 显示
 	fpsCell, modeCell := fieldPair(disp, i18n.T("settings.fps"), i18n.T("settings.qualityMode"))
@@ -1008,8 +1068,6 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 		out.Quality = quality
 		out.MaxSessions = maxSessions
 		out.RateKBps = rate
-		out.ApprovalRequired = approvalChk.Checked()
-		out.InstallDir = store.NormalizeInstallDir(installEdit.Text())
 		if i := conflictCombo.CurrentIndex(); i >= 0 && i < len(conflicts) {
 			out.Conflict = conflicts[i]
 		}
@@ -1025,7 +1083,6 @@ func showSettings(owner walk.Form, in store.Settings) (store.Settings, bool) {
 			out.EncoderMode = encoderValues[i]
 		}
 		out.SaveCredential = saveChk.Checked()
-		out.AutoCleanup = cleanChk.Checked()
 		out.AudioEnabled = audioChk.Checked()
 		out.ClipTextEnabled = clipTextChk.Checked()
 		out.ClipFilesEnabled = clipFilesChk.Checked()
@@ -1174,9 +1231,6 @@ func formatDetails(d session.Details) string {
 	lines := []string{
 		i18n.T("details.host") + ": " + d.Hostname,
 	}
-	if d.DeviceCode != "" {
-		lines = append(lines, i18n.T("details.code")+": "+d.DeviceCode)
-	}
 	lines = append(lines,
 		i18n.T("details.os")+": "+d.OS,
 		i18n.T("details.addr")+": "+d.RemoteAddr,
@@ -1246,10 +1300,9 @@ func showDetails(owner walk.Form, get func() session.Details) {
 // humanBytes 人类可读字节数。
 func humanBytes(n int64) string { return filectl.HumanBytes(n) }
 
-// showManualDialog 自动推送失败或等待超时的兜底窗口：给出内网下载地址
-// （下载版已内置本次会话参数，目标机下载后双击即可连接）。
+// showManualDialog 对方还没运行 FarDesk 或等待超时的兜底窗口：给出下载地址与下一步。
 func showManualDialog(s *sessionView, owner walk.Form, title, errText, url string) {
-	dlg, _ := newDialogScaffold(owner, title, 700, 540)
+	dlg, _ := newDialogScaffold(owner, title, 700, 520)
 	if dlg == nil {
 		return
 	}
@@ -1265,26 +1318,24 @@ func showManualDialog(s *sessionView, owner walk.Form, title, errText, url strin
 
 	if url != "" {
 		copyRow(dlg, i18n.T("connect.manual.url"), url)
-		copyRow(dlg, i18n.T("connect.manual.cmd"), downloadCommand(url))
 	}
 
 	hint, _ := walk.NewLabel(dlg)
 	hint.SetName("dim")
 	hint.SetText(i18n.T("connect.manual.hint"))
 
-	var closeBtn *flatButton
-	closeBtn = dialogCloseRow(dlg, i18n.T("common.close"), func() { dlg.Accept() })
-	dlg.Starting().Attach(func() {
-		// 让只读错误框不要一打开就全选高亮。
-		time.AfterFunc(120*time.Millisecond, func() {
-			if dlg.IsDisposed() || closeBtn == nil {
-				return
-			}
-			dlg.Synchronize(func() { closeBtn.SetFocus() })
-		})
-	})
+	row, _ := walk.NewComposite(dlg)
+	hb := walk.NewHBoxLayout()
+	hb.SetMargins(walk.Margins{})
+	hb.SetSpacing(10)
+	row.SetLayout(hb)
+	_ = row.SetMinMaxSize(walk.Size{}, walk.Size{Height: 36})
+	_, _ = walk.NewHSpacer(row)
+	close := func() { dlg.Accept() }
+	_, _ = newFlatButtonSized(row, i18n.T("common.close"), false, 96, 36, close)
+	bindDialogKeys(dlg, close, close)
 	// 内容较长时布局会把对话框压扁，显式锁定尺寸。
-	dlg.SetMinMaxSize(walk.Size{Width: 700, Height: 540}, walk.Size{Width: 700, Height: 540})
+	dlg.SetMinMaxSize(walk.Size{Width: 700, Height: 520}, walk.Size{Width: 700, Height: 520})
 
 	themeAll(dlg, activePalette)
 	s.manualDlg = dlg
@@ -1292,7 +1343,7 @@ func showManualDialog(s *sessionView, owner walk.Form, title, errText, url strin
 	s.manualDlg = nil
 }
 
-// closeManualDialog 连接成功后自动关闭该会话的推送失败兜底对话框（UI 线程调用）。
+// closeManualDialog 连接成功后自动关闭该会话的下载引导对话框（UI 线程调用）。
 func (a *App) closeManualDialog(s *sessionView) {
 	if s != nil && s.manualDlg != nil {
 		s.manualDlg.Accept()
@@ -1300,31 +1351,26 @@ func (a *App) closeManualDialog(s *sessionView) {
 	}
 }
 
-// downloadCommand 生成目标机可直接粘贴执行的一行命令：下载引导版并运行。
-func downloadCommand(url string) string {
-	return `powershell -NoProfile -Command "iwr ` + url +
-		` -OutFile $env:TEMP\FarDesk.exe; Start-Process $env:TEMP\FarDesk.exe"`
-}
-
-// showDownloadDialog 显示受控端下载服务地址（多网卡时逐个列出）与快捷命令。
-func showDownloadDialog(owner walk.Form, urls []string, port int) {
-	dlg, _ := newDialogScaffold(owner, i18n.T("share.title"), 700, 420)
+// showDownloadDialog 显示程序下载页地址（单一地址，按默认路由出口选网卡）。
+// note 为本次场景的补充说明，需要按宽度折行，可为空。
+func showDownloadDialog(owner walk.Form, url, note string) {
+	dlg, _ := newDialogScaffold(owner, i18n.T("share.title"), 700, 400)
 	if dlg == nil {
 		return
 	}
+	if note != "" {
+		dimParagraph(dlg, note, 620)
+	}
 	tip, _ := walk.NewLabel(dlg)
-	tip.SetText(i18n.T("share.tip", "port", strconv.Itoa(port)))
+	tip.SetText(i18n.T("share.tip"))
 
 	card := sectionCard(dlg, "")
-	if len(urls) == 0 {
+	if url == "" {
 		lbl, _ := walk.NewLabel(card)
 		lbl.SetName("dim")
 		lbl.SetText(i18n.T("share.noIP"))
 	} else {
-		for _, u := range urls {
-			copyRow(card, i18n.T("share.url"), u)
-		}
-		copyRow(dlg, i18n.T("share.cmd"), downloadCommand(urls[0]))
+		copyRow(card, i18n.T("share.url"), url)
 	}
 
 	hint, _ := walk.NewLabel(dlg)

@@ -2,8 +2,8 @@
 
 package ui
 
-// 连接前自检：检查受控端/端口、管理员凭据等，
-// 把结论与修复建议写入设备配置；需要注入临时受控端时先展示改动并取得用户确认。
+// 连接前自检：检查对方的配对密码是否已保存、设备端口是否可达，
+// 把结论与修复建议写入设备配置；端口不可达时先展示结论与处理建议再决定是否继续。
 
 import (
 	"log"
@@ -42,8 +42,6 @@ func (a *App) farDeskPreflight(dev devmgr.Device) bool {
 	if keySet {
 		portOpen = tcpReachable(addr, 800*time.Millisecond)
 	}
-	pass, _ := a.devices.Credential(dev)
-	credSet := strings.TrimSpace(dev.AdminUser) != "" && (pass != "" || dev.EmptyPassword)
 
 	pairText := i18n.T("precheck.unset")
 	if keySet {
@@ -57,15 +55,10 @@ func (a *App) farDeskPreflight(dev devmgr.Device) bool {
 			portText = i18n.T("precheck.portClosed", "addr", addr)
 		}
 	}
-	credText := i18n.T("precheck.credAsk")
-	if credSet {
-		credText = i18n.T("precheck.credSaved")
-	}
 
 	summary := strings.Join([]string{
 		i18n.T("precheck.linePair", "value", pairText),
 		i18n.T("precheck.linePort", "value", portText),
-		i18n.T("precheck.lineCred", "value", credText),
 	}, "\n")
 
 	advice := i18n.T("precheck.adviceDirect")

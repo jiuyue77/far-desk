@@ -42,17 +42,18 @@ type Device struct {
 	PasswordEnc   string `json:"passwordEnc,omitempty"`
 	Note          string `json:"note,omitempty"`
 	LastConnected int64  `json:"lastConnected,omitempty"`
-	// Prepared 目标机已由受控端完成远程登录策略设置，直接推送应可成功
+	// Prepared 目标机已由受控端完成远程登录策略设置，下次直连应可成功
 	Prepared bool `json:"prepared,omitempty"`
 	// Hostname 目标机计算机名，多会话时用它关联回连的 agent（多网卡时出口 IP 可能不同）
 	Hostname string `json:"hostname,omitempty"`
-	// DeviceCode 受控端上报的设备码，用于核对目标机；空表示尚未连接或旧版 agent
+	// DeviceCode 目标机设备码（9 位数字）：用户输入后由局域网广播解析出地址，
+	// 也是重连时的身份；空表示该设备只按 IP 连接
 	DeviceCode string `json:"deviceCode,omitempty"`
 	// DisplayIndex 上次使用的显示器序号，连接时自动切到该显示器
 	DisplayIndex int `json:"displayIndex,omitempty"`
-	// ConnectKeyEnc 无人值守配对密码（目标机本机配对密码）密文，DPAPI 加密
+	// ConnectKeyEnc 目标机配对密码密文，DPAPI 加密
 	ConnectKeyEnc string `json:"connectKeyEnc,omitempty"`
-	// CtrlPort 目标机无人值守控制端口，0 表示默认 48733
+	// CtrlPort 目标机设备端口，0 表示默认 48733
 	CtrlPort int `json:"ctrlPort,omitempty"`
 	// LastCheckAt/Summary/Advice 最近一次连接前自检的时间、结论与修复建议
 	LastCheckAt      string `json:"lastCheckAt,omitempty"`
@@ -225,11 +226,16 @@ func (m *Manager) DeleteGroup(id string) error {
 // AddDevice 新增设备；password 非空时按 SaveCredential 决定是否加密保存。
 func (m *Manager) AddDevice(d Device, password string) (Device, error) {
 	d.IP = trim(d.IP)
-	if d.IP == "" {
-		return Device{}, fmt.Errorf("IP 地址不能为空")
+	d.DeviceCode = trim(d.DeviceCode)
+	// 设备码与地址至少有一个：只有设备码时由连接流程广播解析地址。
+	if d.IP == "" && d.DeviceCode == "" {
+		return Device{}, fmt.Errorf("设备码与地址不能同时为空")
 	}
 	if trim(d.Name) == "" {
 		d.Name = d.IP
+		if d.Name == "" {
+			d.Name = d.DeviceCode
+		}
 	}
 	if d.ID == "" {
 		d.ID = newID("d")
@@ -252,11 +258,15 @@ func (m *Manager) AddDevice(d Device, password string) (Device, error) {
 // UpdateDevice 更新设备；passwordChanged 为 true 时用新密码覆盖保存的凭据。
 func (m *Manager) UpdateDevice(d Device, password string, passwordChanged bool) error {
 	d.IP = trim(d.IP)
-	if d.IP == "" {
-		return fmt.Errorf("IP 地址不能为空")
+	d.DeviceCode = trim(d.DeviceCode)
+	if d.IP == "" && d.DeviceCode == "" {
+		return fmt.Errorf("设备码与地址不能同时为空")
 	}
 	if trim(d.Name) == "" {
 		d.Name = d.IP
+		if d.Name == "" {
+			d.Name = d.DeviceCode
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -382,22 +392,6 @@ func (m *Manager) SetHostname(id, hostname string) error {
 	return fmt.Errorf("设备不存在")
 }
 
-// SetDeviceCode 记录受控端上报的设备码。
-func (m *Manager) SetDeviceCode(id, code string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for i := range m.lib.Devices {
-		if m.lib.Devices[i].ID == id {
-			if m.lib.Devices[i].DeviceCode == code {
-				return nil
-			}
-			m.lib.Devices[i].DeviceCode = code
-			return m.save()
-		}
-	}
-	return fmt.Errorf("设备不存在")
-}
-
 // SetCheckReport 保存最近一次连接前自检的结论与修复建议。
 // at 为 RFC3339 时间字符串；summary/advice 为空时表示清空。
 func (m *Manager) SetCheckReport(id, at, summary, advice string) error {
@@ -454,6 +448,23 @@ func (m *Manager) Credential(d Device) (string, error) {
 }
 
 // SetConnectKey 保存设备的无人值守配对密码；空串表示清除。
+// ClearConnectKey 清除已保存的配对密码（用户取消「记住配对密码」时调用）。
+func (m *Manager) ClearConnectKey(id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.lib.Devices {
+		if m.lib.Devices[i].ID != id {
+			continue
+		}
+		if m.lib.Devices[i].ConnectKeyEnc == "" {
+			return nil
+		}
+		m.lib.Devices[i].ConnectKeyEnc = ""
+		return m.save()
+	}
+	return fmt.Errorf("设备不存在")
+}
+
 func (m *Manager) SetConnectKey(id, key string) error {
 	enc, err := store.Protect(strings.TrimSpace(key))
 	if err != nil {

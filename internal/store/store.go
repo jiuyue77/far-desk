@@ -7,11 +7,15 @@
 package store
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"fardesk/internal/proto"
 )
@@ -87,24 +91,27 @@ type Settings struct {
 	ClipTextEnabled  bool   `json:"clipTextEnabled"`
 	ClipFilesEnabled bool   `json:"clipFilesEnabled"`
 	ClipImageEnabled bool   `json:"clipImageEnabled"`
-	PairKey          string `json:"pairKey"`     // 固定配对密码：手动安装的常驻 agent 使用
+	// PairKey 本机配对密码：对方连接本机时必须输入的固定密码，可查看、复制与修改
+	PairKey string `json:"pairKey"`
+	// DeviceCode 本机设备码（9 位数字）：对方输入它即可找到并连接本机
+	DeviceCode string `json:"deviceCode"`
+	// DevicePort 设备端口：接受对方直连的监听端口，默认 48733
+	DevicePort int `json:"devicePort"`
+	// LastConnectCode 上次在连接窗口选择记住的设备码，下次打开自动填入
+	LastConnectCode  string `json:"lastConnectCode,omitempty"`
 	MaxSessions      int    `json:"maxSessions"` // 并发会话上限，默认 4
 	ProbeIntervalSec int    `json:"probeIntervalSec"`
-	// SharePort 受控端下载服务端口（目标机访问 http://IP:端口/d），默认 8010
-	SharePort int `json:"sharePort"`
-	// FirewallPort 已提示过为下载端口放行防火墙的端口号，避免每次启动重复弹 UAC
-	FirewallPort   int  `json:"firewallPort"`
+	// AutoStart 登录 Windows 时自动启动 FarDesk，使本机保持可被连接
+	AutoStart bool `json:"autoStart"`
+	// SharePort 下载服务端口（目标机访问 http://IP:端口），默认 8010
+	SharePort      int  `json:"sharePort"`
 	SaveCredential bool `json:"saveCredential"`
-	AutoCleanup    bool `json:"autoCleanup"`
-	// PermMask 新会话的默认权限位；ApprovalRequired 连接前是否要求目标机确认
-	PermMask         uint32 `json:"perm"`
-	ApprovalRequired bool   `json:"approvalRequired"`
+	// PermMask 新会话的默认权限位
+	PermMask uint32 `json:"perm"`
 	// RateKBps 文件传输限速（KB/s），0 表示不限
 	RateKBps int `json:"rateKBps"`
 	// Conflict 同名冲突策略：rename（默认）/ overwrite / skip
 	Conflict string `json:"conflict"`
-	// InstallDir 受控端在目标机的安装/落地目录，默认 D:\app\FarDesk
-	InstallDir string `json:"installDir"`
 	// EncoderMode 视频编码方式：auto（默认，H.264/H.265 硬件优先，失败回退）/ jpeg（强制 JPEG）
 	EncoderMode string `json:"encoderMode"`
 }
@@ -119,7 +126,7 @@ func DefaultSettings() Settings {
 		Transport:        "auto",
 		FPS:              30,
 		QualityMode:      "balanced",
-		Quality:          90,
+		Quality:          BalanceQualityCap,
 		Resolution:       "native",
 		AudioEnabled:     true,
 		ClipTextEnabled:  true,
@@ -127,16 +134,18 @@ func DefaultSettings() Settings {
 		ClipImageEnabled: true,
 		MaxSessions:      4,
 		ProbeIntervalSec: 10,
+		DevicePort:       proto.DefaultControlPort,
 		SharePort:        8010,
 		SaveCredential:   true,
-		AutoCleanup:      true,
 		PermMask:         proto.PermAll,
-		ApprovalRequired: true,
 		Conflict:         "rename",
-		InstallDir:       `D:\app\FarDesk`,
 		EncoderMode:      "auto",
 	}
 }
+
+// BalanceQualityCap 均衡模式的画质上限：JPEG 质量再往上主要增加码率与
+// 编解码耗时，在无独立显卡的目标机上会直接拖低帧率，画质提升却很有限。
+const BalanceQualityCap = 80
 
 // EffectiveQuality 按画质模式返回实际 JPEG 质量
 func (s Settings) EffectiveQuality() int {
@@ -152,6 +161,9 @@ func (s Settings) EffectiveQuality() int {
 		}
 		return s.Quality
 	default:
+		if s.Quality > BalanceQualityCap {
+			return BalanceQualityCap
+		}
 		return s.Quality
 	}
 }
@@ -173,16 +185,13 @@ func ResolutionSize(v string) (int, int) {
 func LoadSettings() Settings {
 	s := DefaultSettings()
 	_ = LoadJSON("settings.json", &s)
-	// 0.9.1 及更早的配置文件没有 perm / approvalRequired 字段，需补默认值而非零值。
+	// 0.9.1 及更早的配置文件没有 perm 字段，需补默认值而非零值。
 	if path, err := Path("settings.json"); err == nil {
 		if data, err := os.ReadFile(path); err == nil {
 			var raw map[string]json.RawMessage
 			if json.Unmarshal(data, &raw) == nil {
 				if _, ok := raw["perm"]; !ok {
 					s.PermMask = proto.PermAll
-				}
-				if _, ok := raw["approvalRequired"]; !ok {
-					s.ApprovalRequired = true
 				}
 			}
 		}
@@ -215,7 +224,7 @@ func LoadSettings() Settings {
 		s.QualityMode = "balanced"
 	}
 	if s.Quality < 50 || s.Quality > 95 {
-		s.Quality = 90
+		s.Quality = BalanceQualityCap
 	}
 	switch s.Resolution {
 	case "native", "1920x1080", "1280x720", "1024x768":
@@ -233,8 +242,14 @@ func LoadSettings() Settings {
 		s.SharePort == s.ListenPort || s.SharePort == s.DataPort {
 		s.SharePort = 8010
 	}
-	if s.FirewallPort < 0 || s.FirewallPort > 65535 {
-		s.FirewallPort = 0
+	// 设备端口与其它监听端口必须互不相同，否则被连接方会与服务监听抢端口。
+	if s.DevicePort <= 0 || s.DevicePort > 65535 ||
+		s.DevicePort == s.ListenPort || s.DevicePort == s.DataPort || s.DevicePort == s.SharePort {
+		s.DevicePort = proto.DefaultControlPort
+	}
+	// 设备码非法时按未生成处理，由启动流程重新生成，避免留一个无法输入的码。
+	if _, ok := NormalizeDeviceCode(s.DeviceCode); !ok {
+		s.DeviceCode = ""
 	}
 	s.PermMask &= proto.PermAll
 	if s.RateKBps < 0 || s.RateKBps > 1<<20 {
@@ -250,25 +265,50 @@ func LoadSettings() Settings {
 	default:
 		s.EncoderMode = "auto"
 	}
-	s.InstallDir = NormalizeInstallDir(s.InstallDir)
 	return s
-}
-
-// NormalizeInstallDir 规范化受控端安装目录：只接受盘符绝对路径，非法值回退 D:\app\FarDesk。
-func NormalizeInstallDir(dir string) string {
-	dir = strings.Trim(strings.TrimSpace(dir), `"`)
-	dir = strings.TrimRight(dir, `\/`)
-	if len(dir) < 2 || dir[1] != ':' {
-		return `D:\app\FarDesk`
-	}
-	c := dir[0]
-	if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z') {
-		return `D:\app\FarDesk`
-	}
-	return dir
 }
 
 // SaveSettings 保存设置
 func SaveSettings(s Settings) error {
 	return SaveJSON("settings.json", s)
+}
+
+// DeviceCodeLen 设备码位数：9 位数字便于口头告知与手工输入。
+const DeviceCodeLen = 9
+
+// NormalizeDeviceCode 规范化用户输入的设备码：允许带空格或连字符，其余字符非法。
+func NormalizeDeviceCode(code string) (string, bool) {
+	var b strings.Builder
+	for _, r := range code {
+		switch {
+		case r >= '0' && r <= '9':
+			b.WriteRune(r)
+		case r == ' ' || r == '-' || r == '\t':
+		default:
+			return "", false
+		}
+	}
+	out := b.String()
+	if len(out) != DeviceCodeLen {
+		return "", false
+	}
+	return out, true
+}
+
+// GroupDeviceCode 把设备码按 3 位分组，便于阅读与口头核对；非法输入原样返回。
+func GroupDeviceCode(code string) string {
+	norm, ok := NormalizeDeviceCode(code)
+	if !ok {
+		return code
+	}
+	return norm[:3] + " " + norm[3:6] + " " + norm[6:]
+}
+
+// NewDeviceCode 生成 9 位随机设备码；首位非 0，与电话号码等既有编号区分。
+func NewDeviceCode() string {
+	n, err := rand.Int(rand.Reader, big.NewInt(900000000))
+	if err != nil {
+		return fmt.Sprintf("%09d", time.Now().UnixNano()%900000000+100000000)
+	}
+	return strconv.Itoa(100000000 + int(n.Int64()))
 }
