@@ -17,6 +17,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"fardesk/internal/agent"
+	"fardesk/internal/build"
 	"fardesk/internal/deploy"
 	"fardesk/internal/ui"
 )
@@ -54,24 +55,48 @@ func initLog() {
 }
 
 func main() {
-	// 提权子进程：为下载端口添加防火墙放行规则后立即退出（由界面通过 UAC 拉起）。
+	// 提权子进程：为监听端口添加防火墙放行规则后立即退出（由界面通过 UAC 拉起）。
+	// 参数格式：-firewall=tcp=48731,48732,… -firewall=udp=48731,48733,48734；
+	// 裸端口列表按 TCP 处理，兼容旧调用。
+	var tcpPorts, udpPorts []int
+	firewall := false
 	for _, arg := range os.Args[1:] {
-		if strings.HasPrefix(arg, "-firewall=") {
-			port, _ := strconv.Atoi(strings.TrimPrefix(arg, "-firewall="))
-			if err := deploy.AllowFirewall(port); err != nil {
-				os.Exit(1)
+		if !strings.HasPrefix(arg, "-firewall=") {
+			continue
+		}
+		firewall = true
+		spec := strings.TrimPrefix(arg, "-firewall=")
+		protocol := "tcp"
+		if i := strings.IndexByte(spec, '='); i >= 0 {
+			protocol = strings.ToLower(strings.TrimSpace(spec[:i]))
+			spec = spec[i+1:]
+		}
+		for _, item := range strings.Split(spec, ",") {
+			port, err := strconv.Atoi(strings.TrimSpace(item))
+			if err != nil {
+				continue
 			}
-			return
+			if protocol == "udp" {
+				udpPorts = append(udpPorts, port)
+			} else {
+				tcpPorts = append(tcpPorts, port)
+			}
 		}
 	}
-	// 同一个 exe 承担两种角色：带受控端参数（推送/服务拉起），或下载版尾部
-	// 带会话配置时直接作为受控端运行；否则进入主控端界面。
+	if firewall {
+		if err := deploy.AllowFirewall(tcpPorts, udpPorts); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	// 同一个 exe 不区分角色：只有被主界面拉起的会话进程带受控参数，
+	// 其余情况（含双击下载到的程序）一律打开主界面。
 	if agent.IsAgentMode(os.Args[1:]) {
 		agent.Run()
 		return
 	}
 	initLog()
-	log.Printf("FarDesk %s 启动", ui.Version)
+	log.Printf("FarDesk %s+%s 启动", ui.Version, build.Stamp)
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("viewer panic: %v\n%s", r, debug.Stack())
