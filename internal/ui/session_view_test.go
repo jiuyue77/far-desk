@@ -3,9 +3,10 @@
 package ui
 
 import (
+	"syscall"
 	"testing"
 
-	"github.com/lxn/walk"
+	"github.com/lxn/win"
 )
 
 func TestSessionPasswordStaysStableAcrossReconnect(t *testing.T) {
@@ -25,12 +26,24 @@ func TestSessionPasswordStaysStableAcrossReconnect(t *testing.T) {
 
 func TestClickableInfoLabelOpensDetailsOnLeftClick(t *testing.T) {
 	clicks := 0
-	invokeOnLeftClick(walk.LeftButton, func() { clicks++ })
-	if clicks != 1 {
-		t.Fatal("left click did not invoke the info-label action")
+	h := syscall.Handle(0x1234)
+	labelClickMu.Lock()
+	labelClicks[h] = &labelClick{fn: func() { clicks++ }}
+	labelClickMu.Unlock()
+	defer func() {
+		labelClickMu.Lock()
+		delete(labelClicks, h)
+		labelClickMu.Unlock()
+	}()
+
+	if got := labelClickWndProc(h, win.WM_LBUTTONUP, 0, 0); got != 0 {
+		t.Fatalf("WM_LBUTTONUP 返回值 = %d，期望 0", got)
 	}
-	invokeOnLeftClick(walk.RightButton, func() { clicks++ })
 	if clicks != 1 {
-		t.Fatalf("info-label action invoked %d times, want only once for the left click", clicks)
+		t.Fatalf("左键未触发信息栏动作，clicks=%d", clicks)
+	}
+	labelClickWndProc(h, win.WM_MOUSEMOVE, 0, 0)
+	if clicks != 1 {
+		t.Fatalf("鼠标移动不应触发动作，clicks=%d", clicks)
 	}
 }

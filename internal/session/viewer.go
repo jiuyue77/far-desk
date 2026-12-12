@@ -9,7 +9,10 @@ import (
 	"image"
 	"image/draw"
 	"image/jpeg"
+	"image/png"
 	"log"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,10 +26,8 @@ import (
 // Details 连接详情（技术方案 §7.6）
 type Details struct {
 	Hostname string
-	// DeviceCode 受控端上报的设备码，用于核对目标机；旧版 agent 为空
-	DeviceCode string
-	OS         string
-	Agent      string
+	OS       string
+	Agent    string
 	// Caps 双方能力交集；0 表示旧受控端未上报能力位图，门控回退版本判断。
 	Caps        proto.Caps
 	Protocol    string // 实际传输方式：tcp / udp / quic
@@ -67,7 +68,8 @@ type Viewer struct {
 	Hub      *DataHub
 	OnFrame  func(*image.RGBA)
 	OnStatus func(string)
-	OnCursor func(x, y int, visible bool)
+	// OnCursor echo 为 true 表示目标机这次位置变化就是本机下发的鼠标注入的回显。
+	OnCursor func(x, y int, visible, echo bool)
 	// OnClipboard 收到远端剪贴板文本
 	OnClipboard func(string)
 	// OnClipImage 收到远端剪贴板图片（PNG）
@@ -174,7 +176,7 @@ func (v *Viewer) SetMediaStreams(video, audio <-chan proto.FrameConn, cleanup fu
 }
 
 // Handle 处理一个已完成握手的连接，阻塞直到断开。
-// 同一会话只接受一条连接：常驻 agent 与推送 agent 可能同时回连，后到者直接丢弃。
+// 同一会话只接受一条连接：常驻 agent 与下载运行的 agent 可能同时回连，后到者直接丢弃。
 func (v *Viewer) Handle(c proto.FrameConn, hello *proto.Hello) error {
 	defer c.Close()
 	// 媒体令牌在握手阶段登记，重复连接也要注销，避免令牌与交接通道泄漏。
@@ -199,7 +201,6 @@ func (v *Viewer) Handle(c proto.FrameConn, hello *proto.Hello) error {
 
 	base := Details{
 		Hostname:   hello.Hostname,
-		DeviceCode: hello.DeviceCode,
 		OS:         hello.OS,
 		Agent:      hello.Agent,
 		Caps:       hello.Caps,
@@ -332,7 +333,8 @@ func (v *Viewer) readLoop(c proto.FrameConn, st *connStats, dyn *dvc.Hub) error 
 			if f.Type == proto.CursorPos && len(f.Payload) >= 5 && v.OnCursor != nil {
 				x := int(binary.BigEndian.Uint16(f.Payload[0:2]))
 				y := int(binary.BigEndian.Uint16(f.Payload[2:4]))
-				v.OnCursor(x, y, f.Payload[4] != 0)
+				echo := len(f.Payload) >= 6 && f.Payload[5]&proto.CursorFlagEcho != 0
+				v.OnCursor(x, y, f.Payload[4] != 0, echo)
 			}
 		case proto.ChanClip:
 			switch f.Type {
@@ -374,6 +376,9 @@ type videoState struct {
 	canvas        *image.RGBA
 	pending       int
 	decodeStarted time.Time
+	// dumped 每个码流只落盘一帧画面：画面异常（黑块等）时用来区分
+	// 是码流里就有，还是本地绘制加上去的。
+	dumped atomic.Bool
 }
 
 // handleVideoFrame 处理 JPEG 瓦片组帧与 H.264/H.265 码流解码。
@@ -419,6 +424,9 @@ func (v *Viewer) handleVideoFrame(f *proto.Frame, st *connStats, vs *videoState)
 				st.setDecode(float64(time.Since(vs.decodeStarted)) / float64(time.Millisecond))
 			}
 			st.addFrame(vs.canvas.Rect.Dx(), vs.canvas.Rect.Dy())
+			if vs.dumped.CompareAndSwap(false, true) {
+				dumpFrame(vs.canvas)
+			}
 			if v.OnFrame != nil {
 				v.OnFrame(cloneRGBA(vs.canvas))
 			}
@@ -547,7 +555,7 @@ func (v *Viewer) writeLoop(c proto.FrameConn, done <-chan struct{}) {
 func (v *Viewer) detailsLoop(st *connStats, base Details, done <-chan struct{}) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	for {
+	for tick := 1; ; tick++ {
 		select {
 		case <-done:
 			return
@@ -560,6 +568,13 @@ func (v *Viewer) detailsLoop(st *connStats, base Details, done <-chan struct{}) 
 			d.Started = st.started
 			d.Duration = time.Since(st.started)
 			st.apply(&d)
+			// 每 5 秒把受控端上报的推流指标写进日志：帧率上不去时，
+			// 只有采集/编码/解码/丢帧这几项能说明瓶颈在哪一端。
+			if tick%5 == 0 {
+				log.Printf("会话指标 %s %dx%d fps=%.1f(受控端 %.1f) %.0fKB/s 采集=%.1fms 编码=%.1fms 解码=%.1fms 丢帧=%.1f/s q=%d rtt=%.1fms",
+					d.EncodeMode, d.Width, d.Height, d.FPS, d.AgentFPS, d.KBps,
+					d.CaptureMS, d.EncodeMS, d.DecodeMS, d.Drops, d.Quality, d.RTTMS)
+			}
 			v.OnDetails(d)
 		}
 	}
@@ -980,6 +995,23 @@ func (s *connStats) finalize(d *Details) {
 	d.Drops, d.Quality, d.EncodeMode = s.drops, s.quality, s.mode
 	d.Width, d.Height = s.w, s.h
 	d.Bytes = s.totalBytes
+}
+
+// dumpFrame 把一帧解码后的画面写到临时目录。
+// 用于确认画面异常（黑块等）是码流里就有，还是主控端绘制加上去的。
+func dumpFrame(img *image.RGBA) {
+	path := filepath.Join(os.TempDir(), "fardesk-frame.png")
+	f, err := os.Create(path)
+	if err != nil {
+		log.Printf("保存画面失败: %v", err)
+		return
+	}
+	defer f.Close()
+	if err := png.Encode(f, img); err != nil {
+		log.Printf("保存画面失败: %v", err)
+		return
+	}
+	log.Printf("已保存一帧画面: %s", path)
 }
 
 func parseBegin(p []byte) (w, h, count int, err error) {

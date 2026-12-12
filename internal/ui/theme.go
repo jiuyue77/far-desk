@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"sync"
 	"syscall"
-	"time"
 	"unsafe"
 
 	"github.com/lxn/walk"
@@ -263,33 +262,43 @@ func bindTreeHover(tv *walk.TreeView) {
 		info := treeHitTestInfo{point: win.POINT{X: int32(x), Y: int32(y)}}
 		item := win.SendMessage(h, win.TVM_HITTEST, 0, uintptr(unsafe.Pointer(&info)))
 		setTreeHover(h, item)
-		time.AfterFunc(250*time.Millisecond, func() {
-			if tv.IsDisposed() {
-				return
-			}
-			var cursor win.POINT
-			var rect win.RECT
-			if !win.GetCursorPos(&cursor) || !win.GetWindowRect(h, &rect) {
-				return
-			}
-			inside := cursor.X >= rect.Left && cursor.X < rect.Right &&
-				cursor.Y >= rect.Top && cursor.Y < rect.Bottom
-			if !inside {
-				setTreeHover(h, 0)
-			}
-		})
+	})
+	// 离开控件由系统 MouseLeave 通知清理；上一版在每次移动时挂 250ms 定时器，
+	// 鼠标扫过列表会不断叠加定时器并触发整表重绘，看起来就是持续闪烁。
+	installMouseLeaveHandler(h, func() {
+		if !tv.IsDisposed() {
+			setTreeHover(h, 0)
+		}
 	})
 }
 
 func setTreeHover(hwnd win.HWND, item uintptr) {
 	treeNotifyMu.Lock()
-	if treeHoverItems[hwnd] == item {
+	old := treeHoverItems[hwnd]
+	if old == item {
 		treeNotifyMu.Unlock()
 		return
 	}
 	treeHoverItems[hwnd] = item
 	treeNotifyMu.Unlock()
-	win.InvalidateRect(hwnd, nil, false)
+	// 只重绘进入/离开悬停的两行。整棵控件失效会让鼠标扫过时反复重绘整表，
+	// 原生 TreeView 不做双缓冲，看起来就是列表持续闪烁。
+	invalidateTreeItem(hwnd, old)
+	invalidateTreeItem(hwnd, item)
+}
+
+// invalidateTreeItem 失效单个树节点所在整行；节点已不存在时退回整表重绘。
+func invalidateTreeItem(hwnd win.HWND, item uintptr) {
+	if item == 0 || hwnd == 0 {
+		return
+	}
+	// TVM_GETITEMRECT 的 wParam 为 TRUE 时返回整行矩形，lParam 的 RECT.left 传入节点句柄。
+	rc := win.RECT{Left: int32(item)}
+	if win.SendMessage(hwnd, win.TVM_GETITEMRECT, 1, uintptr(unsafe.Pointer(&rc))) == 0 {
+		win.InvalidateRect(hwnd, nil, false)
+		return
+	}
+	win.InvalidateRect(hwnd, &rc, false)
 }
 
 func treeNotifyProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
@@ -308,27 +317,28 @@ func treeNotifyProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
 				treeNotifyMu.Lock()
 				hovered := treeHoverItems[child] == cd.DwItemSpec
 				treeNotifyMu.Unlock()
+				// 整行铺底：原生 TreeView 只重绘文字区域，悬停/选中切换后
+				// 旧底色会残留在文字框外，鼠标扫过时看起来就是一块块闪烁。
+				row := win.RECT{Top: cd.Rc.Top, Bottom: cd.Rc.Bottom}
+				if probe := (win.RECT{Left: int32(cd.DwItemSpec)}); win.SendMessage(
+					nm.HwndFrom, win.TVM_GETITEMRECT, 1, uintptr(unsafe.Pointer(&probe))) != 0 {
+					row = probe
+				}
+				bg, fg := activePalette.Surface, activePalette.Text
 				if cd.UItemState&win.CDIS_SELECTED != 0 {
-					var rc win.RECT
-					win.GetClientRect(nm.HwndFrom, &rc)
-					view.FillRect(windows.Handle(cd.Hdc), 0, int(cd.Rc.Top),
-						int(rc.Right), int(cd.Rc.Bottom-cd.Rc.Top), uint32(treeSelBg))
+					bg, fg = treeSelBg, treeSelText
 					// 清掉选中标志，避免系统再画一层宽度只覆盖文字的底色。
 					cd.UItemState &^= win.CDIS_SELECTED
-					cd.ClrText = win.COLORREF(treeSelText)
-					cd.ClrTextBk = win.COLORREF(treeSelBg)
-					return win.CDRF_NEWFONT
+				} else if hovered {
+					bg = activePalette.Hover
 				}
-				if hovered {
-					var rc win.RECT
-					win.GetClientRect(nm.HwndFrom, &rc)
-					view.FillRect(windows.Handle(cd.Hdc), 0, int(cd.Rc.Top),
-						int(rc.Right), int(cd.Rc.Bottom-cd.Rc.Top), uint32(activePalette.Hover))
-					cd.ClrText = win.COLORREF(activePalette.Text)
-					cd.ClrTextBk = win.COLORREF(activePalette.Hover)
-					return win.CDRF_NEWFONT
-				}
-				return win.CDRF_DODEFAULT
+				var rc win.RECT
+				win.GetClientRect(nm.HwndFrom, &rc)
+				view.FillRect(windows.Handle(cd.Hdc), 0, int(row.Top),
+					int(rc.Right), int(row.Bottom-row.Top), uint32(bg))
+				cd.ClrText = win.COLORREF(fg)
+				cd.ClrTextBk = win.COLORREF(bg)
+				return win.CDRF_NEWFONT
 			}
 		}
 		if prev == 0 {
@@ -550,6 +560,16 @@ func themeWidget(w walk.Window, p themePalette) {
 		removeEditEdges(c.Handle())
 		win.SendMessage(c.Handle(), win.TVM_SETBKCOLOR, 0, uintptr(p.Surface))
 		win.SendMessage(c.Handle(), win.TVM_SETTEXTCOLOR, 0, uintptr(p.Text))
+		// 悬停整行由自定义绘制填充，单缓冲下整表重绘会闪；改用系统自带的双缓冲。
+		win.SendMessage(c.Handle(), win.TVM_SETEXTENDEDSTYLE,
+			win.TVS_EX_DOUBLEBUFFER, win.TVS_EX_DOUBLEBUFFER)
+		// 自定义整行绘制在悬停切换时仍可能露出擦除过程：再加窗口合成，
+		// 由 DWM 整帧离屏绘制后一次贴回，彻底消除残留与闪烁。
+		if ex := win.GetWindowLong(c.Handle(), win.GWL_EXSTYLE); ex&win.WS_EX_COMPOSITED == 0 {
+			win.SetWindowLong(c.Handle(), win.GWL_EXSTYLE, ex|win.WS_EX_COMPOSITED)
+			win.SetWindowPos(c.Handle(), 0, 0, 0, 0, 0,
+				win.SWP_NOMOVE|win.SWP_NOSIZE|win.SWP_NOZORDER|win.SWP_NOACTIVATE|win.SWP_FRAMECHANGED)
+		}
 		// 行高 30、缩进 16、整行选中：贴近现代列表的呼吸感。
 		c.SetItemHeight(walk.IntFrom96DPI(30, c.DPI()))
 		win.SendMessage(c.Handle(), win.TVM_SETINDENT, uintptr(walk.IntFrom96DPI(16, c.DPI())), 0)
@@ -558,6 +578,8 @@ func themeWidget(w walk.Window, p themePalette) {
 		winui.ApplyTheme(uintptr(c.Handle()), p.Dark)
 	case *walk.TableView:
 		c.SetBackground(themeBrush(p.Surface))
+		win.SendMessage(c.Handle(), win.LVM_SETEXTENDEDLISTVIEWSTYLE,
+			win.LVS_EX_DOUBLEBUFFER, win.LVS_EX_DOUBLEBUFFER)
 		winui.ApplyTheme(uintptr(c.Handle()), p.Dark)
 	case *walk.LineEdit:
 		// 只读字段换一层底色，避免与可编辑输入框看起来一样。
@@ -1016,29 +1038,61 @@ func (b *brandWidget) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 	return nil
 }
 
-// 信息栏可点击指标。保留静态控件的主题绘制，直接用 Walk 鼠标事件处理点击。
+// 信息栏可点击指标。Label 是静态控件：SS_NOTIFY 只会把 STN_CLICKED 发给父窗口，
+// Walk 的 MouseUp/MouseMove 事件不会触发，因此直接子类化静态控件自身的窗口过程。
 var handCursor = win.LoadCursor(0, win.MAKEINTRESOURCE(win.IDC_HAND))
+
+type labelClick struct {
+	orig uintptr
+	fn   func()
+}
+
+var (
+	labelClickMu   sync.Mutex
+	labelClickProc uintptr
+	labelClicks    = map[syscall.Handle]*labelClick{}
+)
 
 // makeLabelClickable 让标签可点击，用于底部信息栏的会话指标。
 func makeLabelClickable(label *walk.Label, fn func()) {
 	if label == nil || fn == nil {
 		return
 	}
-	h := win.HWND(label.Handle())
-	style := win.GetWindowLong(h, win.GWL_STYLE)
-	win.SetWindowLong(h, win.GWL_STYLE, style|win.SS_NOTIFY)
-	label.MouseUp().Attach(func(_, _ int, button walk.MouseButton) {
-		invokeOnLeftClick(button, fn)
-	})
-	label.MouseMove().Attach(func(_, _ int, _ walk.MouseButton) {
-		win.SetCursor(handCursor)
-	})
+	h := syscall.Handle(label.Handle())
+	labelClickMu.Lock()
+	defer labelClickMu.Unlock()
+	if st, ok := labelClicks[h]; ok {
+		st.fn = fn
+		return
+	}
+	if labelClickProc == 0 {
+		labelClickProc = syscall.NewCallback(labelClickWndProc)
+	}
+	orig := win.SetWindowLongPtr(win.HWND(h), win.GWLP_WNDPROC, labelClickProc)
+	labelClicks[h] = &labelClick{orig: orig, fn: fn}
 }
 
-func invokeOnLeftClick(button walk.MouseButton, fn func()) {
-	if button == walk.LeftButton && fn != nil {
-		fn()
+func labelClickWndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
+	labelClickMu.Lock()
+	st := labelClicks[hwnd]
+	labelClickMu.Unlock()
+	if st == nil {
+		return win.DefWindowProc(win.HWND(hwnd), msg, wParam, lParam)
 	}
+	switch msg {
+	case win.WM_LBUTTONUP:
+		if st.fn != nil {
+			st.fn()
+		}
+		return 0
+	case win.WM_SETCURSOR:
+		win.SetCursor(handCursor)
+		return 1
+	}
+	if st.orig != 0 {
+		return win.CallWindowProc(st.orig, win.HWND(hwnd), msg, wParam, lParam)
+	}
+	return win.DefWindowProc(win.HWND(hwnd), msg, wParam, lParam)
 }
 
 // barGrip 悬浮工具条左侧的拖动手柄：自绘 2×3 圆点，
@@ -1337,6 +1391,7 @@ var (
 	focusLostHandlers   = map[win.HWND]func(){}
 	focusChangeHandlers = map[win.HWND]func(bool){}
 	mouseLeaveHandlers  = map[win.HWND]func(){}
+	hiddenCursorWindows = map[win.HWND]bool{}
 )
 
 var focusWndProcPtr = syscall.NewCallback(focusWndProc)
@@ -1378,6 +1433,15 @@ func installMouseLeaveHandler(hwnd win.HWND, handler func()) {
 	focusPrevMu.Unlock()
 }
 
+// installHiddenCursor 让控件在客户区不显示系统箭头。
+// 远程画面自己绘制目标机光标，系统箭头停在控制端物理位置会把两者叠在一起。
+func installHiddenCursor(hwnd win.HWND) {
+	installFocusRedraw(hwnd)
+	focusPrevMu.Lock()
+	hiddenCursorWindows[hwnd] = true
+	focusPrevMu.Unlock()
+}
+
 func focusWndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
 	if msg == win.WM_SETFOCUS || msg == win.WM_KILLFOCUS {
 		win.InvalidateRect(hwnd, nil, false)
@@ -1387,13 +1451,22 @@ func focusWndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr) uintptr {
 	onLostFocus := focusLostHandlers[hwnd]
 	onFocusChange := focusChangeHandlers[hwnd]
 	onMouseLeave := mouseLeaveHandlers[hwnd]
+	hideCursor := hiddenCursorWindows[hwnd]
 	if msg == win.WM_NCDESTROY {
 		delete(focusPrev, hwnd)
 		delete(focusLostHandlers, hwnd)
 		delete(focusChangeHandlers, hwnd)
 		delete(mouseLeaveHandlers, hwnd)
+		delete(hiddenCursorWindows, hwnd)
 	}
 	focusPrevMu.Unlock()
+	// 客户区内的光标由自己隐藏：直接把光标句柄置空并返回 TRUE，
+	// 系统就不再设置类光标。不能改用「全透明位图光标」替代——无掩码的
+	// 32bpp 透明位图会被画成一块不透明的黑色方块。
+	if msg == win.WM_SETCURSOR && hideCursor && win.LOWORD(uint32(lParam)) == win.HTCLIENT {
+		win.SetCursor(0)
+		return 1
+	}
 	// 只有登记过离开通知的窗口才需要跟踪，避免给普通控件增加额外消息开销。
 	if msg == win.WM_MOUSEMOVE && onMouseLeave != nil {
 		// 每次进入客户区后系统只发送一次 WM_MOUSELEAVE，需要重新登记。

@@ -32,6 +32,12 @@ const (
 	toastWidth       = 320
 	maxToasts        = 3
 	maxNotifications = 200
+
+	toastLifetime = 4 * time.Second
+	// toastHoverLifetime 悬停时的存活上限：鼠标停在提示上只延后消失，
+	// 不能一直挂着等用户手动关闭。
+	toastHoverLifetime = 8 * time.Second
+	toastHoverStep     = 2 * time.Second
 )
 
 // notification 一条任务中心记录；Toast 与历史共用同一份内容。
@@ -80,6 +86,8 @@ type toastWindow struct {
 	height     int
 	hover      bool
 	closeHover bool
+	// shownAt 首次显示时间，用于悬停时的存活上限。
+	shownAt time.Time
 
 	timer      *time.Timer
 	leaveTimer *time.Timer
@@ -145,7 +153,7 @@ func (a *App) showToast(n notification) {
 		return
 	}
 	dpi := a.mw.DPI()
-	t := &toastWindow{app: a, msg: n}
+	t := &toastWindow{app: a, msg: n, shownAt: time.Now()}
 	t.width = walk.IntFrom96DPI(toastWidth, dpi)
 	t.height = walk.IntFrom96DPI(52, dpi)
 	if n.Detail != "" {
@@ -169,7 +177,7 @@ func (a *App) showToast(n notification) {
 		a.dismissToast(a.toasts[0])
 	}
 	a.layoutToasts()
-	t.arm(4 * time.Second)
+	t.arm(toastLifetime)
 }
 
 func (t *toastWindow) setAlpha(alpha byte) {
@@ -197,8 +205,12 @@ func (a *App) dismissToast(t *toastWindow) {
 		t.leaveTimer.Stop()
 	}
 	if t.hwnd != 0 {
-		win.DestroyWindow(t.hwnd)
+		hwnd := t.hwnd
 		t.hwnd = 0
+		// 置顶分层窗口直接销毁时，下方窗口偶尔收不到重绘消息，屏幕上会留下
+		// 提示的残影；先隐藏再销毁，让被遮住的区域强制重绘。
+		win.ShowWindow(hwnd, win.SW_HIDE)
+		win.DestroyWindow(hwnd)
 	}
 	a.layoutToasts()
 }
@@ -238,7 +250,7 @@ func toastFromHandle(hwnd win.HWND) *toastWindow {
 	return (*toastWindow)(unsafe.Pointer(p))
 }
 
-// arm 安排自动消失；悬停时延后，移开后重新计时。
+// arm 安排自动消失；悬停时延后，移开后重新计时，但整个存活时间不超过上限。
 func (t *toastWindow) arm(d time.Duration) {
 	if t.timer != nil {
 		t.timer.Stop()
@@ -248,8 +260,8 @@ func (t *toastWindow) arm(d time.Duration) {
 			if t.hwnd == 0 {
 				return
 			}
-			if t.hover {
-				t.arm(2 * time.Second)
+			if t.hover && time.Since(t.shownAt) < toastHoverLifetime {
+				t.arm(toastHoverStep)
 				return
 			}
 			t.app.dismissToast(t)
@@ -276,7 +288,7 @@ func (t *toastWindow) hoverPulse() {
 			return
 		}
 		t.hover = false
-		t.arm(2 * time.Second)
+		t.arm(toastHoverStep)
 	}
 	t.leaveTimer = time.AfterFunc(400*time.Millisecond, func() { t.app.ui(check) })
 }

@@ -53,7 +53,21 @@ var (
 	heldMu      sync.Mutex
 	heldKeys    = map[uint16]bool{}
 	heldButtons = map[int]bool{}
+
+	// 最近一次成功注入的鼠标位置（图像坐标），用于区分「注入回显」与「本机用户操作」。
+	lastMu    sync.Mutex
+	lastX     int
+	lastY     int
+	lastValid bool
 )
+
+// LastMove 返回最近一次成功注入的鼠标位置（会话图像坐标）。
+// 目标机光标停在它附近说明这次移动是本机注入的回显，而不是目标机本地有人动了鼠标。
+func LastMove() (x, y int, ok bool) {
+	lastMu.Lock()
+	defer lastMu.Unlock()
+	return lastX, lastY, lastValid
+}
 
 // SendSAS 触发 Ctrl+Alt+Del。调用无返回值，目标机策略 SoftwareSASGeneration
 // 禁止软件 SAS 时不会有任何效果，由调用方在日志中记录。
@@ -114,7 +128,13 @@ func MouseMove(x, y, imgW, imgH int, m Monitor) error {
 		dy:      ny,
 		dwFlags: mouseMove | mouseAbsolute | mouseVirtualDesk,
 	}
-	return send(&in)
+	if err := send(&in); err != nil {
+		return err
+	}
+	lastMu.Lock()
+	lastX, lastY, lastValid = x, y, true
+	lastMu.Unlock()
+	return nil
 }
 
 // MouseButton 先移动再按下/抬起鼠标按键。

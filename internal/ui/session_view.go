@@ -38,13 +38,8 @@ type sessionView struct {
 
 	dev        devmgr.Device
 	user, pass string
-	// sessPass 本次会话的临时连接密码：推送/下载的 agent 使用，常驻 agent 仍用固定配对密码
+	// sessPass 本次会话的临时连接密码：受控端回连时用它完成握手
 	sessPass string
-	// shareKey 会话下载参数标识：多会话并行时下载地址用它区分各自的配置
-	shareKey string
-	agents   []string
-	// remoteDir 本次推送实际使用的目标机目录（安装目录可配置/回退后以推送结果为准）
-	remoteDir string
 
 	permMu sync.Mutex
 	perm   uint32
@@ -85,12 +80,10 @@ type sessionView struct {
 	connMarked bool
 	synced     bool
 
-	lastFrame  atomic.Int64
 	userEnded  atomic.Bool
 	restarting atomic.Bool
 	reconnect  atomic.Int32
 	xferBusy   atomic.Bool
-
 	// 录制：recActive 供 UI 查询，recFrame 保存最新一帧供采样协程编码。
 	recMu     sync.Mutex
 	recStop   chan struct{}
@@ -124,7 +117,6 @@ func newSessionView(app *App, dev devmgr.Device) *sessionView {
 			}
 		},
 		OnFrame: func(img *image.RGBA) {
-			s.lastFrame.Store(time.Now().UnixNano())
 			if s.remote != nil {
 				s.remote.setImage(img)
 			}
@@ -132,9 +124,9 @@ func newSessionView(app *App, dev devmgr.Device) *sessionView {
 				s.recFrame.Store(img)
 			}
 		},
-		OnCursor: func(x, y int, visible bool) {
+		OnCursor: func(x, y int, visible, echo bool) {
 			if s.remote != nil {
-				s.remote.setCursor(x, y, visible)
+				s.remote.setCursor(x, y, visible, echo)
 			}
 		},
 		OnClipboard: func(text string) {
@@ -337,18 +329,11 @@ func (s *sessionView) createUI(stage *walk.Composite) error {
 	return nil
 }
 
-// sessPassword 返回本会话临时连接密码（推送/下载的 agent 使用）。
+// sessPassword 返回本会话临时连接密码（下载运行的 agent 使用）。
 func (s *sessionView) sessPassword() string {
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
 	return s.sessPass
-}
-
-// shareKeyValue 返回本会话的下载参数标识（多会话并行时隔离下载配置）。
-func (s *sessionView) shareKeyValue() string {
-	s.connMu.Lock()
-	defer s.connMu.Unlock()
-	return s.shareKey
 }
 
 // audit 记录一条本会话的审计事件。
@@ -442,9 +427,8 @@ func (s *sessionView) setPlaceholder(text string) {
 }
 
 // connectPromptDelay 进入「等待回连」阶段后多久仍未回连就弹出下载提示。
-// 注意：不计入受控端下发耗时（SMB 拷贝 + 服务创建可能超过 20 秒），
-// 否则会在仍在部署时误报连接失败，诱导用户取消后产生陈旧 agent 反复回连。
-const connectPromptDelay = 25 * time.Second
+// 从受控端下发完成后开始计时；超时后不再干等，直接引导在目标机手动运行受控端。
+const connectPromptDelay = 10 * time.Second
 
 // startConnect 发起会话：登记连接参数、下发部署并等待 agent 回连。
 func (s *sessionView) startConnect(user, pass string) {
@@ -455,67 +439,44 @@ func (s *sessionView) startConnect(user, pass string) {
 		return
 	}
 	s.connMu.Unlock()
-	// 单 exe 分发：推送的就是当前程序（或内嵌的另一架构版本），无需预检本地 agent 文件。
+	// 单 exe 分发：目标机下载的就是当前程序，无需预检本地 agent 文件。
 
 	s.connMu.Lock()
 	s.user, s.pass = user, pass
 	s.sessionPasswordLocked()
-	// shareKey 仅用于区分并行会话的下载参数，不承担认证作用。
-	s.shareKey = xfer.NewToken()[:12]
 	sessPass := s.sessPass
-	shareKey := s.shareKey
 	s.connecting = true
 	s.connMarked = false
 	s.synced = false
-	s.agents = nil
-	s.remoteDir = ""
 	s.promptShown = false
 	dev := s.dev
 	s.connMu.Unlock()
 	s.userEnded.Store(false)
 
-	app.setStatus(i18n.T("status.deploying", "ip", s.dev.IP))
+	app.setStatus(i18n.T("status.connecting", "ip", s.dev.IP))
 	s.setPlaceholder(i18n.T("status.connecting", "ip", s.dev.IP))
 	app.showSessionWindow(s)
 	app.updateActions()
-	log.Printf("开始连接 %s（下发受控端）", s.dev.IP)
+	log.Printf("开始连接 %s", s.dev.IP)
 
 	localIP := deploy.LocalIPFor(s.dev.IP)
 	if localIP == "" {
-		localIP = deploy.LocalIPv4()
-	}
-	viewerAddr := net.JoinHostPort(localIP, fmt.Sprint(app.settings.ListenPort))
-	if app.share != nil {
-		app.share.SetSession(s.dev.IP, shareKey, viewerAddr, sessPass, app.settings.Transport,
-			app.settings.FPS, app.settings.EffectiveQuality())
-	}
-
-	opts := deploy.Options{
-		LocalIP:   localIP,
-		Port:      app.settings.ListenPort,
-		Password:  sessPass,
-		FPS:       app.settings.FPS,
-		Quality:   app.settings.EffectiveQuality(),
-		Mode:      app.settings.Transport,
-		RemoteDir: app.settings.InstallDir,
-		Approval:  "ask",
-	}
-	opts.OnStage = func(stage string) {
+		// 没有可用地址时受控端也回连不到本机，直接给出原因而不是干等。
+		log.Printf("未找到可达的本机地址，无法连接 %s", s.dev.IP)
 		app.ui(func() {
 			s.connMu.Lock()
-			on := s.connecting
+			s.connecting = false
 			s.connMu.Unlock()
-			if on {
-				app.setStatus(i18n.T("status.push."+stage, "ip", s.dev.IP))
-			}
+			app.setStatus(i18n.T("status.noLocalIP"))
+			app.updateActions()
 		})
+		return
 	}
-	if !app.settings.ApprovalRequired {
-		opts.Approval = "always"
-	}
+	viewerAddr := net.JoinHostPort(localIP, fmt.Sprint(app.settings.ListenPort))
 
 	go func() {
-		// 目标机已开启无人值守时优先直连：固定配对密码鉴权，无需登录、无需人工确认。
+		// 已保存配对密码的设备直接按地址与密码连接；没有密码说明还没配过，
+		// 引导用户回到「连接设备」按设备码填写，而不是在这里猜地址与口令。
 		if key := dev.ConnectKey; key != "" {
 			port := dev.CtrlPort
 			if port <= 0 || port > 65535 {
@@ -529,131 +490,56 @@ func (s *sessionView) startConnect(user, pass string) {
 					app.setStatus(i18n.T("status.direct", "ip", dev.IP))
 				}
 			})
-			log.Printf("尝试直连 %s:%d（无人值守）", dev.IP, port)
-			derr := agent.DirectConnect(dev.IP, port, key, viewerAddr, sessPass,
+			log.Printf("尝试直连 %s:%d", dev.IP, port)
+			// 旧版本记录的是 8 位字母数字码，不是现在的 9 位设备码；
+			// 这种记录不参与核对（连到对方后由对方上报的码无法比较），仍按地址连接。
+			code := ""
+			if norm, valid := store.NormalizeDeviceCode(dev.DeviceCode); valid {
+				code = norm
+			}
+			derr := agent.DirectConnect(dev.IP, port, key, code, viewerAddr, sessPass,
 				app.settings.Transport, app.settings.FPS, app.settings.EffectiveQuality())
 			if derr == nil {
-				log.Printf("直连 %s 成功，等待目标机会话回连", dev.IP)
-				s.waitConnectedFor(app)
+				log.Printf("直连 %s 成功，等待对方会话回连", dev.IP)
+				// 对方还要拉起会话进程，回连计时从直连成功这一刻重新开始。
+				s.waitConnectedFor(app, time.Now().Add(connectPromptDelay))
 				return
 			}
 			if app.closing.Load() {
 				return
 			}
 			log.Printf("直连 %s 失败: %v", dev.IP, derr)
-			// 配对码方式只用配对密码鉴权：没有管理员凭据时不提示输入账号，
-			// 直接给出引导版下载/配对提示；有凭据才降级为「自动安装」的 SMB 推送。
-			if user == "" && pass == "" {
-				app.ui(func() {
-					s.showDownloadPrompt(i18n.T("connect.pairFailedTitle"),
-						i18n.T("connect.pairFailedText", "err", derr.Error()))
-				})
-				s.waitConnectedFor(app)
-				return
-			}
-			log.Printf("直连 %s 失败，改用自动安装（SMB 推送）: %v", dev.IP, derr)
-		}
-
-		// 推送需要管理员凭据；只有配对密码（未保存管理员密码）时在这里补一次输入。
-		if user == "" {
-			var u, p string
-			var ok bool
-			app.mw.Synchronize(func() {
-				u, p, ok = showCredentials(app.mw, dev.IP, user)
-			})
-			if !ok {
-				app.ui(func() {
-					if !app.closing.Load() {
-						s.showManual(errors.New(i18n.T("connect.needCredential")))
-					}
-				})
-				return
-			}
-			user, pass = u, p
-			s.connMu.Lock()
-			s.user, s.pass = user, pass
-			s.connMu.Unlock()
-			if dev.SaveCredential {
-				saved := dev
-				saved.AdminUser = user
-				if serr := app.devices.UpdateDevice(saved, pass, true); serr != nil {
-					log.Printf("保存目标机凭据失败: %v", serr)
-				} else {
-					app.ui(func() { app.refreshTree() })
-				}
-			}
-		}
-
-		var res deploy.Result
-		var pushErr error
-		for attempt := 0; ; attempt++ {
-			log.Printf("下发受控端到 %s（第 %d 次）", dev.IP, attempt+1)
-			res, pushErr = deploy.Push(deploy.Target{IP: dev.IP, User: user, Password: pass}, opts)
-			if pushErr == nil {
-				log.Printf("受控端已下发到 %s：%s", dev.IP, res.RemoteDir)
-				break
-			}
-			log.Printf("下发受控端到 %s 失败: %v", dev.IP, pushErr)
-			// 凭据/账户策略问题先让用户改凭据重试，不要直接掉到“手动运行 agent”。
-			var ae *deploy.AuthError
-			if !errors.As(pushErr, &ae) || (ae.Code != 1326 && ae.Code != 1327) ||
-				attempt >= 2 || app.closing.Load() {
-				break
-			}
-			var u, p string
-			var ok bool
-			app.mw.Synchronize(func() {
-				walk.MsgBox(app.mw, i18n.T("connect.credentials.title", "ip", dev.IP),
-					pushErr.Error(), walk.MsgBoxIconWarning|walk.MsgBoxOK)
-				u, p, ok = showCredentials(app.mw, dev.IP, user)
-			})
-			if !ok {
-				break
-			}
-			user, pass = u, p
-			s.connMu.Lock()
-			s.user, s.pass = user, pass
-			s.connMu.Unlock()
-			if dev.SaveCredential {
-				saved := dev
-				saved.AdminUser = user
-				if serr := app.devices.UpdateDevice(saved, pass, true); serr != nil {
-					log.Printf("保存目标机凭据失败: %v", serr)
-				} else {
-					app.ui(func() { app.refreshTree() })
-				}
-			}
-		}
-		if pushErr != nil {
 			app.ui(func() {
 				s.connMu.Lock()
 				still := s.connecting
 				s.connMu.Unlock()
-				if !still {
-					return
+				if still {
+					s.showDownloadPrompt(i18n.T("connect.directFailedTitle"),
+						i18n.T("connect.directFailedText", "err", derr.Error()))
 				}
-				s.showManual(pushErr)
 			})
-		} else {
-			s.connMu.Lock()
-			s.agents = res.Agents
-			s.remoteDir = res.RemoteDir
-			s.connMu.Unlock()
-			if len(res.Notes) > 0 {
-				notes := strings.Join(res.Notes, "；")
-				app.ui(func() { app.setStatus(i18n.T("status.policyFixed", "items", notes)) })
-			}
+			s.waitConnectedFor(app, time.Now().Add(connectPromptDelay))
+			return
 		}
 
-		s.waitConnectedFor(app)
+		// 设备还没保存配对密码：给出下载地址与「连接设备」入口说明。
+		log.Printf("设备 %s 未配置配对密码，提供下载地址", dev.IP)
+		app.ui(func() {
+			s.connMu.Lock()
+			still := s.connecting
+			s.connMu.Unlock()
+			if still {
+				s.showManual(errors.New(i18n.T("connect.noPairKey")))
+			}
+		})
+		s.waitConnectedFor(app, time.Now().Add(connectPromptDelay))
 	}()
 }
 
 // waitConnectedFor 等待目标机回连或用户取消。
 // 期间不能把 connecting 置 false，否则迟到的 agent 会被 matchSession 当成「未知来源」拒绝。
-// 兜底提示从进入本阶段开始计时：此前的下发耗时不应算作等待超时。
-func (s *sessionView) waitConnectedFor(app *App) {
-	deadline := time.Now().Add(connectPromptDelay)
+// deadline 由 startConnect 按点击连接的时刻计算，下发耗时同样计入等待。
+func (s *sessionView) waitConnectedFor(app *App, deadline time.Time) {
 	prompted := false
 	lastSec := -1
 	for !s.viewer.IsActive() && !app.closing.Load() {
@@ -687,24 +573,40 @@ func (s *sessionView) waitConnectedFor(app *App) {
 	}
 }
 
-// showManual 推送失败时的兜底提示（UI 线程调用）。
+// showManual 目标机未运行受控端时的下载引导（UI 线程调用）。
 func (s *sessionView) showManual(cause error) {
 	s.showDownloadPrompt(i18n.T("connect.manual.title"),
 		i18n.T("connect.manual.text", "err", cause.Error()))
 }
 
 // showDownloadPrompt 显示内网下载兜底窗口；已连接、已取消或本次已提示过时跳过。
-// 只在 UI 线程调用。
+// downloadURL 会做一次本地可达性自检，因此放到后台计算，避免卡住界面。
 func (s *sessionView) showDownloadPrompt(title, message string) {
+	s.connMu.Lock()
+	ok := s.connecting && !s.promptShown
+	if ok {
+		s.promptShown = true
+	}
+	s.connMu.Unlock()
+	if !ok || s.userEnded.Load() || s.viewer.IsActive() {
+		return
+	}
+	go func() {
+		url := s.downloadURL()
+		s.app.ui(func() { s.showDownloadPromptUI(title, message, url) })
+	}()
+}
+
+// showDownloadPromptUI 在界面线程显示已算好地址的下载引导窗口。
+func (s *sessionView) showDownloadPromptUI(title, message, url string) {
 	app := s.app
 	s.connMu.Lock()
 	connecting := s.connecting
 	s.connMu.Unlock()
-	if !connecting || s.userEnded.Load() || s.viewer.IsActive() || s.promptShown {
+	// 自检期间可能已经连上或用户已取消，这里再确认一次。
+	if !connecting || s.userEnded.Load() || s.viewer.IsActive() {
 		return
 	}
-	s.promptShown = true
-	url := s.manualURL()
 	if url == "" {
 		walk.MsgBox(app.mw, title, message, walk.MsgBoxIconWarning|walk.MsgBoxOK)
 	} else {
@@ -719,30 +621,31 @@ func (s *sessionView) showDownloadPrompt(title, message string) {
 	}
 }
 
-// manualURL 生成目标机可直接输入的短下载地址（http://IP:端口/d）。
-// 会话参数按下载方 IP 匹配，地址里不再附带随机 key，方便手工输入。
-func (s *sessionView) manualURL() string {
+// downloadURL 生成目标机可直接输入的下载地址（http://IP:端口/d）。
+// 只给一个地址：按到目标机的路由选出口地址，并自检一次，不通就不给死地址。
+func (s *sessionView) downloadURL() string {
 	app := s.app
 	if app.share == nil {
 		return ""
 	}
-	localIP := deploy.LocalIPFor(s.dev.IP)
-	if localIP == "" {
-		localIP = deploy.LocalIPv4()
-	}
+	s.connMu.Lock()
+	ip := s.dev.IP
+	s.connMu.Unlock()
+	localIP := deploy.LocalIPFor(ip)
 	if localIP == "" {
 		return ""
 	}
-	viewerAddr := net.JoinHostPort(localIP, fmt.Sprint(app.settings.ListenPort))
-	key := s.shareKeyValue()
-	app.share.SetSession(s.dev.IP, key, viewerAddr, s.sessPassword(), app.settings.Transport,
-		app.settings.FPS, app.settings.EffectiveQuality())
 	if !app.share.Started() {
 		if _, err := app.share.Start(app.settings.SharePort); err != nil {
+			log.Printf("下载服务启动失败: %v", err)
 			return ""
 		}
 	}
-	return app.share.URL(localIP)
+	if !app.share.Reachable(localIP) {
+		log.Printf("下载地址 %s 自检失败，不展示", app.share.PageURL(localIP))
+		return ""
+	}
+	return app.share.PageURL(localIP)
 }
 
 // markConnected 首次收到会话统计时标记设备已连接，并补发一次会话设置。
@@ -763,13 +666,6 @@ func (s *sessionView) markConnected() {
 		if err := app.devices.SetHostname(dev.ID, d.Hostname); err == nil {
 			s.connMu.Lock()
 			s.dev.Hostname = d.Hostname
-			s.connMu.Unlock()
-		}
-	}
-	if d.DeviceCode != "" && !strings.EqualFold(d.DeviceCode, dev.DeviceCode) {
-		if err := app.devices.SetDeviceCode(dev.ID, d.DeviceCode); err == nil {
-			s.connMu.Lock()
-			s.dev.DeviceCode = d.DeviceCode
 			s.connMu.Unlock()
 		}
 	}
@@ -909,9 +805,7 @@ func (s *sessionView) onEnd(d session.Details, err error) {
 	app := s.app
 	userEnded := s.userEnded.Load()
 	s.connMu.Lock()
-	dev, user, pass, agents, remoteDir := s.dev, s.user, s.pass, s.agents, s.remoteDir
-	s.agents = nil
-	s.remoteDir = ""
+	dev, user, pass := s.dev, s.user, s.pass
 	s.connecting = false
 	s.connMarked = false
 	s.synced = false
@@ -1011,9 +905,6 @@ func (s *sessionView) onEnd(d session.Details, err error) {
 		return
 	}
 
-	if app.settings.AutoCleanup && len(agents) > 0 && dev.ID != "" {
-		go deploy.Cleanup(deploy.Target{IP: dev.IP, User: user, Password: pass}, remoteDir, agents)
-	}
 }
 
 // restart 用相同凭据重建会话：已连接时先断开，断开回调里再重新发起。

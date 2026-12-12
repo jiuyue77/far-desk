@@ -24,17 +24,21 @@ var (
 	user32 = windows.NewLazySystemDLL("user32.dll")
 	gdi32  = windows.NewLazySystemDLL("gdi32.dll")
 
-	procFillRect          = user32.NewProc("FillRect")
-	procSetStretchBltMode = gdi32.NewProc("SetStretchBltMode")
-	procStretchDIBits     = gdi32.NewProc("StretchDIBits")
-	procCreateSolidBrush  = gdi32.NewProc("CreateSolidBrush")
-	procCreatePen         = gdi32.NewProc("CreatePen")
-	procSelectObject      = gdi32.NewProc("SelectObject")
-	procDeleteObject      = gdi32.NewProc("DeleteObject")
-	procPolygon           = gdi32.NewProc("Polygon")
-	procPolyline          = gdi32.NewProc("Polyline")
-	procMoveToEx          = gdi32.NewProc("MoveToEx")
-	procLineTo            = gdi32.NewProc("LineTo")
+	procFillRect           = user32.NewProc("FillRect")
+	procSetStretchBltMode  = gdi32.NewProc("SetStretchBltMode")
+	procStretchDIBits      = gdi32.NewProc("StretchDIBits")
+	procCreateSolidBrush   = gdi32.NewProc("CreateSolidBrush")
+	procCreatePen          = gdi32.NewProc("CreatePen")
+	procSelectObject       = gdi32.NewProc("SelectObject")
+	procDeleteObject       = gdi32.NewProc("DeleteObject")
+	procPolygon            = gdi32.NewProc("Polygon")
+	procPolyline           = gdi32.NewProc("Polyline")
+	procMoveToEx           = gdi32.NewProc("MoveToEx")
+	procLineTo             = gdi32.NewProc("LineTo")
+	procCreateCompatibleDC = gdi32.NewProc("CreateCompatibleDC")
+	procCreateDIBSection   = gdi32.NewProc("CreateDIBSection")
+	procDeleteDC           = gdi32.NewProc("DeleteDC")
+	procBitBlt             = gdi32.NewProc("BitBlt")
 )
 
 // Point 客户区坐标点（供折线/图标绘制使用）。
@@ -68,6 +72,9 @@ type bitmapInfoHeader struct {
 
 const (
 	biBitfields = 3
+	// biHeaderSize 是 BITMAPINFOHEADER 本身的长度；bitmapInfoHeader 末尾
+	// 追加的三个颜色掩码只在 BI_BITFIELDS 下有效，BI_RGB 时不应计入。
+	biHeaderSize = 40
 )
 
 // geom 图像在客户区内等比居中后的位置与尺寸
@@ -127,6 +134,79 @@ func drawImageAt(hdc windows.Handle, img *image.RGBA, g geom) {
 		dibRGBColors,
 		srcCopy,
 	)
+}
+
+// FrameCache 缓存按客户区尺寸缩放后的画面。
+// 主控端的光标移动会以 100Hz 触发重绘，若每次重绘都重新缩放整幅画面，
+// UI 线程会被占满、视频帧被挤掉；缓存后只有换帧或改变尺寸时才缩放一次。
+type FrameCache struct {
+	dc   windows.Handle
+	bmp  windows.Handle
+	prev uintptr
+	w, h int
+	src  *image.RGBA
+	g    Geom
+}
+
+// Draw 把 img 按 g 绘制到 hdc；同一帧且客户区尺寸未变时复用上次的缩放结果。
+func (c *FrameCache) Draw(hdc windows.Handle, img *image.RGBA, g Geom, cw, ch int, bg uint32) {
+	if img == nil || !g.Valid() || cw <= 0 || ch <= 0 {
+		return
+	}
+	if c.dc == 0 || c.w != cw || c.h != ch {
+		c.Release()
+		if !c.alloc(hdc, cw, ch) {
+			drawImageAt(hdc, img, g.geom())
+			return
+		}
+		c.src = nil
+	}
+	if c.src != img || c.g != g {
+		FillRect(c.dc, 0, 0, cw, ch, bg)
+		drawImageAt(c.dc, img, g.geom())
+		c.src, c.g = img, g
+	}
+	_, _, _ = procBitBlt.Call(uintptr(hdc), 0, 0, uintptr(cw), uintptr(ch),
+		uintptr(c.dc), 0, 0, srcCopy)
+}
+
+// alloc 建立客户区大小的 32 位内存位图，供重复拷贝。
+func (c *FrameCache) alloc(hdc windows.Handle, w, h int) bool {
+	dc, _, _ := procCreateCompatibleDC.Call(uintptr(hdc))
+	if dc == 0 {
+		return false
+	}
+	// biSize 只报 BITMAPINFOHEADER 本身：BI_RGB 不使用追加的颜色掩码。
+	bi := bitmapInfoHeader{
+		biSize:     biHeaderSize,
+		biWidth:    int32(w),
+		biHeight:   int32(-h),
+		biPlanes:   1,
+		biBitCount: 32,
+	}
+	var bits unsafe.Pointer
+	bmp, _, _ := procCreateDIBSection.Call(dc, uintptr(unsafe.Pointer(&bi)), dibRGBColors,
+		uintptr(unsafe.Pointer(&bits)), 0, 0)
+	if bmp == 0 {
+		_, _, _ = procDeleteDC.Call(dc)
+		return false
+	}
+	prev, _, _ := procSelectObject.Call(dc, bmp)
+	c.dc, c.bmp, c.prev, c.w, c.h = windows.Handle(dc), windows.Handle(bmp), prev, w, h
+	return true
+}
+
+// Release 释放缓存的内存位图；控件销毁前调用，避免大块 GDI 对象滞留。
+func (c *FrameCache) Release() {
+	if c.dc == 0 {
+		return
+	}
+	if c.prev != 0 {
+		_, _, _ = procSelectObject.Call(uintptr(c.dc), c.prev)
+	}
+	_, _, _ = procDeleteObject.Call(uintptr(c.bmp))
+	_, _, _ = procDeleteDC.Call(uintptr(c.dc))
+	*c = FrameCache{}
 }
 
 // drawCursor 在缩放过后的图像坐标处绘制箭头光标（不烧进远程画面）

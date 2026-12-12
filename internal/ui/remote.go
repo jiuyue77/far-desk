@@ -16,7 +16,6 @@ import (
 
 const wsTabStop = 0x00010000
 const remoteMouseMoveInterval = 8 * time.Millisecond
-const cursorPredictionGrace = 100 * time.Millisecond
 
 // remoteView 远程画面自绘控件：绘制视频帧、本地光标，并把键鼠事件转发给受控端。
 type remoteView struct {
@@ -30,13 +29,21 @@ type remoteView struct {
 	visible     bool
 	placeholder string
 
-	lastMove    time.Time // 上次上报受控端的时间
-	lastPredict time.Time // 上次本地预测光标的时间
-	lastPaint   time.Time // 上次因预测触发重绘的时间
-	pendingX    int
-	pendingY    int
-	pending     bool
-	flushTimer  *time.Timer
+	lastMove  time.Time // 上次上报受控端的时间
+	lastPaint time.Time // 上次因预测触发重绘的时间
+	pendingX  int
+	pendingY  int
+	pending   bool
+	// physX/physY 上次实际观察到的本地指针位置（图像坐标）。
+	// 只有本地指针真的移动了才下发：位置没变的重复鼠标消息会把目标机光标反复拽回。
+	physX      int
+	physY      int
+	physValid  bool
+	flushTimer *time.Timer
+
+	// cache 保存按客户区尺寸缩放后的画面：光标移动会高频重绘，
+	// 每次重绘都重新缩放整幅画面会把 UI 线程占满，视频帧反而被挤掉。
+	cache view.FrameCache
 }
 
 func newRemoteView(parent walk.Container, sess *sessionView) (*remoteView, error) {
@@ -49,9 +56,17 @@ func newRemoteView(parent walk.Container, sess *sessionView) (*remoteView, error
 	// 双缓冲：光标移动会触发重绘，单缓冲重绘会先填背景再贴图，肉眼可见闪烁。
 	cw.SetPaintMode(walk.PaintBuffered)
 	cw.SetInvalidatesOnResize(true)
+	// 隐藏系统箭头：画面上只保留目标机的真实光标（本地预测 + 回传校正），
+	// 否则系统箭头永远停在控制端鼠标位置，看起来像「目标机鼠标不动」。
+	installHiddenCursor(cw.Handle())
 	installFocusLostHandler(cw.Handle(), rv.sess.sendReleaseAll)
 
 	cw.MouseMove().Attach(func(x, y int, button walk.MouseButton) {
+		// 滚轮与键盘消息只投递给焦点窗口：焦点落在会话窗口其他控件上时
+		// 先把焦点交回画面，否则滚轮会滚到别的控件上，画面毫无反应。
+		if f := win.GetFocus(); f != 0 && f != cw.Handle() {
+			_ = cw.SetFocus()
+		}
 		// 全屏时鼠标移到画面顶部唤出工具条（mstsc 的连接栏交互）；
 		// 这一段属于本机界面，不再把光标送到受控端顶部。
 		if rv.sess.app.sessionHotZone(cw, y) {
@@ -72,7 +87,13 @@ func newRemoteView(parent walk.Container, sess *sessionView) (*remoteView, error
 		if delta == 0 {
 			return
 		}
-		if mx, my, ok := rv.toImage(x, y); ok {
+		// Walk 把 WM_MOUSEWHEEL 的 lParam 原样交给事件，而该坐标是屏幕坐标；
+		// 不换算成客户区坐标会被 toImage 判为画面外，滚轮事件整条丢失。
+		pt := win.POINT{X: int32(x), Y: int32(y)}
+		if !win.ScreenToClient(cw.Handle(), &pt) {
+			return
+		}
+		if mx, my, ok := rv.toImage(int(pt.X), int(pt.Y)); ok {
 			rv.sess.sendMouseWheel(mx, my, delta)
 		}
 	})
@@ -96,6 +117,7 @@ func newRemoteView(parent walk.Container, sess *sessionView) (*remoteView, error
 func (rv *remoteView) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 	hdc := windows.Handle(canvas.HDC())
 	cb := rv.ClientBoundsPixels()
+	cw, ch := int(cb.Width), int(cb.Height)
 
 	rv.mu.Lock()
 	img := rv.img
@@ -104,19 +126,16 @@ func (rv *remoteView) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 	rv.mu.Unlock()
 
 	p := activePalette
-	view.FillRect(hdc, 0, 0, int(cb.Width), int(cb.Height), uint32(p.VideoBg))
 	if img == nil || img.Rect.Dx() <= 0 || img.Rect.Dy() <= 0 {
+		view.FillRect(hdc, 0, 0, cw, ch, uint32(p.VideoBg))
 		size := 16 * canvas.DPI() / 96
-		view.DrawTextCentered(hdc, 0, 0, int(cb.Width), int(cb.Height), size, placeholder, uint32(p.Placeholder))
+		view.DrawTextCentered(hdc, 0, 0, cw, ch, size, placeholder, uint32(p.Placeholder))
 		return nil
 	}
-	g := view.FitGeom(int(cb.Width), int(cb.Height), img.Rect.Dx(), img.Rect.Dy())
-	g.DrawImage(hdc, img)
-	// 系统箭头落在视频上时就是指针本身；再叠加绘制的远程光标会因帧率低于
-	// 系统光标刷新率而在移动时出现「两个鼠标」的拖影，此时只保留系统箭头。
-	if !rv.localPointerOnVideo() {
-		g.DrawCursor(hdc, cx, cy, vis)
-	}
+	g := view.FitGeom(cw, ch, img.Rect.Dx(), img.Rect.Dy())
+	// 只有在帧或客户区尺寸变化时才重新缩放；光标移动引起的重绘只做位块拷贝。
+	rv.cache.Draw(hdc, img, g, cw, ch, uint32(p.VideoBg))
+	g.DrawCursor(hdc, cx, cy, vis)
 
 	rv.mu.Lock()
 	rv.geom = g
@@ -124,13 +143,9 @@ func (rv *remoteView) paint(canvas *walk.Canvas, bounds walk.Rectangle) error {
 	return nil
 }
 
-// localPointerOnVideo 判断系统鼠标指针当前是否落在视频控件上。
-func (rv *remoteView) localPointerOnVideo() bool {
-	var pt win.POINT
-	if !win.GetCursorPos(&pt) {
-		return false
-	}
-	return win.WindowFromPoint(pt) == rv.Handle()
+// releaseCache 释放缩放帧缓存，由关闭会话时的 UI 线程调用。
+func (rv *remoteView) releaseCache() {
+	rv.cache.Release()
 }
 
 // setImage 更新待绘制帧（会话协程调用，线程安全）。
@@ -142,12 +157,18 @@ func (rv *remoteView) setImage(img *image.RGBA) {
 }
 
 // setCursor 更新远程光标位置与可见性（会话协程调用）。
-// 本地刚移动过鼠标时忽略远端回传：那条消息携带的是 RTT 之前的位置，
-// 以本地预测为准，否则箭头会被旧位置拉回去，产生「慢半拍」的观感。
-func (rv *remoteView) setCursor(x, y int, visible bool) {
+// echo 表示这次位置变化就是本机刚下发的鼠标注入在目标机上的回显，
+// 本地预测已经在同一处，只同步可见性；否则说明目标机本地有人动了鼠标，
+// 位置立即跟随，避免控制端把目标机光标反复拽回。
+func (rv *remoteView) setCursor(x, y int, visible, echo bool) {
 	rv.mu.Lock()
-	if time.Since(rv.lastPredict) < cursorPredictionGrace {
+	if echo {
+		changed := visible != rv.visible
+		rv.visible = visible
 		rv.mu.Unlock()
+		if changed {
+			rv.Invalidate()
+		}
 		return
 	}
 	if rv.cx == x && rv.cy == y && rv.visible == visible {
@@ -175,7 +196,8 @@ func (rv *remoteView) reset() {
 	rv.mu.Lock()
 	rv.img = nil
 	rv.visible = false
-	rv.lastPredict = time.Time{}
+	rv.physValid = false
+	rv.pending = false
 	rv.mu.Unlock()
 	rv.Invalidate()
 }
@@ -200,17 +222,25 @@ func (rv *remoteView) onMove(x, y int) {
 	}
 	now := time.Now()
 	rv.mu.Lock()
+	moved := rv.cx != mx || rv.cy != my
 	rv.cx, rv.cy, rv.visible = mx, my, true
-	rv.lastPredict = now
-	paint := now.Sub(rv.lastPaint) >= 10*time.Millisecond
+	// 指针位置没变就不下发（窗口重绘、焦点变化等场合也会收到相同坐标的移动消息，
+	// 重复下发会把目标机本地鼠标反复拉回控制端位置）。
+	localMove := !rv.physValid || rv.physX != mx || rv.physY != my
+	rv.physX, rv.physY, rv.physValid = mx, my, true
+	paint := moved && now.Sub(rv.lastPaint) >= 10*time.Millisecond
 	if paint {
 		rv.lastPaint = now
 	}
-	send := now.Sub(rv.lastMove) >= remoteMouseMoveInterval
-	if send {
+	send := false
+	switch {
+	case !localMove:
+		// 目标机光标可能被本地用户移到别处，但控制端指针没动就不要再下发。
+	case now.Sub(rv.lastMove) >= remoteMouseMoveInterval:
+		send = true
 		rv.lastMove = now
 		rv.pending = false
-	} else {
+	default:
 		rv.pendingX, rv.pendingY, rv.pending = mx, my, true
 		if rv.flushTimer == nil {
 			rv.flushTimer = time.AfterFunc(remoteMouseMoveInterval, rv.flushPending)

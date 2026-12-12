@@ -16,9 +16,7 @@ var (
 
 	procGetDC               = testUser32.NewProc("GetDC")
 	procReleaseDC           = testUser32.NewProc("ReleaseDC")
-	procCreateCompatibleDC  = testGdi32.NewProc("CreateCompatibleDC")
 	procCreateCompatibleBmp = testGdi32.NewProc("CreateCompatibleBitmap")
-	procDeleteDC            = testGdi32.NewProc("DeleteDC")
 	procGetPixel            = testGdi32.NewProc("GetPixel")
 )
 

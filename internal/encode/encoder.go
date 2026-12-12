@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"image"
 	"image/jpeg"
+	"runtime"
+	"sync"
 
 	"fardesk/internal/capture"
 )
@@ -44,10 +46,8 @@ func (e *Encoder) Encode(f *capture.Frame, quality int) ([]byte, [][]byte, error
 	full := e.prev == nil || e.w != f.Width || e.h != f.Height
 
 	bitmap := make([]byte, (total+7)/8)
-	tiles := make([][]byte, 0, total)
 	img := &image.RGBA{Pix: f.Pix, Stride: f.Stride, Rect: image.Rect(0, 0, f.Width, f.Height)}
-	var buf bytes.Buffer
-	count := 0
+	dirty := make([]tileRect, 0, total)
 
 	for ty := 0; ty < rows; ty++ {
 		for tx := 0; tx < cols; tx++ {
@@ -58,25 +58,16 @@ func (e *Encoder) Encode(f *capture.Frame, quality int) ([]byte, [][]byte, error
 			}
 			idx := ty*cols + tx
 			bitmap[idx/8] |= 1 << (idx % 8)
-			count++
-
-			buf.Reset()
-			sub := img.SubImage(image.Rect(x0, y0, x0+tw, y0+th)).(*image.RGBA)
-			if err := jpeg.Encode(&buf, sub, &jpeg.Options{Quality: quality}); err != nil {
-				return nil, nil, err
-			}
-			pl := make([]byte, 8+buf.Len())
-			binary.BigEndian.PutUint16(pl[0:2], uint16(x0))
-			binary.BigEndian.PutUint16(pl[2:4], uint16(y0))
-			binary.BigEndian.PutUint16(pl[4:6], uint16(tw))
-			binary.BigEndian.PutUint16(pl[6:8], uint16(th))
-			copy(pl[8:], buf.Bytes())
-			tiles = append(tiles, pl)
+			dirty = append(dirty, tileRect{x0: x0, y0: y0, w: tw, h: th})
 		}
 	}
-
-	if count == 0 {
+	if len(dirty) == 0 {
 		return nil, nil, nil
+	}
+
+	tiles, err := encodeTiles(img, dirty, quality)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	if full || len(e.prev) != len(f.Pix) {
@@ -92,9 +83,62 @@ func (e *Encoder) Encode(f *capture.Frame, quality int) ([]byte, [][]byte, error
 	binary.BigEndian.PutUint16(begin[5:7], uint16(cols))
 	binary.BigEndian.PutUint16(begin[7:9], uint16(rows))
 	begin[9] = byte(quality)
-	binary.BigEndian.PutUint16(begin[10:12], uint16(count))
+	binary.BigEndian.PutUint16(begin[10:12], uint16(len(dirty)))
 	copy(begin[BeginHeaderLen:], bitmap)
 	return begin, tiles, nil
+}
+
+// tileRect 一个待编码脏块的图像坐标与尺寸。
+type tileRect struct {
+	x0, y0, w, h int
+}
+
+// encodeTiles 并行编码脏块：整屏刷新时脏块数量大，逐块串行编码会把帧率压到 20fps 以下，
+// 而每个脏块的 JPEG 编码彼此独立，按 CPU 核数分摊后编码耗时随核数下降。
+func encodeTiles(img *image.RGBA, dirty []tileRect, quality int) ([][]byte, error) {
+	out := make([][]byte, len(dirty))
+	workers := runtime.NumCPU()
+	if workers > len(dirty) {
+		workers = len(dirty)
+	}
+	work := make(chan int)
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+	)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var buf bytes.Buffer
+			for idx := range work {
+				t := dirty[idx]
+				buf.Reset()
+				sub := img.SubImage(image.Rect(t.x0, t.y0, t.x0+t.w, t.y0+t.h)).(*image.RGBA)
+				if err := jpeg.Encode(&buf, sub, &jpeg.Options{Quality: quality}); err != nil {
+					errOnce.Do(func() { firstErr = err })
+					continue
+				}
+				pl := make([]byte, 8+buf.Len())
+				binary.BigEndian.PutUint16(pl[0:2], uint16(t.x0))
+				binary.BigEndian.PutUint16(pl[2:4], uint16(t.y0))
+				binary.BigEndian.PutUint16(pl[4:6], uint16(t.w))
+				binary.BigEndian.PutUint16(pl[6:8], uint16(t.h))
+				copy(pl[8:], buf.Bytes())
+				out[idx] = pl
+			}
+		}()
+	}
+	for i := range dirty {
+		work <- i
+	}
+	close(work)
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return out, nil
 }
 
 func (e *Encoder) dirty(f *capture.Frame, x0, y0, tw, th int) bool {
