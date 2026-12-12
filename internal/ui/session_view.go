@@ -810,7 +810,9 @@ func (s *sessionView) syncControls() {
 
 	app := s.app
 	s.viewer.SetRemoteQuality(app.settings.EffectiveQuality())
-	s.viewer.SetRemoteAudio(s.audioOn.Load() && s.isActive() && s.hasPerm(proto.PermAudio))
+	if s.audioSupported() {
+		s.viewer.SetRemoteAudio(s.audioOn.Load() && s.isActive() && s.hasPerm(proto.PermAudio))
+	}
 	s.viewer.SetRemoteFPS(app.settings.FPS)
 	s.viewer.SetRemoteResolution(store.ResolutionSize(app.settings.Resolution))
 	s.viewer.SetRemoteEncoder(app.settings.EncoderMode)
@@ -1061,10 +1063,30 @@ func (s *sessionView) setRemoteAudio(on bool) {
 
 // updateAudio 切换标签时只让当前会话采集并播放声音。
 func (s *sessionView) updateAudio(active bool, on bool) {
-	s.viewer.SetRemoteAudio(active && on)
+	s.viewer.SetRemoteAudio(active && on && s.audioSupported())
 }
 
 // ---- 文件/剪贴板 ----
+
+// audioSupported 目标机 agent 是否支持声音转发。
+func (s *sessionView) audioSupported() bool {
+	return s.detailsSnapshot().Supports(proto.CapsAudio, proto.SupportAudio)
+}
+
+// fileChannelSupported 目标机 agent 是否支持文件通道。
+func (s *sessionView) fileChannelSupported() bool {
+	return s.detailsSnapshot().Supports(proto.CapsFile, proto.SupportFileChannel)
+}
+
+// clipTextSupported 目标机 agent 是否支持文本剪贴板。
+func (s *sessionView) clipTextSupported() bool {
+	return s.detailsSnapshot().Supports(proto.CapsClipboardText, proto.SupportClipboardText)
+}
+
+// clipImageSupported 目标机 agent 是否支持图片剪贴板。
+func (s *sessionView) clipImageSupported() bool {
+	return s.detailsSnapshot().Supports(proto.CapsClipboardImage, proto.SupportClipboardImage)
+}
 
 // fileClipboardSupported 目标机 agent 是否支持文件剪贴板与拖拽上传。
 func (s *sessionView) fileClipboardSupported() bool {

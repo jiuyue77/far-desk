@@ -67,6 +67,7 @@
   "status.privacyOff": "目标机隐私屏已关闭",
   "status.privacyFail": "隐私屏开启失败：{err}",
   "status.privacyUnsupported": "目标机 agent 版本过低，不支持隐私屏，请重新连接以更新 agent",
+  "status.audioUnsupported": "目标机 agent 版本过低，不支持声音转发，请重新连接以更新 agent",
 
   "menu.file": "文件",
   "menu.file.addDevice": "添加设备",
@@ -284,8 +285,8 @@
   "group.delete.confirm": "确定删除分组「{name}」？其下设备将变为未分组。",
   "group.err.name": "分组名称不能为空",
 
-  "devices.filter": "FarDesk 设备库 (*.json)|*.json|地址簿 CSV (*.csv)|*.csv|远程桌面连接 (*.rdp)|*.rdp|所有文件 (*.*)|*.*",
-  "devices.import.title": "导入设备 / 地址簿 / RDP 连接",
+  "devices.filter": "FarDesk 设备库 (*.json)|*.json|地址簿 CSV (*.csv)|*.csv|连接文件 (*.rdp)|*.rdp|所有文件 (*.*)|*.*",
+  "devices.import.title": "导入设备 / 地址簿 / 连接文件",
   "devices.export.title": "导出设备库",
   "devices.export.filter": "FarDesk 设备库 (*.json)|*.json|所有文件 (*.*)|*.*",
   "devices.import.done": "已导入 {groups} 个分组、{devices} 台设备，跳过重复或不支持 {skipped} 台。\n导入不含已保存的密码，首次连接时需要重新输入。",
@@ -368,7 +369,7 @@
   "connect.manual.copied": "已复制",
   "connect.manual.hint": "打不开请确认两台机器在同一网段，并允许防火墙放行下载端口。",
   "connect.cancel": "已取消连接",
-  "connect.savedCred": "已复用本机保存的远程桌面凭据（{user}）",
+  "connect.savedCred": "已复用本机保存的登录凭据（{user}）",
   "connect.mode.direct": "直连",
   "connect.pairFailedTitle": "配对码直连失败",
   "connect.pairFailedText": "无法通过配对码连接目标机：\n{err}\n\n请确认目标机已开启「本机无人值守」、配对密码一致、控制端口已在防火墙放行；也可以在目标机用下方地址下载引导版，设置配对密码后再连接。",

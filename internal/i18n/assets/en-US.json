@@ -67,6 +67,7 @@
   "status.privacyOff": "Privacy screen disabled",
   "status.privacyFail": "Failed to enable privacy screen: {err}",
   "status.privacyUnsupported": "Remote agent is too old for the privacy screen; reconnect to update it",
+  "status.audioUnsupported": "Remote agent is too old for audio forwarding; reconnect to update it",
 
   "menu.file": "File",
   "menu.file.addDevice": "Add Device",
@@ -284,8 +285,8 @@
   "group.delete.confirm": "Delete group \"{name}\"? Devices inside will become ungrouped.",
   "group.err.name": "Group name is required",
 
-  "devices.filter": "FarDesk device library (*.json)|*.json|Address book CSV (*.csv)|*.csv|Remote Desktop connection (*.rdp)|*.rdp|All files (*.*)|*.*",
-  "devices.import.title": "Import Devices / Address Book / RDP Connection",
+  "devices.filter": "FarDesk device library (*.json)|*.json|Address book CSV (*.csv)|*.csv|Connection file (*.rdp)|*.rdp|All files (*.*)|*.*",
+  "devices.import.title": "Import Devices / Address Book / Connection File",
   "devices.export.title": "Export Device Library",
   "devices.export.filter": "FarDesk device library (*.json)|*.json|All files (*.*)|*.*",
   "devices.import.done": "Imported {groups} group(s) and {devices} device(s), skipped {skipped} duplicate or unsupported row(s).\nSaved passwords are not included; you will be asked on the first connect.",
@@ -368,7 +369,7 @@
   "connect.manual.copied": "Copied",
   "connect.manual.hint": "If the address does not open, make sure both computers are on the same subnet and allow the download port in the firewall.",
   "connect.cancel": "Connection cancelled",
-  "connect.savedCred": "Reusing saved Remote Desktop credential ({user})",
+  "connect.savedCred": "Reusing saved sign-in credential ({user})",
   "connect.mode.direct": "Direct",
   "connect.pairFailedTitle": "Pairing-code connection failed",
   "connect.pairFailedText": "Could not connect to the target by pairing code:\n{err}\n\nMake sure unattended access is enabled on the target, the pairing password matches, and the control port is allowed through the firewall. You can also download the guided build on the target from the URL below, set a pairing password, and retry.",

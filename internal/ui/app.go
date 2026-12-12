@@ -2081,7 +2081,7 @@ func (a *App) pushLocalClipboard() {
 		}
 		a.enqueueClip(func() { s.pushClipboardFiles(paths) })
 	case hasImage:
-		if !a.settings.ClipImageEnabled {
+		if !a.settings.ClipImageEnabled || !s.clipImageSupported() {
 			return
 		}
 		png, ok := clipboard.ReadImage()
@@ -2094,7 +2094,7 @@ func (a *App) pushLocalClipboard() {
 		}
 		s.viewer.Send(&proto.Frame{Chan: proto.ChanClip, Type: proto.ClipImage, Payload: png})
 	case hasText:
-		if !a.settings.ClipTextEnabled {
+		if !a.settings.ClipTextEnabled || !s.clipTextSupported() {
 			return
 		}
 		text, ok := clipboard.ReadText()
@@ -2108,7 +2108,7 @@ func (a *App) pushLocalClipboard() {
 		s.viewer.Send(&proto.Frame{Chan: proto.ChanClip, Type: proto.ClipText, Payload: []byte(text)})
 	default:
 		// 只有剪贴板确实为空时才同步清空目标机；含不支持格式时保持对端内容不变。
-		if clipboard.Empty() {
+		if clipboard.Empty() && s.clipTextSupported() {
 			s.viewer.Send(&proto.Frame{Chan: proto.ChanClip, Type: proto.ClipEmpty})
 		}
 	}
@@ -2430,6 +2430,10 @@ func (a *App) toggleAudio() {
 		a.setStatus(i18n.T("status.noPermission"))
 		return
 	}
+	if !s.audioSupported() {
+		a.setStatus(i18n.T("status.audioUnsupported"))
+		return
+	}
 	// 只在当前会话内切换，不覆盖「新会话默认开启声音」的设置。
 	on := !s.audioOn.Load()
 	s.audioOn.Store(on)
@@ -2503,9 +2507,9 @@ func (a *App) refreshSessionBar() {
 		a.btnAudio.SetIcon("mute")
 		_ = a.btnAudio.SetToolTipText(i18n.T("session.audio.off"))
 	}
-	a.btnAudio.SetActive(active && s != nil && s.hasPerm(proto.PermAudio))
+	a.btnAudio.SetActive(active && s != nil && s.hasPerm(proto.PermAudio) && s.audioSupported())
 	a.btnSessionSettings.SetActive(active)
-	a.btnSessionFiles.SetActive(active && s != nil && s.hasPerm(proto.PermFiles))
+	a.btnSessionFiles.SetActive(active && s != nil && s.hasPerm(proto.PermFiles) && s.fileChannelSupported())
 	a.btnSessionMore.SetActive(active)
 	a.btnSessionDisconnect.SetActive(active)
 	if a.btnRecord != nil {
@@ -2994,7 +2998,7 @@ func (a *App) openSettings() {
 		// 默认声音开关变化时，同步到当前会话，避免设置看起来没生效。
 		if audioChanged {
 			s.audioOn.Store(out.AudioEnabled)
-			s.viewer.SetRemoteAudio(out.AudioEnabled && s.hasPerm(proto.PermAudio))
+			s.viewer.SetRemoteAudio(out.AudioEnabled && s.hasPerm(proto.PermAudio) && s.audioSupported())
 			a.refreshSessionBar()
 		}
 	}

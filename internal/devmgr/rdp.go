@@ -25,7 +25,7 @@ func (m *Manager) ImportRDP(path string) (PortableStats, error) {
 	}
 	host = normalizeHost(host)
 	if host == "" {
-		return PortableStats{}, fmt.Errorf("RDP 文件缺少 full address（目标地址）")
+		return PortableStats{}, fmt.Errorf("连接文件缺少目标地址（full address）")
 	}
 
 	m.mu.Lock()
@@ -97,7 +97,7 @@ func parseRDP(data []byte) (host, user string, err error) {
 		}
 	}
 	if !sawLine {
-		return "", "", fmt.Errorf("不是有效的 RDP 文件")
+		return "", "", fmt.Errorf("不是有效的连接文件")
 	}
 	return host, user, nil
 }

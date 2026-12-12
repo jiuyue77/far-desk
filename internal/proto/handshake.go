@@ -19,6 +19,22 @@ func SupportFileClipboard(agentVersion string) bool {
 	return versionAtLeast(agentVersion, 0, 9, 0)
 }
 
+// SupportClipboardImage 判断 agent 版本是否支持图片剪贴板。
+func SupportClipboardImage(agentVersion string) bool {
+	return versionAtLeast(agentVersion, 0, 9, 0)
+}
+
+// SupportAudio 判断 agent 版本是否支持系统声音环回转发。
+func SupportAudio(agentVersion string) bool {
+	return versionAtLeast(agentVersion, 0, 9, 4)
+}
+
+// SupportFileChannel 文件通道自首个版本即存在，未上报能力位图的旧端按支持处理。
+func SupportFileChannel(string) bool { return true }
+
+// SupportClipboardText 文本剪贴板自首个版本即存在，未上报能力位图的旧端按支持处理。
+func SupportClipboardText(string) bool { return true }
+
 // SupportMultiDisplay 判断 agent 版本是否支持多显示器枚举与切换。
 func SupportMultiDisplay(agentVersion string) bool {
 	return versionAtLeast(agentVersion, 0, 9, 1)
