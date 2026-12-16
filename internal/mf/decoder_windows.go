@@ -26,7 +26,7 @@ type Decoder struct {
 }
 
 // OpenDecoder 打开解码器（H.264 系统自带；H.265 需要系统装有 HEVC 解码组件）。
-// seqHeader 为 AVCC 形式的 SPS/PPS，系统解码器要求通过输入类型下发。
+// seqHeader 为 Annex-B 形式的 SPS/PPS（含起始码），系统解码器要求通过输入类型下发。
 func OpenDecoder(codec string, w, h int, seqHeader []byte) (*Decoder, error) {
 	if codec != "h264" && codec != "hevc" {
 		return nil, fmt.Errorf("不支持的解码格式 %q", codec)
@@ -101,6 +101,13 @@ func (d *Decoder) open() error {
 }
 
 func (d *Decoder) setup(tr uintptr) error {
+	// 低延迟解码（CODECAPI_AVLowLatencyMode）：不开时系统 H.264 解码器会攒一大
+	// 批帧才吐输出，实时画面会一直拿不到帧；开启后每次 ProcessInput 即可取回画面。
+	var attrs uintptr
+	if comCall(tr, vtGetAttributes, uintptr(unsafe.Pointer(&attrs))) == nil && attrs != 0 {
+		_ = attrSetU32(attrs, &mfLowLatency, 1)
+		comRelease(attrs)
+	}
 	inType, err := createMediaType()
 	if err != nil {
 		return err
@@ -209,13 +216,13 @@ func (d *Decoder) Decode(annexB []byte, key bool) (*image.RGBA, error) {
 	}
 	var img *image.RGBA
 	var runErr error
-	if err := comDo(func() { img, runErr = d.decode(annexB) }); err != nil {
+	if err := comDo(func() { img, runErr = d.decode(annexB, key) }); err != nil {
 		return nil, err
 	}
 	return img, runErr
 }
 
-func (d *Decoder) decode(annexB []byte) (*image.RGBA, error) {
+func (d *Decoder) decode(annexB []byte, key bool) (*image.RGBA, error) {
 	const dur = int64(10_000_000 / 30)
 	ts := d.frameIdx * dur
 	d.frameIdx++
@@ -224,27 +231,36 @@ func (d *Decoder) decode(annexB []byte) (*image.RGBA, error) {
 	if err != nil {
 		return nil, err
 	}
+	if key {
+		_ = attrSetU32(sample, &mfSampleExtCleanPoint, 1)
+	}
 	hr := rawCall(d.tr, vtProcessInput, uintptr(d.inID), sample, 0)
 	comRelease(sample)
+	var prev *image.RGBA
 	if uint32(hr) == mfENotAccepting {
-		// 上一批还没取走：先抽输出，再重试一次。
-		if _, err := d.pump(); err != nil {
+		// 上一批还没取走：先抽出已解出的画面，再重试一次。
+		var err error
+		if prev, err = d.pump(); err != nil {
 			return nil, err
 		}
 		sample, err = sampleFromBytes(annexB, ts, dur)
 		if err != nil {
-			return nil, err
+			return prev, err
 		}
 		hr = rawCall(d.tr, vtProcessInput, uintptr(d.inID), sample, 0)
 		comRelease(sample)
 		if uint32(hr) == mfENotAccepting {
-			return nil, nil
+			return prev, nil
 		}
 	}
 	if uint32(hr) != 0 && uint32(hr) != mfETransformNeedMoreInput {
-		return nil, hresErr(hr)
+		return prev, hresErr(hr)
 	}
-	return d.pump()
+	img, err := d.pump()
+	if img == nil {
+		img = prev
+	}
+	return img, err
 }
 
 // pump 循环取解码输出，返回最后一帧画面。

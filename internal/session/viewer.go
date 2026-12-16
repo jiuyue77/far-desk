@@ -9,10 +9,7 @@ import (
 	"image"
 	"image/draw"
 	"image/jpeg"
-	"image/png"
 	"log"
-	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -147,6 +144,7 @@ type agentStats struct {
 type connStats struct {
 	mu          sync.Mutex
 	started     time.Time
+	lastRecv    time.Time
 	totalFrames int64
 	totalBytes  int64
 	winFrames   int64
@@ -209,7 +207,7 @@ func (v *Viewer) Handle(c proto.FrameConn, hello *proto.Hello) error {
 		RemoteAddr: c.RemoteAddr().String(),
 		Started:    started,
 	}
-	st := &connStats{started: started, last: started}
+	st := &connStats{started: started, last: started, lastRecv: started}
 	v.agentVer = hello.Agent
 	v.caps = hello.Caps
 	v.decMask = localDecoderMask()
@@ -223,7 +221,7 @@ func (v *Viewer) Handle(c proto.FrameConn, hello *proto.Hello) error {
 	v.inputWakeOnce.Do(func() { v.inputWake = make(chan struct{}, 1) })
 	done := make(chan struct{})
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		v.writeLoop(c, done)
@@ -231,6 +229,25 @@ func (v *Viewer) Handle(c proto.FrameConn, hello *proto.Hello) error {
 	go func() {
 		defer wg.Done()
 		v.detailsLoop(st, base, done)
+	}()
+	// 每秒发一次 PING 必有一帧 PONG 回包；超过 5 秒没收到任何控制帧说明对端已死，
+	// 主动断开，避免界面停在最后一帧看起来像卡死。
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if st.silentFor() > 5*time.Second {
+					log.Printf("控制连接超过 5 秒无响应，主动断开")
+					_ = c.Close()
+					return
+				}
+			}
+		}
 	}()
 	// 媒体连接由 agent 反向拨号，握手完成后随时可能到达；断线后 agent 会重建。
 	if mediaVideo != nil {
@@ -277,6 +294,7 @@ func (v *Viewer) readLoop(c proto.FrameConn, st *connStats, dyn *dvc.Hub) error 
 		if err != nil {
 			return err
 		}
+		st.markRecv()
 		st.addBytes(len(f.Payload))
 		switch f.Chan {
 		case proto.ChanCtrl:
@@ -376,9 +394,6 @@ type videoState struct {
 	canvas        *image.RGBA
 	pending       int
 	decodeStarted time.Time
-	// dumped 每个码流只落盘一帧画面：画面异常（黑块等）时用来区分
-	// 是码流里就有，还是本地绘制加上去的。
-	dumped atomic.Bool
 }
 
 // handleVideoFrame 处理 JPEG 瓦片组帧与 H.264/H.265 码流解码。
@@ -424,9 +439,6 @@ func (v *Viewer) handleVideoFrame(f *proto.Frame, st *connStats, vs *videoState)
 				st.setDecode(float64(time.Since(vs.decodeStarted)) / float64(time.Millisecond))
 			}
 			st.addFrame(vs.canvas.Rect.Dx(), vs.canvas.Rect.Dy())
-			if vs.dumped.CompareAndSwap(false, true) {
-				dumpFrame(vs.canvas)
-			}
 			if v.OnFrame != nil {
 				v.OnFrame(cloneRGBA(vs.canvas))
 			}
@@ -927,6 +939,19 @@ func (s *connStats) addBytes(n int) {
 	s.mu.Unlock()
 }
 
+func (s *connStats) markRecv() {
+	s.mu.Lock()
+	s.lastRecv = time.Now()
+	s.mu.Unlock()
+}
+
+func (s *connStats) silentFor() time.Duration {
+	s.mu.Lock()
+	d := time.Since(s.lastRecv)
+	s.mu.Unlock()
+	return d
+}
+
 func (s *connStats) setStats(a agentStats) {
 	s.mu.Lock()
 	s.agentFPS = a.FPS
@@ -995,23 +1020,6 @@ func (s *connStats) finalize(d *Details) {
 	d.Drops, d.Quality, d.EncodeMode = s.drops, s.quality, s.mode
 	d.Width, d.Height = s.w, s.h
 	d.Bytes = s.totalBytes
-}
-
-// dumpFrame 把一帧解码后的画面写到临时目录。
-// 用于确认画面异常（黑块等）是码流里就有，还是主控端绘制加上去的。
-func dumpFrame(img *image.RGBA) {
-	path := filepath.Join(os.TempDir(), "fardesk-frame.png")
-	f, err := os.Create(path)
-	if err != nil {
-		log.Printf("保存画面失败: %v", err)
-		return
-	}
-	defer f.Close()
-	if err := png.Encode(f, img); err != nil {
-		log.Printf("保存画面失败: %v", err)
-		return
-	}
-	log.Printf("已保存一帧画面: %s", path)
 }
 
 func parseBegin(p []byte) (w, h, count int, err error) {

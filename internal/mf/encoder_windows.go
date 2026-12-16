@@ -21,6 +21,8 @@ type Encoder struct {
 	eventGen uintptr
 	inID     uint32
 	outID    uint32
+	// async 表示异步 MFT：输入与输出都由 METransformNeedInput / METransformHaveOutput 事件驱动。
+	async bool
 
 	providesSamples bool
 	outSize         int
@@ -104,9 +106,10 @@ func (e *Encoder) open() error {
 // setup 完成类型协商、码流头提取与事件接口准备。
 func (e *Encoder) setup(tr uintptr) error {
 	// 硬件编码器基本都是异步 MFT：必须先解锁才能设置类型。
+	e.async = isAsync(tr)
 	var attrs uintptr
 	if comCall(tr, vtGetAttributes, uintptr(unsafe.Pointer(&attrs))) == nil && attrs != 0 {
-		if isAsync(tr) {
+		if e.async {
 			_ = attrSetU32(attrs, &mfTransformAsyncUnlock, 1)
 		}
 		// 低延迟模式：减少内部排队帧数，并尽量关闭 B 帧。
@@ -257,13 +260,22 @@ func (e *Encoder) process() (chunks [][]byte, key bool, err error) {
 	first := e.frameIdx == 0
 	e.frameIdx++
 
-	// 硬件编码器是异步 MFT：只有收到 METransformNeedInput 事件后才接受输入，
-	// 输出同样要等 METransformHaveOutput。首帧要给驱动留初始化时间，之后按帧节拍等。
-	wait := 8 * time.Millisecond
+	// 异步硬件 MFT 输入/输出都由事件驱动：
+	//   METransformNeedInput 之前 ProcessInput 返回 MF_E_NOTACCEPTING；
+	//   METransformHaveOutput 之前调用 ProcessOutput，NVIDIA 硬件编码器会直接返回 E_UNEXPECTED。
+	// 首帧给驱动留初始化时间，之后按帧节拍等待。
+	wait := time.Second / time.Duration(e.fps)
+	if wait < 8*time.Millisecond {
+		wait = 8 * time.Millisecond
+	}
+	if wait > 33*time.Millisecond {
+		wait = 33 * time.Millisecond
+	}
 	if first {
 		wait = 300 * time.Millisecond
 	}
 	deadline := time.Now().Add(wait)
+
 	for {
 		sample, err := sampleFromBytes(e.nv12, ts, dur)
 		if err != nil {
@@ -273,18 +285,26 @@ func (e *Encoder) process() (chunks [][]byte, key bool, err error) {
 		comRelease(sample)
 		switch uint32(hr) {
 		case sOK:
-			// 已被接收，继续取输出
 		case mfENotAccepting:
 			if !e.waitEvent(deadline) {
 				return nil, false, nil // 本帧丢弃，下个节拍再试
 			}
 			continue
 		default:
-			return nil, false, hresErr(hr)
+			return nil, false, fmt.Errorf("ProcessInput(%dx%d): %w", e.w, e.h, hresErr(hr))
 		}
 		break
 	}
 
+	if e.async {
+		ready, werr := e.waitOutput(deadline)
+		if werr != nil {
+			return nil, false, werr
+		}
+		if !ready {
+			return nil, false, nil
+		}
+	}
 	for {
 		data, isKey, more, err := e.readOutput()
 		if err != nil {
@@ -300,21 +320,24 @@ func (e *Encoder) process() (chunks [][]byte, key bool, err error) {
 		if more {
 			continue
 		}
-		if len(chunks) > 0 || !e.waitEvent(deadline) {
+		if len(chunks) > 0 || !e.async {
+			break
+		}
+		ready, werr := e.waitOutput(deadline)
+		if werr != nil {
+			return chunks, key, werr
+		}
+		if !ready {
 			break
 		}
 	}
 	return chunks, key, nil
 }
 
-// waitEvent 在 deadline 前等待一个 Media Foundation 事件（不区分类型）。
+// waitEvent 在 deadline 前等待任意一个 Media Foundation 事件。
 func (e *Encoder) waitEvent(deadline time.Time) bool {
-	if e.eventGen == 0 {
-		return false
-	}
 	for {
-		var ev uintptr
-		if comCall(e.eventGen, vtGetEvent, mfEventFlagNoWait, uintptr(unsafe.Pointer(&ev))) == nil && ev != 0 {
+		if ev, ok := e.pollEvent(); ok {
 			comRelease(ev)
 			return true
 		}
@@ -323,6 +346,52 @@ func (e *Encoder) waitEvent(deadline time.Time) bool {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// waitOutput 等待 METransformHaveOutput 事件；期间到达的其他事件（如 NeedInput）直接跳过。
+func (e *Encoder) waitOutput(deadline time.Time) (bool, error) {
+	for {
+		ev, ok := e.pollEvent()
+		if !ok {
+			if !time.Now().Before(deadline) {
+				return false, nil
+			}
+			time.Sleep(time.Millisecond)
+			continue
+		}
+		met := eventType(ev)
+		if met == meError {
+			var status uint32
+			_ = rawCall(ev, vtEventGetStatus, uintptr(unsafe.Pointer(&status)))
+			comRelease(ev)
+			return false, fmt.Errorf("编码器事件错误: %w", hresErr(uintptr(status)))
+		}
+		comRelease(ev)
+		if met == meTransformHaveOutput {
+			return true, nil
+		}
+	}
+}
+
+// pollEvent 非阻塞地取一个事件；没有事件时返回 false。
+func (e *Encoder) pollEvent() (uintptr, bool) {
+	if e.eventGen == 0 {
+		return 0, false
+	}
+	var ev uintptr
+	if comCall(e.eventGen, vtGetEvent, mfEventFlagNoWait, uintptr(unsafe.Pointer(&ev))) == nil && ev != 0 {
+		return ev, true
+	}
+	return 0, false
+}
+
+// eventType 读取 IMFMediaEvent::GetType。
+func eventType(ev uintptr) uint32 {
+	var met uint32
+	if rawCall(ev, vtEventGetType, uintptr(unsafe.Pointer(&met))) != sOK {
+		return 0
+	}
+	return met
 }
 
 // readOutput 读取一次 ProcessOutput；more 表示还有后续输出可立刻取。
@@ -371,7 +440,7 @@ func (e *Encoder) readOutput() (data []byte, key, more bool, err error) {
 		if own != 0 {
 			comRelease(own)
 		}
-		return nil, false, false, hresErr(hr)
+		return nil, false, false, fmt.Errorf("ProcessOutput: %w", hresErr(hr))
 	}
 }
 

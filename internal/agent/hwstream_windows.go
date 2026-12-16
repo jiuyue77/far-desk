@@ -5,17 +5,27 @@ package agent
 import (
 	"fardesk/internal/capture"
 	"fardesk/internal/mf"
+	"fardesk/internal/nvenc"
 )
 
-// encoderChoice 一种编码候选：codec 为 h264/hevc，hardware 表示是否使用 GPU。
+// encoderChoice 一种编码候选：codec 为 h264/hevc，hardware 表示是否使用 GPU，
+// backend 为 "nvenc" 或空（Media Foundation）。
 type encoderChoice struct {
 	codec    string
 	hardware bool
+	backend  string
+}
+
+// videoEncoder 编码后端（Media Foundation / NVENC）的共同接口。
+type videoEncoder interface {
+	Encode(pix []byte, stride, w, h int) ([][]byte, bool, error)
+	Bitrate() int
+	Close()
 }
 
 // hwStream 会话内的 H.264/H.265 编码器封装；出错时由主循环切到下一档候选。
 type hwStream struct {
-	enc    *mf.Encoder
+	enc    videoEncoder
 	choice encoderChoice
 	w, h   int
 }
@@ -24,7 +34,16 @@ func (h *hwStream) opened() bool { return h != nil && h.enc != nil }
 
 func (h *hwStream) open(c encoderChoice, width, height, fps, quality int) error {
 	h.close()
-	enc, err := mf.OpenEncoder(c.codec, c.hardware, width, height, fps, mf.BitrateFor(width, height, fps, quality))
+	bitrate := mf.BitrateFor(width, height, fps, quality)
+	var (
+		enc videoEncoder
+		err error
+	)
+	if c.backend == "nvenc" {
+		enc, err = nvenc.OpenEncoder(c.codec, width, height, fps, bitrate)
+	} else {
+		enc, err = mf.OpenEncoder(c.codec, c.hardware, width, height, fps, bitrate)
+	}
 	if err != nil {
 		return err
 	}
@@ -59,26 +78,41 @@ func (h *hwStream) modeText() string {
 	return name + " 软编"
 }
 
-// encoderPlan 按主控端解码能力给出候选顺序：硬件 H.264 → 硬件 H.265。
+// backendText 返回编码后端名称，用于日志区分 NVENC 与 Media Foundation。
+func (c encoderChoice) backendText() string {
+	if c.backend == "nvenc" {
+		return "NVENC"
+	}
+	return "Media Foundation"
+}
+
+// encoderPlan 按主控端解码能力给出候选顺序：
+// NVENC H.264 → MF 硬件 H.264 → MF 硬件 H.265。
 // 不提供软件 H.264 候选：1920x1080 软件编码在无独立显卡的机器（虚拟机、
 // 集显办公机）上只能跑出个位数帧率，画面严重滞后；硬件档全部失败时
 // 直接回退到 JPEG 脏块编码，只编码变化区域，CPU 开销远低于整帧软件编码。
 func encoderPlan(decMask uint8) []encoderChoice {
-	hw := mf.ProbeEncoders()
-	hasHW := func(codec string) bool {
-		for _, c := range hw {
+	has := func(list []string, codec string) bool {
+		for _, c := range list {
 			if c == codec {
 				return true
 			}
 		}
 		return false
 	}
-	plan := make([]encoderChoice, 0, 2)
-	if decMask&1 != 0 && hasHW("h264") {
-		plan = append(plan, encoderChoice{"h264", true})
+	nv := nvenc.ProbeEncoders()
+	hw := mf.ProbeEncoders()
+	plan := make([]encoderChoice, 0, 3)
+	if decMask&1 != 0 {
+		if has(nv, "h264") {
+			plan = append(plan, encoderChoice{codec: "h264", hardware: true, backend: "nvenc"})
+		}
+		if has(hw, "h264") {
+			plan = append(plan, encoderChoice{codec: "h264", hardware: true})
+		}
 	}
-	if decMask&2 != 0 && hasHW("hevc") {
-		plan = append(plan, encoderChoice{"hevc", true})
+	if decMask&2 != 0 && has(hw, "hevc") {
+		plan = append(plan, encoderChoice{codec: "hevc", hardware: true})
 	}
 	return plan
 }

@@ -71,7 +71,7 @@ func ListenQUIC(addr string) (*QUICListener, error) {
 	}
 	_ = conn.SetReadBuffer(4 << 20)
 	_ = conn.SetWriteBuffer(4 << 20)
-	ln, err := quic.Listen(conn, tlsCfg, quicConfig())
+	ln, err := quic.Listen(wrapUDPConn(conn), tlsCfg, quicConfig())
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -119,7 +119,7 @@ func DialQUIC(addr string, timeout time.Duration) (proto.FrameConn, error) {
 	tlsCfg := clientTLSConfig()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	conn, err := quic.Dial(ctx, udpConn, raddr, tlsCfg, quicConfig())
+	conn, err := quic.Dial(ctx, wrapUDPConn(udpConn), raddr, tlsCfg, quicConfig())
 	if err != nil {
 		_ = udpConn.Close()
 		return nil, err

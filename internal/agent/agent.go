@@ -813,7 +813,7 @@ func run() {
 					sendEncoderInfo("jpeg", "画面尺寸过小", false, 0, 0, 0)
 				case !hw.opened() || hw.choice != c || hw.w != w2 || hw.h != h2:
 					if err := hw.open(c, w2, h2, curFPS, adaptCtl.Quality()); err != nil {
-						log.Printf("打开 %s 编码器失败: %v", c.codec, err)
+						log.Printf("打开 %s 编码器失败（%s）: %v", c.codec, c.backendText(), err)
 						planIdx++
 						if planIdx >= len(plan) {
 							plan, planIdx = nil, -1
@@ -822,8 +822,8 @@ func run() {
 					} else {
 						sendStreamConfig(c.codec, w2, h2)
 						sendEncoderInfo(c.codec, "", c.hardware, w2, h2, hw.enc.Bitrate())
-						log.Printf("启用 %s 编码（硬件=%v）：%dx%d，目标码率 %d kbps",
-							c.codec, c.hardware, w2, h2, hw.enc.Bitrate()/1024)
+						log.Printf("启用 %s 编码（%s，硬件=%v）：%dx%d，目标码率 %d kbps",
+							c.codec, c.backendText(), c.hardware, w2, h2, hw.enc.Bitrate()/1024)
 					}
 				}
 			}

@@ -102,6 +102,14 @@ const (
 	// IMFMediaEventGenerator
 	vtGetEvent = 3
 
+	// IMFMediaEvent（继承 IMFAttributes，GetType/GetStatus 位于属性方法之后）
+	vtEventGetType   = 33
+	vtEventGetStatus = 35
+
+	// MediaEventType
+	meError               = 1
+	meTransformHaveOutput = 602
+
 	// IMFSample
 	vtSetSampleTime             = 36
 	vtSetSampleDuration         = 38
